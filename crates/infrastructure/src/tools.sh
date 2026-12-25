@@ -21,10 +21,18 @@ ln -s /opt/cargo/bin/* /usr/local/bin/
 
 # A machine does one job and goes, so nothing should start by itself.
 # One at a time, as a minimal image may not have them all.
+# The agent is AWS's way in, which a machine has no credentials for. It's not
+# stopped here, as it is what runs this.
+agent=snap.amazon-ssm-agent.amazon-ssm-agent.service
 for unit in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service \
-  motd-news.timer man-db.timer; do
+  motd-news.timer man-db.timer "$agent"; do
   systemctl disable "$unit" || true
 done
+if systemctl is-enabled --quiet "$agent"; then exit 1; fi
+
+# Otherwise every machine updates its list of packages when it starts, to
+# install some for a language. Jobs are given theirs by the launcher.
+echo 'locale: false' >/etc/cloud/cloud.cfg.d/99-pipe.cfg
 apt-get clean
 
 # The way a job will have them.
