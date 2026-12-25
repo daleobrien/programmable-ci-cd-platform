@@ -20,7 +20,7 @@ machine, written out as a GitHub Actions workflow, or sent to a platform on
 AWS that starts an EC2 machine for each job and terminates it afterwards.
 Where a provider can't do what a pipeline asks, `pipe` refuses and says why.
 
-Its first user is [eCad](https://github.com/daleobrien/eCad), whose three
+Its first user is [eCad](https://github.com/daleobrien/eCad), whose
 pipelines are in [`examples/ecad`](examples/ecad/.pipe/src/main.rs).
 
 ## Quick start
