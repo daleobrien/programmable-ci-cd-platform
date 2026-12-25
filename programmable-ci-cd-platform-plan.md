@@ -85,8 +85,8 @@ These are proposed starting targets. Confirm them in Phase 0 and replace them wi
 | Measure | Proposed target |
 |---|---|
 | Evaluate, validate and graph the eCad pipeline, with a warm Cargo cache | Under 5 seconds. Measured: 0.1 s unchanged, 0.5 s after an edit, 6.2 s with nothing built |
-| Job dispatched to first command running, p95 | Under 120 seconds |
-| Worker still running after its job reaches a terminal state | Under 5 minutes, including after control-plane failure |
+| Job dispatched to first command running, p95 | Under 120 seconds. Measured: 24 to 26 s for five small jobs, and 62 s at worst on an earlier image |
+| Worker still running after its job reaches a terminal state | Under 5 minutes, including after control-plane failure. Measured: about 30 s, also with the state machine stopped by hand |
 | Jobs lost or stuck without a terminal state | Zero |
 | eCad routing eval: elapsed time | Within 10% of the baseline: about 26 minutes for `core` on `c8g.24xlarge`, not counting setup |
 | eCad routing eval: cost | Below the baseline, by using more of the machine or a smaller one ([findings](docs/phase-0-findings.md)) |
@@ -1255,7 +1255,7 @@ CPU quotas in Melbourne are 128 for Spot and 256 for On-Demand, enough for one r
 
 **Progress**
 
-**Written, but not yet run on AWS.** Every deliverable exists and is tested against Moto on a Mac. No exit criterion is met until it is deployed, which starts real machines. [The AWS guide](docs/aws.md) says how it works and what is missing.
+**Run on AWS on 25 December 2026.** The exit criteria are met, except that no job tried to read another job's data on AWS. Tests against Moto cover that. `pipe run --aws` and the fallback to On-Demand have not been tried on AWS either. [The AWS guide](docs/aws.md#what-the-first-machines-showed) has the results.
 
 Changes from the design:
 
@@ -1266,7 +1266,7 @@ Changes from the design:
 | 9.2 | Short-lived STS credentials | A link for each file | No AWS credentials reach the machine at all |
 
 - **Brought forward from Phase 6:** retries, backoff, terminating orphans, and giving up a machine on a Spot notice. Jobs are retried by default, so the state machine needed them.
-- **Left for later:** secrets, containers and checkpoints. Dependency caches wait for the cold build to be measured.
+- **Left for later:** secrets, containers and checkpoints. Dependency caches stay in Phase 8: a cold eCad core job took 4 minutes, and a cache would save only part of the 43% spent fetching and compiling.
 - **Also added:** `pipe run --aws`, to send a run and follow it.
 
 ### Phase 6 — Pipeline scheduler and orchestration
@@ -1518,7 +1518,7 @@ Do not make the first proof of concept depend on a complete distributed cache or
 - [ ] Success, failure, timeout, cancellation and interruption all end in the correct state with no worker left running.
 - [ ] A job marked `external_effects` is never repeated after an interruption.
 - [ ] Job code cannot access another job's data or control-plane credentials.
-- [ ] Startup time and cost are measured against section 2.4.
+- [x] Startup time and cost are measured against section 2.4.
 
 ### R3: GitHub runners
 

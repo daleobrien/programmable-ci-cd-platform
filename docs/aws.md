@@ -2,7 +2,7 @@
 
 What Phases 4 and 5 built, and how to deploy it. It takes runs, works out which jobs are ready, and runs each on an EC2 machine of its own.
 
-**Only the Phase 4 part has run on AWS.** It was [deployed and tested](#what-the-first-deployment-showed) before there were machines. Everything about machines has been tested only on a Mac, against [Moto](https://docs.getmoto.org), which imitates AWS. No image has been built and no machine started.
+**Both parts have run on AWS.** The control plane was [deployed and tested](#what-the-first-deployment-showed) first, and then [jobs ran on real machines](#what-the-first-machines-showed). `pipe run --aws` has not: so far it has only been tested on a Mac.
 
 ## What it makes
 
@@ -145,4 +145,34 @@ On 25 December 2026 the platform, without machines, was deployed, tested, delete
 
 Deploying took about 5 minutes and deleting about 6. Deleting left nothing behind.
 
-Not checked: that alarm and budget emails arrive.
+## What the first machines showed
+
+Also on 25 December 2026, with every job on Spot:
+
+| What | Result |
+|---|---|
+| Small jobs on ARM and x86, passing files from one to the other | Worked. Logs and outputs were fetched through the API |
+| Dispatched to first command, first Ubuntu Minimal image | 41 to 62 seconds |
+| The same, with package updates and AWS's agent off | 24 to 26 seconds, from only five jobs |
+| Worker killed | Noticed after about 3 minutes of silence, then worked on a new machine |
+| Network cut | Noticed, and the machine terminated, after just under 4 minutes. Then worked on a new machine |
+| State machine stopped by hand | Recorded as failed, and the machine told to stop, within about 7 seconds |
+| Job over its time limit | Stopped at 20 seconds, as asked |
+| AWS took a machine back, by chance | Reported 3 seconds after AWS's own record of it. That job had no retries |
+| Cold build, tests and clippy of eCad's core, 4 ARM CPUs | 4 minutes 4 seconds in all, 46 of them starting. Under a cent for the machine |
+
+Fetching, building and clippy were 43% of the eCad job. A cache would save only part of that, so it can wait. It ran once.
+
+A job's code found no AWS credentials. With its start-up secret it could not register, get files or finish a job, and it could not use the API. It did not try to read another job's files: only the tests against Moto cover that.
+
+Afterwards no machine or disk was left, nothing was counted as in use, and no function had logged an error.
+
+Three faults showed only on AWS, and are fixed:
+
+- API Gateway encodes a body that does not say it is JSON, so no worker could register.
+- Step Functions calls a missed heartbeat `States.Timeout`, so a lost machine was not tried again.
+- The `pipe-control` template had grown past the 51,200 bytes that CloudFormation takes directly. It now goes through the bucket.
+
+To cut a network in a test, use a network ACL. Changing the security group leaves open connections working.
+
+Not checked: `pipe run --aws` against the real API, falling back to On-Demand, and that alarm and budget emails arrive.
