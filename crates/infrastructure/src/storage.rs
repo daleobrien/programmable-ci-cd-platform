@@ -1,0 +1,158 @@
+//! The stacks that keep things, and that watch the bill.
+
+use serde_json::{Value, json};
+
+use crate::{DAYS_PIPELINES_ARE_KEPT, NAME, export};
+
+pub fn budget() -> Value {
+    let notice = |kind: &str, percent: u32| {
+        json!({
+            "Notification": {
+                "NotificationType": kind,
+                "ComparisonOperator": "GREATER_THAN",
+                "Threshold": percent,
+                "ThresholdType": "PERCENTAGE",
+            },
+            "Subscribers": [{ "SubscriptionType": "EMAIL", "Address": { "Ref": "AlertEmail" } }],
+        })
+    };
+    json!({
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Description": "pipe: warns about spending in this account",
+        "Parameters": {
+            "AlertEmail": { "Type": "String" },
+            "MonthlyDollars": { "Type": "Number", "MinValue": 1 },
+        },
+        "Resources": {
+            "Budget": {
+                "Type": "AWS::Budgets::Budget",
+                "Properties": {
+                    // The whole account's, so nothing escapes it by having
+                    // no tag.
+                    "Budget": {
+                        "BudgetType": "COST",
+                        "TimeUnit": "MONTHLY",
+                        "BudgetLimit": { "Amount": { "Ref": "MonthlyDollars" }, "Unit": "USD" },
+                    },
+                    "NotificationsWithSubscribers": [
+                        notice("ACTUAL", 50),
+                        notice("ACTUAL", 80),
+                        notice("ACTUAL", 100),
+                        notice("FORECASTED", 100),
+                    ],
+                },
+            },
+        },
+    })
+}
+
+pub fn storage() -> Value {
+    let attribute = |name: &str| json!({ "AttributeName": name, "AttributeType": "S" });
+    let key = |hash: &str, range: &str| {
+        json!([
+            { "AttributeName": hash, "KeyType": "HASH" },
+            { "AttributeName": range, "KeyType": "RANGE" },
+        ])
+    };
+    json!({
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Description": "pipe: what is kept",
+        "Resources": {
+            "Table": {
+                "Type": "AWS::DynamoDB::Table",
+                "DeletionPolicy": "Delete",
+                "UpdateReplacePolicy": "Retain",
+                "Properties": {
+                    "BillingMode": "PAY_PER_REQUEST",
+                    "AttributeDefinitions": [
+                        attribute("pk"), attribute("sk"), attribute("active"), attribute("created"),
+                    ],
+                    "KeySchema": key("pk", "sk"),
+                    // Only active runs have the attribute.
+                    "GlobalSecondaryIndexes": [{
+                        "IndexName": "active",
+                        "KeySchema": key("active", "created"),
+                        "Projection": { "ProjectionType": "KEYS_ONLY" },
+                    }],
+                },
+            },
+            "Bucket": {
+                "Type": "AWS::S3::Bucket",
+                "DeletionPolicy": "Delete",
+                "UpdateReplacePolicy": "Retain",
+                "Properties": {
+                    "BucketEncryption": {
+                        "ServerSideEncryptionConfiguration": [{
+                            "ServerSideEncryptionByDefault": { "SSEAlgorithm": "AES256" },
+                        }],
+                    },
+                    "PublicAccessBlockConfiguration": {
+                        "BlockPublicAcls": true,
+                        "BlockPublicPolicy": true,
+                        "IgnorePublicAcls": true,
+                        "RestrictPublicBuckets": true,
+                    },
+                    "OwnershipControls": { "Rules": [{ "ObjectOwnership": "BucketOwnerEnforced" }] },
+                    "LifecycleConfiguration": { "Rules": [
+                        {
+                            "Id": "pipelines",
+                            "Status": "Enabled",
+                            "Prefix": "pipelines/",
+                            "ExpirationInDays": DAYS_PIPELINES_ARE_KEPT,
+                        },
+                        {
+                            "Id": "unfinished-uploads",
+                            "Status": "Enabled",
+                            "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 },
+                        },
+                    ]},
+                },
+            },
+            "BucketPolicy": {
+                "Type": "AWS::S3::BucketPolicy",
+                "Properties": {
+                    "Bucket": { "Ref": "Bucket" },
+                    "PolicyDocument": { "Version": "2012-10-17", "Statement": [{
+                        "Sid": "OnlyEncryptedConnections",
+                        "Effect": "Deny",
+                        "Principal": "*",
+                        "Action": "s3:*",
+                        "Resource": [
+                            { "Fn::GetAtt": ["Bucket", "Arn"] },
+                            { "Fn::Sub": "${Bucket.Arn}/*" },
+                        ],
+                        "Condition": { "Bool": { "aws:SecureTransport": "false" } },
+                    }]},
+                },
+            },
+            "Images": {
+                "Type": "AWS::ECR::Repository",
+                "DeletionPolicy": "Delete",
+                "UpdateReplacePolicy": "Retain",
+                "Properties": {
+                    "RepositoryName": format!("{NAME}/images"),
+                    "ImageTagMutability": "IMMUTABLE",
+                    "ImageScanningConfiguration": { "ScanOnPush": true },
+                    "EmptyOnDelete": true,
+                    "LifecyclePolicy": { "LifecyclePolicyText": json!({ "rules": [{
+                        "rulePriority": 1,
+                        "description": "Images nothing names any more",
+                        "selection": {
+                            "tagStatus": "untagged",
+                            "countType": "sinceImagePushed",
+                            "countUnit": "days",
+                            "countNumber": 14,
+                        },
+                        "action": { "type": "expire" },
+                    }]}).to_string() },
+                },
+            },
+        },
+        "Outputs": {
+            "Table": export("table", json!({ "Ref": "Table" })),
+            "TableArn": export("table-arn", json!({ "Fn::GetAtt": ["Table", "Arn"] })),
+            "Bucket": export("bucket", json!({ "Ref": "Bucket" })),
+            "BucketArn": export("bucket-arn", json!({ "Fn::GetAtt": ["Bucket", "Arn"] })),
+        },
+    })
+}
