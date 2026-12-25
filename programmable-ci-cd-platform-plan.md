@@ -794,7 +794,7 @@ Undeclared dependencies make cache correctness unreliable.
 
 **Granularity.** Actions in a job share a mutable workspace, so an earlier step can affect a later one without declaring it. The first cache therefore works on whole jobs: the key covers the job's full action list, and a hit skips the worker entirely. Caching individual actions waits until actions can run in isolated workspaces with enforced inputs.
 
-Dependency caches, such as the Cargo registry and `target/`, are a separate and simpler feature. They speed up a job but never replace its result, and a job must give the same result without them. They will help eCad first: none of its jobs is hermetic enough for result caching, since they use tools from the machine image and write into their sources.
+Dependency caches, such as the Cargo registry and `target/`, are a separate and simpler feature. They speed up a job but never replace its result, and a job must give the same result without them. They come first, though measuring showed that most of eCad's compiling is its own code, not its dependencies (Phase 8). Result caching can wait: none of eCad's jobs is hermetic enough for it, since they use tools from the machine image and write into their sources.
 
 ### 11.2 Action cache key
 
@@ -1389,26 +1389,101 @@ The control plane's own code against Moto, with a small server that acts like Gi
 
 ### Phase 8 — Caching and reproducibility
 
-**Deliverables**
+**Status:** planned on 26 December 2026, not started. Dependency caches come first. The result cache waits until a job qualifies for it.
 
-- Dependency caches for common toolchains.
-- Whole-job result cache (section 11.1).
+**What there is to save**
+
+From the logs of eCad's `core-arm` on AWS, 3 min 39 s in all (`core-x86` is much the same):
+
+| Part | Time | Could be saved by |
+|---|---|---|
+| Starting the machine | 21 s | Nothing here |
+| Installing the toolchain | 7 s | Little: it would have to be fetched from somewhere |
+| Fetching and compiling dependencies | About 13 s, with those that clippy checks | Keeping dependencies |
+| Compiling and checking eCad's own crates | About 87 s | Keeping what was built, when its source has not changed |
+| Running the tests | 90 s | Only a result cache, or more CPUs |
+
+So **keeping dependencies alone is not worth building**. It saves 13 seconds, less the time to move the cache. The larger part is eCad's own code, which is compiled again every time because Cargo goes by files' times, and we give every source file a new one. That was done on purpose: an old time beside a cached build can pass off old code as new.
+
+**The idea: give a file its old time back only if its contents are the same**
+
+The cache keeps a list of the sources it was built from, each with its SHA-256 and time. When the cache comes back, a file with the same contents gets the time in the list. Any other file is new, and gets the time now.
+
+Tried on a Mac with a copy of eCad's four core crates and four Cargo jobs, building tests without running them:
+
+| What changed since the last build | Time | Own crates compiled |
+|---|---|---|
+| Nothing kept | 38 s | 4 |
+| Nothing, but every file has a new time, as now | 29 s | 4 |
+| Nothing, with times put back | 0.3 s | None |
+| `ecad-server` | 1 s | 1 |
+| `ecad-core`, which the rest use | 31 s | 4 |
+
+Cargo's own answer, `-Z checksum-freshness`, compiled all four again when only times had changed. Why was not worked out. It also needs a nightly toolchain, and does nothing for other tools.
+
+Of eCad's 477 commits in the last 60 days, 219 (46%) changed nothing that the core jobs compile, going by which folders they touched. For those, a job should take about 2 min 10 s instead of 3 min 39 s. That is an estimate, allowing 10 seconds to move the cache. The rest gain nothing, and must not lose much. The saving is time: a job costs under a cent either way.
+
+**Decisions**
+
+| Question | Decision | Why |
+|---|---|---|
+| Where is this done? | In `executor-local`, which local runs and the worker share | Local runs gain first, and both stay the same |
+| When may times be put back? | Only if every cache the job declares came from the same earlier run | Otherwise a time could be older than something built from other contents |
+| What is in the list? | The job's inputs, before its first command | eCad's jobs write into their sources |
+| What names a cache? | Project, pipeline, job, cache, machine image, a hash of its key files and paths, and branch | A new image can have another compiler or library |
+| Who can write? | A run writes its own branch's cache. It reads that, then `main`'s | A branch cannot change what `main` reads |
+| Uncommitted changes? | Read only | Nobody else can see what they were built from |
+| When is it saved? | After the job succeeds or a command fails, not when it is stopped or lost | A failed test does not spoil what was compiled. Local runs do this already |
+| What if anything goes wrong? | Say so in the log, and start or finish without the cache | A cache must never fail a job |
+| How is it packed? | `zstd` | 1.3 GB packed in 1.2 s to 288 MB. `gzip`, which outputs use, took 7.6 s for 320 MB |
+| How does it stop growing? | Started afresh after 7 days, and dropped if over 2 GB packed. S3 deletes it after 14 | Cargo never removes old builds |
+
+**What is missing for this**
+
+- **A run does not say which project it is for.** Two projects with a `ci` pipeline would share caches. `pipe` will send a name taken from the repository's address, and `concurrency` groups can use it too, as they have the same fault.
+- **The branch and project are what the caller says.** That is enough while everyone who can submit is trusted. It must be proved before pull requests or other people use the platform.
+- `pipe` does not say when there are uncommitted changes.
+
+A job's own code can write to its cache, since it can use the worker's token. It reaches only the cache of its own project, job and branch.
+
+**Steps**
+
+Each is useful, tested and committed before the next.
+
+1. **Put times back in local runs.** Nothing on AWS changes. *`routing-cases` took 1 min 40 s the second time, nearly all of it compiling eCad's own crates, so this should show at once.*
+2. **Send the project and uncommitted changes with a run.**
+3. **Keep caches on AWS.** Links for the worker, a rule in S3 to delete them, and `--no-cache` with `--aws`. The log says whether each was found, its size, and how long it took to bring and to save.
+4. **Measure it on AWS**, a few cents for five runs: cold, unchanged, a changed `ecad-server`, a changed `ecad-core`, and `--no-cache`. *Needs the owner's approval.*
+5. **Decide whether to keep it.** Remove step 3 if an unchanged job does not save at least a minute, or a changed `ecad-core` costs more than 10 seconds.
+
+**Tests**
+
+- A changed, added, removed, renamed or reverted file is never taken for the one that was built, with Cargo and with Make.
+- A build that failed or was stopped half way does not count as done the next time.
+- A branch cannot change what `main` reads, and one project cannot read another's.
+- A cache that is missing, damaged, too big or slow never fails the job.
+- The matching tests of Phase 6 also run with caches full, here and on Moto.
+
+**Then: the result cache**
+
+A whole job is skipped if nothing it depends on has changed. Sections 11.1 to 11.4 have the design. No job qualifies yet: eCad's use tools from the machine image, fetch from the internet, and take the whole repository as input, so that a change to its documentation would count. Start when a job can say which files it reads and is slow enough to matter. It needs:
+
 - Enforcement of declared inputs and outputs for cacheable jobs.
-- Cache write rules by trust level.
-- Content digest calculation.
 - Toolchain and environment identity.
-- Action cache interface.
-- S3-backed content-addressable object storage.
-- Cache hit/miss reporting.
-- Conservative cache eligibility rules.
-- Cache correctness tests.
+- An action cache and content-addressable storage in S3.
+- Conservative rules for which jobs may use it.
 
-**Exit criteria**
+**Exit criteria for dependency caches**
+
+- A job whose sources have not changed compiles nothing again, on a different machine.
+- A changed input is always built again.
+- A run on a branch cannot alter what a run on `main` reads.
+- Every job gives the same result with caches empty and full.
+
+**Exit criteria for the result cache**
 
 - Repeated execution with identical declared inputs reuses results.
 - A changed input invalidates the affected job and the jobs that consume its changed outputs.
-- A lower-trust run cannot alter what a trusted run reads.
-- Cache objects can be reused across different ephemeral workers.
 - Non-hermetic actions are not incorrectly cached.
 
 ### Phase 9 — Additional provider and execution backends
@@ -1508,7 +1583,7 @@ Potential later work:
 | Interrupted jobs repeat side effects | `external_effects` for publishing and deployment |
 | Untrusted run poisons the cache | Write access by trust level and digest verification |
 | Cold machines make Rust builds slow | Measure in Phase 5; dependency caches first in Phase 8, or earlier |
-| A cached build of old code is reused | Give unpacked sources the current time; test with caches empty and full |
+| A cached build of old code is reused | Give unpacked sources the current time, unless their contents are what the cache was built from; test with caches empty and full |
 | Runaway cost | Timeouts, quotas, budget alert and three termination layers |
 | Infrastructure complexity grows too early | Validate compiler and local executor before full AWS deployment |
 | Provider differences undermine portability | Explicit capability negotiation and provider-specific escape hatches |
