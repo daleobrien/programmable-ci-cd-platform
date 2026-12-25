@@ -2,13 +2,28 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::{DAYS_LOGS_ARE_KEPT, Limits, NAME, import};
+use crate::{DAYS_LOGS_ARE_KEPT, Limits, NAME, arn, import};
 
 const FUNCTION_SECONDS: u32 = 30;
+/// It may have to ask for many machines before it's given one.
+const LAUNCHER_SECONDS: u32 = 180;
 
-fn arn(resource: &str) -> Value {
-    json!({ "Fn::GetAtt": [resource, "Arn"] })
-}
+/// A machine that says nothing for this long is lost. It starts to talk
+/// within a minute or two, and then does so every 30 seconds.
+const SILENCE_SECONDS: u32 = 240;
+
+/// Retries of a job, for each reason, and the first try.
+const MOST_TRIES: u64 = 2 * control_plane::MOST_RETRIES + 1;
+
+/// What comes from the machines stack. As parameters, because AWS won't
+/// change an export while another stack uses it, and images do change.
+pub const FROM_MACHINES: [&str; 5] = [
+    "LaunchTemplate",
+    "SecurityGroup",
+    "Subnets",
+    "ImageArm",
+    "ImageX86",
+];
 
 /// Something below one of the storage stack's ARNs.
 fn below(what: &str, path: &str) -> Value {
@@ -17,6 +32,12 @@ fn below(what: &str, path: &str) -> Value {
 
 fn allow(actions: &[&str], resource: Value) -> Value {
     json!({ "Effect": "Allow", "Action": actions, "Resource": resource })
+}
+
+/// Something that EC2 has here.
+fn ec2(resource: &str) -> Value {
+    let arn = "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:";
+    json!({ "Fn::Sub": format!("{arn}{resource}") })
 }
 
 fn role(service: &str, statements: Vec<Value>) -> Value {
@@ -38,10 +59,53 @@ fn role(service: &str, statements: Vec<Value>) -> Value {
 
 /// The functions, each with what it may do. The storage names here are the
 /// ones that `control-plane` uses.
-fn functions() -> [(&'static str, Vec<Value>); 4] {
+fn functions() -> [(&'static str, Vec<Value>); 6] {
     let table = || import("table-arn");
     let pipelines = || below("bucket-arn", "/pipelines/*");
     let send = || allow(&["sqs:SendMessage"], arn("Changes"));
+    let look = || allow(&["dynamodb:Query", "dynamodb:GetItem"], table());
+    let change = || {
+        let actions = ["dynamodb:Query", "dynamodb:GetItem", "dynamodb:UpdateItem"];
+        allow(&actions, table())
+    };
+    let load = || allow(&["s3:GetObject"], pipelines());
+    let any_machine = ec2("instance/*");
+    // These two can't be narrowed any further.
+    let find = || allow(&["ec2:DescribeInstances"], json!("*"));
+    let answer = allow(
+        &["states:SendTaskSuccess", "states:SendTaskHeartbeat"],
+        json!("*"),
+    );
+    let terminate = || {
+        let mut terminate = allow(&["ec2:TerminateInstances"], any_machine.clone());
+        terminate["Condition"] =
+            json!({ "StringEquals": { "aws:ResourceTag/pipe:platform": import("table") } });
+        terminate
+    };
+    // Only marked as ours, and only from our launch template.
+    let mut start = allow(&["ec2:RunInstances"], json!([any_machine, ec2("volume/*")]));
+    start["Condition"] = json!({
+        "StringEquals": { "aws:RequestTag/pipe:platform": import("table") },
+        "ArnLike": { "ec2:LaunchTemplate": ec2("launch-template/${LaunchTemplate}") },
+    });
+    let mut tag = allow(&["ec2:CreateTags"], json!([any_machine, ec2("volume/*")]));
+    tag["Condition"] = json!({ "StringEquals": { "ec2:CreateAction": "RunInstances" } });
+    let image = |of: &str| {
+        let arn = format!("arn:${{AWS::Partition}}:ec2:${{AWS::Region}}::image/${{{of}}}");
+        json!({ "Fn::Sub": arn })
+    };
+    let with = allow(
+        &["ec2:RunInstances"],
+        json!([
+            ec2("launch-template/${LaunchTemplate}"),
+            ec2("security-group/${SecurityGroup}"),
+            ec2("network-interface/*"),
+            ec2("spot-instances-request/*"),
+            ec2("subnet/*"),
+            image("ImageArm"),
+            image("ImageX86"),
+        ]),
+    );
     let mut pause = allow(&["dynamodb:UpdateItem"], table());
     pause["Condition"] =
         json!({ "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": ["PLATFORM"] } });
@@ -51,7 +115,12 @@ fn functions() -> [(&'static str, Vec<Value>); 4] {
             vec![
                 allow(&["dynamodb:Query", "dynamodb:PutItem"], table()),
                 pause,
-                allow(&["s3:PutObject"], pipelines()),
+                allow(
+                    &["s3:PutObject", "s3:GetObject"],
+                    json!([pipelines(), below("bucket-arn", "/sources/*")]),
+                ),
+                allow(&["s3:GetObject"], below("bucket-arn", "/outputs/*")),
+                allow(&["logs:GetLogEvents"], arn("JobLogs")),
                 send(),
             ],
         ),
@@ -71,17 +140,41 @@ fn functions() -> [(&'static str, Vec<Value>); 4] {
                 ),
             ],
         ),
+        ("Recorder", vec![change(), load(), send()]),
         (
-            "Recorder",
+            "Launcher",
+            vec![change(), load(), find(), terminate(), start, with, tag],
+        ),
+        (
+            "Worker",
             vec![
-                allow(&["dynamodb:Query", "dynamodb:UpdateItem"], table()),
-                send(),
+                change(),
+                load(),
+                answer,
+                allow(
+                    &["s3:GetObject"],
+                    json!([
+                        below("bucket-arn", "/sources/*"),
+                        below("bucket-arn", "/workers/*"),
+                    ]),
+                ),
+                allow(
+                    &["s3:GetObject", "s3:PutObject"],
+                    below("bucket-arn", "/outputs/*"),
+                ),
+                allow(
+                    &["logs:CreateLogStream", "logs:PutLogEvents"],
+                    arn("JobLogs"),
+                ),
             ],
         ),
         (
             "Waker",
             vec![
                 allow(&["dynamodb:Query"], below("table-arn", "/index/active")),
+                look(),
+                find(),
+                terminate(),
                 send(),
             ],
         ),
@@ -94,6 +187,7 @@ fn function(name: &str, limits: &Limits) -> Value {
         "PIPE_TABLE": import("table"),
         "PIPE_BUCKET": import("bucket"),
         "PIPE_QUEUE": { "Ref": "Changes" },
+        "PIPE_JOB_LOGS": { "Ref": "JobLogs" },
         "PIPE_MAX_JOBS": limits.jobs.to_string(),
         "PIPE_MAX_JOBS_PER_RUN": limits.jobs_per_run.to_string(),
         "PIPE_MAX_CPUS": limits.cpus.to_string(),
@@ -103,6 +197,26 @@ fn function(name: &str, limits: &Limits) -> Value {
     if name == "Scheduler" {
         environment["PIPE_STATE_MACHINE"] = json!({ "Ref": "Job" });
     }
+    if ["Launcher", "Worker"].contains(&name) {
+        let given = json!({
+            "PIPE_LAUNCH_TEMPLATE": { "Ref": "LaunchTemplate" },
+            "PIPE_SUBNETS": { "Ref": "Subnets" },
+            "PIPE_URL": { "Fn::GetAtt": ["Http", "ApiEndpoint"] },
+            "PIPE_IMAGE_AARCH64": { "Ref": "ImageArm" },
+            "PIPE_IMAGE_X86_64": { "Ref": "ImageX86" },
+            "PIPE_WORKER_AARCH64": { "Ref": "WorkerArm" },
+            "PIPE_WORKER_X86_64": { "Ref": "WorkerX86" },
+        });
+        let given = given.as_object().expect("just made").clone();
+        environment
+            .as_object_mut()
+            .expect("just made")
+            .extend(given);
+    }
+    let seconds = match name {
+        "Launcher" => LAUNCHER_SECONDS,
+        _ => FUNCTION_SECONDS,
+    };
     json!({
         "Type": "AWS::Lambda::Function",
         "Properties": {
@@ -111,7 +225,7 @@ fn function(name: &str, limits: &Limits) -> Value {
             "Handler": "bootstrap",
             "Code": { "S3Bucket": import("bucket"), "S3Key": { "Ref": "Program" } },
             "MemorySize": 256,
-            "Timeout": FUNCTION_SECONDS,
+            "Timeout": seconds,
             "Role": arn(&format!("{name}Role")),
             "LoggingConfig": { "LogGroup": { "Ref": format!("{name}Log") } },
             "Environment": { "Variables": environment },
@@ -119,8 +233,8 @@ fn function(name: &str, limits: &Limits) -> Value {
     })
 }
 
-/// The life of one job. There are no workers until Phase 5, so for now every
-/// job fails, and says why.
+/// The life of one job. Every attempt at it goes through `Terminate`, however
+/// it ends. The recorder says whether there is to be another.
 fn job(limits: &Limits) -> Value {
     let retry = json!([{
         "ErrorEquals": ["States.ALL"],
@@ -128,44 +242,96 @@ fn job(limits: &Limits) -> Value {
         "BackoffRate": 2,
         "MaxAttempts": 5,
     }]);
+    let catch = |next: &str| json!([{ "ErrorEquals": ["States.ALL"], "ResultPath": "$.outcome", "Next": next }]);
+    let hours = (limits.job_hours + 1) * MOST_TRIES;
     json!({
-        "StartAt": "RecordStart",
-        "TimeoutSeconds": (limits.job_hours + 1) * 3600,
+        "StartAt": "Run",
+        // Each try has its own limit; this is in case that goes wrong. Step
+        // Functions itself allows a year.
+        "TimeoutSeconds": hours * 3600,
         "States": {
-            "RecordStart": {
+            // Starts a machine, then waits for it to say that it's done.
+            "Run": {
                 "Type": "Task",
-                "Resource": "${Recorder}",
-                "Parameters": { "event": "started", "run.$": "$.run", "job.$": "$.job" },
+                "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+                "Parameters": {
+                    "FunctionName": "${Launcher}",
+                    "Payload": {
+                        "event": "launch",
+                        "run.$": "$.run",
+                        "job.$": "$.job",
+                        "attempt.$": "$.tries.attempt",
+                        "task_token.$": "$$.Task.Token",
+                    },
+                },
+                "TimeoutSecondsPath": "$.timeout",
+                "HeartbeatSeconds": SILENCE_SECONDS,
+                "ResultPath": "$.outcome",
+                "Retry": [
+                    // The machine had its chance, so these end the attempt.
+                    {
+                        "ErrorEquals": ["States.Timeout", "States.HeartbeatTimeout"],
+                        "MaxAttempts": 0,
+                    },
+                    // There was no machine to be had, or no way to ask.
+                    {
+                        "ErrorEquals": ["States.ALL"],
+                        "IntervalSeconds": 15,
+                        "BackoffRate": 2,
+                        "MaxAttempts": 4,
+                    },
+                ],
+                "Catch": catch("Terminate"),
+                "Next": "Terminate",
+            },
+            "Terminate": {
+                "Type": "Task",
+                "Resource": "${Launcher}",
+                "Parameters": { "event": "terminate", "run.$": "$.run", "job.$": "$.job" },
                 "ResultPath": null,
                 "Retry": retry,
+                // The waker will get it. How the job went still stands.
                 "Catch": [{
                     "ErrorEquals": ["States.ALL"],
-                    "ResultPath": "$.outcome",
-                    "Next": "RecordResult",
+                    "ResultPath": "$.not_terminated",
+                    "Next": "Record",
                 }],
-                "Next": "Execute",
+                "Next": "Record",
             },
-            "Execute": {
-                "Type": "Pass",
-                "Result": {
-                    "status": "failed",
-                    "reason": "this platform can't run commands yet",
-                },
-                "ResultPath": "$.outcome",
-                "Next": "RecordResult",
-            },
-            "RecordResult": {
+            "Record": {
                 "Type": "Task",
                 "Resource": "${Recorder}",
                 "Parameters": {
-                    "event": "finished",
                     "run.$": "$.run",
                     "job.$": "$.job",
                     "outcome.$": "$.outcome",
+                    "tries.$": "$.tries",
                 },
+                "ResultPath": "$.next",
                 "Retry": retry,
-                "End": true,
+                "Next": "Again",
             },
+            "Again": {
+                "Type": "Choice",
+                "Choices": [{
+                    "Variable": "$.next.again",
+                    "BooleanEquals": true,
+                    "Next": "Wait",
+                }],
+                "Default": "Done",
+            },
+            "Wait": {
+                "Type": "Wait",
+                "SecondsPath": "$.next.wait",
+                "Next": "Count",
+            },
+            "Count": {
+                "Type": "Pass",
+                "InputPath": "$.next.tries",
+                "ResultPath": "$.tries",
+                "Next": "Run",
+            },
+            "Done": { "Type": "Succeed" },
         },
     })
 }
@@ -259,6 +425,16 @@ pub fn control(limits: &Limits) -> Value {
         }),
     );
 
+    add(
+        "JobLogs".into(),
+        json!({
+            "Type": "AWS::Logs::LogGroup",
+            "DeletionPolicy": "Delete",
+            "UpdateReplacePolicy": "Delete",
+            "Properties": { "RetentionInDays": DAYS_LOGS_ARE_KEPT },
+        }),
+    );
+
     for (name, mut statements) in functions() {
         let log = format!("{name}Log");
         add(
@@ -299,11 +475,9 @@ pub fn control(limits: &Limits) -> Value {
         }),
     );
 
-    let call_recorder = allow(&["lambda:InvokeFunction"], arn("Recorder"));
-    add(
-        "JobRole".into(),
-        role("states.amazonaws.com", vec![call_recorder]),
-    );
+    let functions = json!([arn("Launcher"), arn("Recorder")]);
+    let call = allow(&["lambda:InvokeFunction"], functions);
+    add("JobRole".into(), role("states.amazonaws.com", vec![call]));
     add(
         "Job".into(),
         json!({
@@ -313,7 +487,10 @@ pub fn control(limits: &Limits) -> Value {
                 "RoleArn": arn("JobRole"),
                 // As text, since a template can't have the null that is in it.
                 "DefinitionString": job(limits).to_string(),
-                "DefinitionSubstitutions": { "Recorder": arn("Recorder") },
+                "DefinitionSubstitutions": {
+                    "Launcher": arn("Launcher"),
+                    "Recorder": arn("Recorder"),
+                },
             },
         }),
     );
@@ -359,21 +536,49 @@ pub fn control(limits: &Limits) -> Value {
             "Properties": { "Name": NAME, "ProtocolType": "HTTP" },
         }),
     );
-    add(
-        "HttpToApi".into(),
-        json!({
-            "Type": "AWS::ApiGatewayV2::Integration",
-            "Properties": {
-                "ApiId": { "Ref": "Http" },
-                "IntegrationType": "AWS_PROXY",
-                "IntegrationUri": arn("Api"),
-                "PayloadFormatVersion": "2.0",
-            },
-        }),
-    );
+    for function in ["Api", "Worker"] {
+        add(
+            format!("HttpTo{function}"),
+            json!({
+                "Type": "AWS::ApiGatewayV2::Integration",
+                "Properties": {
+                    "ApiId": { "Ref": "Http" },
+                    "IntegrationType": "AWS_PROXY",
+                    "IntegrationUri": arn(function),
+                    "PayloadFormatVersion": "2.0",
+                },
+            }),
+        );
+    }
+    // Machines have no AWS credentials to sign with. They show a token, which
+    // the worker function checks.
     for (name, route) in [
+        ("ProgramRoute", "GET /worker/program"),
+        ("RegisterRoute", "POST /worker/register"),
+        ("HeartbeatRoute", "POST /worker/heartbeat"),
+        ("WriteRoute", "POST /worker/logs"),
+        ("LinkRoute", "POST /worker/link"),
+        ("FinishRoute", "POST /worker/finish"),
+    ] {
+        add(
+            name.into(),
+            json!({
+                "Type": "AWS::ApiGatewayV2::Route",
+                "Properties": {
+                    "ApiId": { "Ref": "Http" },
+                    "RouteKey": route,
+                    "AuthorizationType": "NONE",
+                    "Target": { "Fn::Sub": "integrations/${HttpToWorker}" },
+                },
+            }),
+        );
+    }
+    for (name, route) in [
+        ("SourceRoute", "POST /sources"),
         ("SubmitRoute", "POST /runs"),
         ("StatusRoute", "GET /runs/{run}"),
+        ("LogsRoute", "GET /runs/{run}/jobs/{job}/logs"),
+        ("OutputRoute", "GET /runs/{run}/jobs/{job}/outputs/{output}"),
         ("PauseRoute", "POST /pause"),
         ("ResumeRoute", "POST /resume"),
     ] {
@@ -399,8 +604,9 @@ pub fn control(limits: &Limits) -> Value {
                 "StageName": "$default",
                 "AutoDeploy": true,
                 "DefaultRouteSettings": {
-                    "ThrottlingRateLimit": 10,
-                    "ThrottlingBurstLimit": 20,
+                    // Each machine asks about once a second at most.
+                    "ThrottlingRateLimit": 50,
+                    "ThrottlingBurstLimit": 100,
                 },
             },
         }),
@@ -409,8 +615,10 @@ pub fn control(limits: &Limits) -> Value {
         let arn = "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}";
         json!({ "Fn::Sub": format!("{arn}/{path}") })
     };
-    let from_http = permission("Api", "apigateway.amazonaws.com", calls("*"));
-    add("HttpPermission".into(), from_http);
+    for function in ["Api", "Worker"] {
+        let from_http = permission(function, "apigateway.amazonaws.com", calls("*"));
+        add(format!("HttpTo{function}Permission"), from_http);
+    }
     // For people and programs who start runs. Pausing is for whoever runs
     // the platform.
     add(
@@ -421,7 +629,11 @@ pub fn control(limits: &Limits) -> Value {
                 "Description": "Start pipe runs and see how they are going",
                 "PolicyDocument": { "Version": "2012-10-17", "Statement": [allow(
                     &["execute-api:Invoke"],
-                    json!([calls("$default/POST/runs"), calls("$default/GET/runs/*")]),
+                    json!([
+                        calls("$default/POST/sources"),
+                        calls("$default/POST/runs"),
+                        calls("$default/GET/runs/*"),
+                    ]),
                 )]},
             },
         }),
@@ -450,16 +662,28 @@ pub fn control(limits: &Limits) -> Value {
         );
     }
 
+    let mut parameters = json!({
+        "AlertEmail": { "Type": "String" },
+        "Program": {
+            "Type": "String",
+            "Description": "Where the functions' program is in the bucket",
+        },
+        "WorkerArm": {
+            "Type": "String",
+            "Description": "Where the program for ARM machines is in the bucket",
+        },
+        "WorkerX86": {
+            "Type": "String",
+            "Description": "Where the program for x86 machines is in the bucket",
+        },
+    });
+    for name in FROM_MACHINES {
+        parameters[name] = json!({ "Type": "String" });
+    }
     json!({
         "AWSTemplateFormatVersion": "2010-09-09",
         "Description": "pipe: takes runs and moves their jobs on",
-        "Parameters": {
-            "AlertEmail": { "Type": "String" },
-            "Program": {
-                "Type": "String",
-                "Description": "Where the functions' program is in the bucket",
-            },
-        },
+        "Parameters": parameters,
         "Resources": all,
         "Outputs": {
             "Url": { "Value": { "Fn::GetAtt": ["Http", "ApiEndpoint"] } },

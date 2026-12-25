@@ -1,6 +1,6 @@
 //! Which EC2 machines are enough for a job.
 
-use pipeline_ir::{Arch, Requires};
+use pipeline_ir::{Arch, Job, Requires};
 
 const GIB: u64 = 1 << 30;
 
@@ -43,9 +43,29 @@ pub struct Machine {
     price: u64,
 }
 
+/// The setting that says which machines a job may have.
+pub const ONLY: &str = "instance_types";
+
 /// Every machine that is enough and has as many CPUs as the cheapest, which
 /// comes first. Having several to try makes it likelier that AWS has one.
-pub fn choose(needs: &Requires) -> Vec<Machine> {
+pub fn choose(job: &Job) -> Vec<Machine> {
+    let mut extensions = job.extensions.iter();
+    let ours = extensions.find(|(id, _)| id.as_str() == "aws");
+    let only = ours.and_then(|(_, settings)| settings.get(ONLY));
+    let mut all = all(&job.requires);
+    if let Some(only) = only {
+        let only = only.as_array().map(Vec::as_slice).unwrap_or_default();
+        all.retain(|m| only.iter().any(|kind| *kind == *m.kind));
+    }
+    all.sort_by_key(|m| m.price);
+    if let Some(cpus) = all.first().map(|m| m.cpus) {
+        all.retain(|m| m.cpus == cpus);
+    }
+    all
+}
+
+/// Every machine that is enough.
+fn all(needs: &Requires) -> Vec<Machine> {
     let mut all = Vec::new();
     for (arch, family, gib, price) in FAMILIES {
         for (size, cpus) in SIZES {
@@ -66,59 +86,64 @@ pub fn choose(needs: &Requires) -> Vec<Machine> {
             }
         }
     }
-    all.sort_by_key(|m| m.price);
-    if let Some(cpus) = all.first().map(|m| m.cpus) {
-        all.retain(|m| m.cpus == cpus);
-    }
     all
 }
 
 /// How many CPUs the job's machine will have, if there is one for it.
-pub fn cpus(needs: &Requires) -> Option<u64> {
-    choose(needs).first().map(|m| m.cpus)
+pub fn cpus(job: &Job) -> Option<u64> {
+    choose(job).first().map(|m| m.cpus)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pipeline_ir::Os;
+    use pipeline_api::{Machine as Needs, Pipelines};
+    use serde_json::{Value, json};
 
     #[track_caller]
-    fn assert_chosen(arch: Arch, cpus: u64, gib: u64, expect: &[&str]) {
-        let chosen = choose(&Requires {
-            os: Os::Linux,
-            arch,
-            cpus,
-            memory_bytes: gib * GIB,
-            disk_bytes: GIB,
+    fn assert_chosen(arch: Arch, cpus: u64, gib: u64, only: Value, expect: &[&str]) {
+        let pipelines = Pipelines::new().add("test", |p| {
+            p.on_request();
+            let needs = Needs::linux(arch).cpus(cpus).memory_gib(gib);
+            let job = p.job("job", needs);
+            job.run("a", "true");
+            if !only.is_null() {
+                job.extension("aws", json!({ "instance_types": only }));
+            }
         });
-        let kinds: Vec<&str> = chosen.iter().map(|m| m.kind.as_str()).collect();
+        let document = pipelines.evaluate().pipelines.remove(0).document.unwrap();
+        let mut pipeline = pipeline_ir::parse(&document.to_string()).unwrap();
+        let (_, job) = pipeline.jobs.pop_first().unwrap();
+        let kinds: Vec<String> = choose(&job).into_iter().map(|m| m.kind).collect();
         assert_eq!(kinds, expect);
     }
 
     #[test]
     fn the_cheapest_that_is_enough_comes_first() {
-        let arm = Arch::Aarch64;
-        assert_chosen(arm, 1, 1, &["c8g.large", "m8g.large", "r8g.large"]);
+        let (arm, any) = (Arch::Aarch64, Value::Null);
+        let small = ["c8g.large", "m8g.large", "r8g.large"];
+        assert_chosen(arm, 1, 1, any.clone(), &small);
         // An "8 GB" machine doesn't have 8 GiB to give.
-        assert_chosen(arm, 4, 8, &["m8g.xlarge", "r8g.xlarge"]);
-        // Fewer CPUs with more memory each can cost less.
-        assert_chosen(arm, 1, 30, &["r8g.xlarge"]);
-        let big = [
-            "c7i.4xlarge",
-            "m7i-flex.4xlarge",
-            "m7i.4xlarge",
-            "c5d.4xlarge",
-            "r7i.4xlarge",
-        ];
-        assert_chosen(Arch::X86_64, 9, 30, &big);
+        assert_chosen(arm, 4, 8, any.clone(), &["m8g.xlarge", "r8g.xlarge"]);
+        // More memory can cost less than more CPUs.
+        assert_chosen(arm, 1, 30, any.clone(), &["r8g.xlarge"]);
+        let big = ["m7i-flex.4xlarge", "m7i.4xlarge", "r7i.4xlarge"];
+        assert_chosen(Arch::X86_64, 9, 32, any.clone(), &big);
+        assert_chosen(Arch::Any, 97, 1, any, &[]);
+    }
+
+    #[test]
+    fn a_job_can_say_which() {
         // eCad's routing eval.
-        assert_chosen(
-            arm,
-            96,
-            180,
-            &["c8g.24xlarge", "m8g.24xlarge", "r8g.24xlarge"],
-        );
-        assert_chosen(Arch::Any, 97, 1, &[]);
+        let one = json!(["c8g.24xlarge"]);
+        assert_chosen(Arch::Aarch64, 96, 180, one, &["c8g.24xlarge"]);
+        // Not if it isn't enough, or is nothing we know.
+        for wrong in [
+            json!(["c8g.large"]),
+            json!(["t4g.nano"]),
+            json!("c8g.24xlarge"),
+        ] {
+            assert_chosen(Arch::Aarch64, 96, 180, wrong, &[]);
+        }
     }
 }

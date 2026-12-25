@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use infrastructure::{Limits, budget, control, storage};
+use infrastructure::{FROM_MACHINES, Limits, budget, control, machines, storage};
 use serde_json::Value;
 
 const LIMITS: Limits = Limits {
@@ -51,7 +51,7 @@ fn cloudformation_takes_no_nulls() {
             _ => false,
         }
     }
-    for template in [budget(), storage(), control(&LIMITS)] {
+    for template in [budget(), storage(), machines(), control(&LIMITS)] {
         assert!(!has_null(&template));
     }
 }
@@ -70,7 +70,21 @@ fn control_imports_only_what_storage_exports() {
 }
 
 #[test]
+fn control_is_given_what_machines_makes() {
+    let machines = machines();
+    let made = machines["Outputs"].as_object().unwrap();
+    let made: BTreeSet<&str> = made.keys().map(String::as_str).collect();
+    assert_eq!(made, BTreeSet::from(FROM_MACHINES));
+}
+
+#[test]
 fn no_role_can_do_or_reach_everything() {
+    // AWS has no way to narrow these.
+    const ANYWHERE: [&str; 3] = [
+        "ec2:DescribeInstances",
+        "states:SendTaskSuccess",
+        "states:SendTaskHeartbeat",
+    ];
     let template = control(&LIMITS);
     let mut statements = 0;
     for (name, role) in of_type(&template, "AWS::IAM::Role") {
@@ -79,10 +93,16 @@ fn no_role_can_do_or_reach_everything() {
         each(&role["Policies"], "Statement", &mut |all| {
             for statement in all.as_array().unwrap() {
                 statements += 1;
-                assert_ne!(statement["Resource"], "*", "{name}");
                 for action in statement["Action"].as_array().unwrap() {
                     let action = action.as_str().unwrap();
                     assert!(!action.contains('*'), "{name}: {action}");
+                    let anywhere = statement["Resource"] == "*";
+                    assert_eq!(anywhere, ANYWHERE.contains(&action), "{name}: {action}");
+                    // Never a machine that isn't ours.
+                    if action == "ec2:TerminateInstances" {
+                        let tag = "aws:ResourceTag/pipe:platform";
+                        assert!(statement["Condition"]["StringEquals"][tag].is_object());
+                    }
                 }
             }
         });
@@ -91,12 +111,32 @@ fn no_role_can_do_or_reach_everything() {
 }
 
 #[test]
-fn nobody_calls_the_api_unsigned() {
+fn nothing_can_reach_a_machine_or_borrow_its_credentials() {
+    let template = machines();
+    for (name, group) in of_type(&template, "AWS::EC2::SecurityGroup") {
+        let into = &group["Properties"]["SecurityGroupIngress"];
+        assert_eq!(into.as_array().unwrap().len(), 0, "{name}");
+    }
+    for (_, launch) in of_type(&template, "AWS::EC2::LaunchTemplate") {
+        let data = &launch["Properties"]["LaunchTemplateData"];
+        assert_eq!(data["IamInstanceProfile"], Value::Null);
+        assert_eq!(data["InstanceInitiatedShutdownBehavior"], "terminate");
+        assert_eq!(data["MetadataOptions"]["HttpTokens"], "required");
+    }
+}
+
+#[test]
+fn only_machines_call_the_api_unsigned() {
     for (name, route) in of_type(&control(&LIMITS), "AWS::ApiGatewayV2::Route") {
-        assert_eq!(
-            route["Properties"]["AuthorizationType"], "AWS_IAM",
-            "{name}"
-        );
+        let route = &route["Properties"];
+        let key = route["RouteKey"].as_str().unwrap();
+        let (kind, function) = match key.contains(" /worker/") {
+            true => ("NONE", "HttpToWorker"),
+            false => ("AWS_IAM", "HttpToApi"),
+        };
+        assert_eq!(route["AuthorizationType"], kind, "{name}");
+        let target = route["Target"]["Fn::Sub"].as_str().unwrap();
+        assert!(target.contains(function), "{name}");
     }
 }
 
@@ -106,8 +146,9 @@ fn nothing_is_kept_or_runs_for_ever() {
     for (name, log) in of_type(&template, "AWS::Logs::LogGroup") {
         assert!(log["Properties"]["RetentionInDays"].is_u64(), "{name}");
     }
-    // Longer than a job may take, so that the job's own limit comes first.
-    assert_eq!(definition(&template)["TimeoutSeconds"], 31 * 3600);
+    // Longer than every try at a job, so that the job's own limit comes first.
+    let limit = definition(&template)["TimeoutSeconds"].as_u64().unwrap();
+    assert_eq!(limit, 11 * 31 * 3600);
     for (_, bucket) in of_type(&storage(), "AWS::S3::Bucket") {
         assert!(bucket["Properties"]["LifecycleConfiguration"].is_object());
     }
@@ -134,15 +175,21 @@ fn every_step_of_a_job_leads_to_another() {
     let job = definition(&control(&LIMITS));
     let steps = job["States"].as_object().unwrap();
     let mut named = BTreeSet::from([job["StartAt"].as_str().unwrap()]);
-    each(&job["States"], "Next", &mut |next| {
-        named.insert(next.as_str().unwrap());
-    });
+    for key in ["Next", "Default"] {
+        each(&job["States"], key, &mut |next| {
+            named.insert(next.as_str().unwrap());
+        });
+    }
     // None is missing, and none is never reached.
     assert_eq!(named, steps.keys().map(String::as_str).collect());
-    // However a job goes, how it ended is written down.
+    // However a try goes, its machine is terminated and how it ended is
+    // written down.
+    for (from, to) in [("Run", "Terminate"), ("Terminate", "Record")] {
+        assert_eq!(steps[from]["Next"], to);
+        assert_eq!(steps[from]["Catch"][0]["Next"], to);
+        assert_eq!(steps[from]["Catch"][0]["ErrorEquals"][0], "States.ALL");
+    }
     for (name, step) in steps.iter().filter(|(_, s)| s["Type"] == "Task") {
-        let last = step["End"] == true;
-        assert!(last || step["Catch"][0]["Next"] == "RecordResult", "{name}");
         assert!(step["Retry"].is_array(), "{name}");
     }
 }

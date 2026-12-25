@@ -31,7 +31,9 @@ use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_s3::config::RequestChecksumCalculation;
 use serde_json::{Value, json};
 
+pub use check::MOST_RETRIES;
 pub use check::check;
+pub use files::KEPT_DAYS;
 pub use store::{Job, JobStatus, Run, RunStatus};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -84,8 +86,9 @@ pub struct Image {
 }
 
 impl Settings {
-    pub fn from_environment() -> Result<Self> {
-        let text = |name: &str| std::env::var(name).map_err(|_| format!("{name} isn't set"));
+    /// Reads them from a function's environment.
+    pub fn read(variable: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let text = |name: &str| variable(name).ok_or_else(|| format!("{name} isn't set"));
         let number = |name: &str| -> Result<u64> {
             let text = text(name)?;
             Ok(text.parse().map_err(|_| format!("{name} is '{text}'"))?)

@@ -1,0 +1,33 @@
+#!/bin/bash
+# What every job's machine has. Jobs run as `pipe`, who can't become root.
+set -euxo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+# The first start of an Ubuntu image can still be busy with packages.
+cloud-init status --wait || true
+apt-get -o DPkg::Lock::Timeout=300 update
+apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends \
+  binaryen build-essential ca-certificates clang cmake curl git jq libssl-dev lld \
+  nodejs npm pkg-config python3 python3-pip python3-venv rsync unzip xz-utils zip zstd
+
+useradd --create-home --shell /bin/bash pipe
+
+export RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
+curl -fsS --proto '=https' https://sh.rustup.rs |
+  sh -s -- -y --no-modify-path --profile minimal --component clippy --component rustfmt
+# A job adds the toolchain that its own repository names.
+chown -R pipe: /opt/rustup
+ln -s /opt/cargo/bin/* /usr/local/bin/
+
+# A machine does one job and goes, so nothing should start by itself.
+systemctl disable apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service \
+  motd-news.timer man-db.timer || true
+apt-get clean
+
+# The way a job will have them.
+runuser -u pipe -- env -i HOME=/home/pipe PATH=/usr/local/bin:/usr/bin:/bin \
+  RUSTUP_HOME=/opt/rustup bash -euxc '
+    cargo --version; cargo clippy --version; cargo fmt --version
+    git --version; cc --version; python3 --version; node --version; npm --version
+    ! sudo -n true
+  '

@@ -52,6 +52,9 @@ const WORKING: &str = r#"case "$*" in
     sts*) echo 111122223333;;
     *list-stacks*) echo 1;;
     *OutputKey*Bucket*) echo the-bucket;;
+    *OutputKey*Table*) echo the-table;;
+    *OutputKey*pipe-machines*|*pipe-machines*OutputKey*) echo a-value;;
+    *describe-instances*) echo i-1 i-2;;
     *OutputKey*Url*) echo https://the-api;;
 esac"#;
 
@@ -98,6 +101,14 @@ fn deleting_stops_what_acts_first_and_the_budget_last() {
             "cloudformation wait stack-delete-complete --stack-name pipe-control",
             "cloudformation list-stacks",
             "cloudformation describe-stacks --stack-name pipe-storage",
+            "ec2 describe-instances --filters Name=tag:pipe:platform,Values=the-table",
+            "ec2 terminate-instances --instance-ids i-1 i-2 --region ap-southeast-4",
+            "ec2 wait instance-terminated --instance-ids i-1 i-2",
+            "cloudformation list-stacks",
+            "cloudformation delete-stack --stack-name pipe-machines",
+            "cloudformation wait stack-delete-complete --stack-name pipe-machines",
+            "cloudformation list-stacks",
+            "cloudformation describe-stacks --stack-name pipe-storage",
             "s3 rm --recursive --only-show-errors s3://the-bucket --region ap-southeast-4",
             "cloudformation list-stacks",
             "cloudformation delete-stack --stack-name pipe-storage",
@@ -123,9 +134,13 @@ fn deleting_what_is_not_there_does_nothing() {
 #[test]
 fn a_half_made_platform_can_be_deleted() {
     let unnamed = WORKING.replace("echo the-bucket", "echo None");
+    let unnamed = unnamed.replace("echo the-table", "echo None");
     let (worked, error, log) = Fake::new("unnamed", &unnamed).run(&["destroy"]);
     assert!(worked, "{error}");
-    assert!(!log.iter().any(|l| l.starts_with("s3")));
+    assert!(
+        !log.iter()
+            .any(|l| l.starts_with("s3") || l.starts_with("ec2"))
+    );
     let delete = "cloudformation delete-stack --stack-name pipe-storage";
     assert!(log.iter().any(|l| l.starts_with(delete)), "{log:#?}");
 }
@@ -143,12 +158,24 @@ fn deploying_starts_with_the_budget() {
             "cloudformation deploy --stack-name pipe-storage",
             "cloudformation describe-stacks --stack-name pipe-storage",
             "s3 cp --only-show-errors",
+            "s3 cp --only-show-errors",
+            "s3 cp --only-show-errors",
+            "cloudformation deploy --stack-name pipe-machines",
+            "cloudformation describe-stacks --stack-name pipe-machines",
+            "cloudformation describe-stacks --stack-name pipe-machines",
+            "cloudformation describe-stacks --stack-name pipe-machines",
+            "cloudformation describe-stacks --stack-name pipe-machines",
+            "cloudformation describe-stacks --stack-name pipe-machines",
             "cloudformation deploy --stack-name pipe-control",
             "cloudformation describe-stacks --stack-name pipe-control",
         ],
     );
     assert!(log[1].contains("MonthlyDollars=20") && log[1].contains("--region us-east-1"));
-    let key = log[4].split("s3://the-bucket/").nth(1).unwrap();
-    let key = key.split(' ').next().unwrap();
-    assert!(log[5].contains(&format!("Program={key}")), "{log:#?}");
+    let control = &log[13];
+    for (line, name) in [(4, "Program"), (5, "WorkerArm"), (6, "WorkerX86")] {
+        let key = log[line].split("s3://the-bucket/").nth(1).unwrap();
+        let key = key.split(' ').next().unwrap();
+        assert!(control.contains(&format!("{name}={key}")), "{log:#?}");
+    }
+    assert!(control.contains("ImageArm=a-value"), "{log:#?}");
 }

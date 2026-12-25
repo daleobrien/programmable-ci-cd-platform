@@ -2,7 +2,9 @@
 
 use serde_json::{Value, json};
 
-use crate::{DAYS_PIPELINES_ARE_KEPT, NAME, export};
+use control_plane::KEPT_DAYS;
+
+use crate::{DAYS_PIPELINES_ARE_KEPT, DAYS_SOURCES_ARE_KEPT, NAME, export};
 
 pub fn budget() -> Value {
     let notice = |kind: &str, percent: u32| {
@@ -47,6 +49,25 @@ pub fn budget() -> Value {
 }
 
 pub fn storage() -> Value {
+    let expire = |prefix: &str, days: u64| {
+        json!({
+            "Id": prefix.trim_end_matches('/').replace('/', "-"),
+            "Status": "Enabled",
+            "Prefix": prefix,
+            "ExpirationInDays": days,
+        })
+    };
+    let mut rules = vec![
+        expire("pipelines/", DAYS_PIPELINES_ARE_KEPT),
+        expire("sources/", DAYS_SOURCES_ARE_KEPT),
+        json!({
+            "Id": "unfinished-uploads",
+            "Status": "Enabled",
+            "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 },
+        }),
+    ];
+    // Each output goes under the number of days that it's kept.
+    rules.extend(KEPT_DAYS.map(|days| expire(&format!("outputs/{days}/"), days)));
     let attribute = |name: &str| json!({ "AttributeName": name, "AttributeType": "S" });
     let key = |hash: &str, range: &str| {
         json!([
@@ -93,19 +114,7 @@ pub fn storage() -> Value {
                         "RestrictPublicBuckets": true,
                     },
                     "OwnershipControls": { "Rules": [{ "ObjectOwnership": "BucketOwnerEnforced" }] },
-                    "LifecycleConfiguration": { "Rules": [
-                        {
-                            "Id": "pipelines",
-                            "Status": "Enabled",
-                            "Prefix": "pipelines/",
-                            "ExpirationInDays": DAYS_PIPELINES_ARE_KEPT,
-                        },
-                        {
-                            "Id": "unfinished-uploads",
-                            "Status": "Enabled",
-                            "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 },
-                        },
-                    ]},
+                    "LifecycleConfiguration": { "Rules": rules },
                 },
             },
             "BucketPolicy": {

@@ -113,7 +113,7 @@ async fn launch(
     };
     let first = usize::from(hash(&[run, id.as_str()]).as_bytes()[0]);
     for &spot in markets {
-        for machine in choose(&job.requires) {
+        for machine in choose(job) {
             for n in 0..settings.subnets.len() {
                 // Different jobs start with different zones.
                 let subnet = &settings.subnets[(first + n) % settings.subnets.len()];

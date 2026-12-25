@@ -274,7 +274,7 @@ impl Platform {
             ("created".into(), text(&run.created)),
         ])];
         items.extend(pipeline.jobs.iter().map(|(id, job)| {
-            let cpus = machines::cpus(&job.requires).unwrap_or(job.requires.cpus);
+            let cpus = machines::cpus(job).unwrap_or(job.requires.cpus);
             HashMap::from([
                 ("pk".to_string(), text(run_key(&run.id))),
                 ("sk".into(), text(job_key(id))),

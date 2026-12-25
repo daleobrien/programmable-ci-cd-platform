@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use clap::{Args, Parser, Subcommand};
-use infrastructure::{BUDGET_REGION, Limits, NAME, budget, control, storage};
+use infrastructure::{
+    BUDGET_REGION, FROM_MACHINES, Limits, NAME, budget, control, machines, storage,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -114,6 +116,7 @@ fn templates(folder: &Path, limits: &Limits) -> Result<()> {
     for (name, template) in [
         ("budget", budget()),
         ("storage", storage()),
+        ("machines", machines()),
         ("control", control(limits)),
     ] {
         let file = folder.join(format!("{name}.json"));
@@ -179,8 +182,10 @@ fn deploy(place: &Place, limits: &Limits, email: &str, dollars: u32) -> Result<(
     check_account(place)?;
     let folder = target()?.join("pipe-aws");
     templates(&folder, limits)?;
-    // Built first, so that nothing has been made if it doesn't build.
-    let (program, key) = package(&folder)?;
+    // Built first, so that nothing has been made if they don't build.
+    let functions = package(&folder)?;
+    let arm = worker("aarch64")?;
+    let x86 = worker("x86_64")?;
 
     let email = format!("AlertEmail={email}");
     let dollars = format!("MonthlyDollars={dollars}");
@@ -188,14 +193,25 @@ fn deploy(place: &Place, limits: &Limits, email: &str, dollars: u32) -> Result<(
     apply(BUDGET_REGION, &folder, "budget", &[&email, &dollars])?;
     apply(&place.region, &folder, "storage", &[])?;
     let bucket = stack_output(&place.region, "storage", "Bucket")?;
-    let to = format!("s3://{bucket}/{key}");
-    let from = program.to_string_lossy();
-    aws(
-        &place.region,
-        &["s3", "cp", "--only-show-errors", &from, &to],
-    )?;
-    let program = format!("Program={key}");
-    apply(&place.region, &folder, "control", &[&email, &program])?;
+    for (file, key) in [&functions, &arm, &x86] {
+        let (from, to) = (file.to_string_lossy(), format!("s3://{bucket}/{key}"));
+        let copy = ["s3", "cp", "--only-show-errors", &from, &to];
+        aws(&place.region, &copy)?;
+    }
+    eprintln!("the first time, or when the images change, this can take half an hour");
+    apply(&place.region, &folder, "machines", &[])?;
+    let mut parameters = vec![
+        email,
+        format!("Program={}", functions.1),
+        format!("WorkerArm={}", arm.1),
+        format!("WorkerX86={}", x86.1),
+    ];
+    for name in FROM_MACHINES {
+        let value = stack_output(&place.region, "machines", name)?;
+        parameters.push(format!("{name}={value}"));
+    }
+    let parameters: Vec<&str> = parameters.iter().map(String::as_str).collect();
+    apply(&place.region, &folder, "control", &parameters)?;
     println!("{}", stack_output(&place.region, "control", "Url")?);
     Ok(())
 }
@@ -224,6 +240,13 @@ fn destroy(place: &Place) -> Result<()> {
     // First what acts, then what it uses. The budget goes last, so that it
     // watches until the end.
     remove(&place.region, "control")?;
+    // Nothing starts machines now, and their network can't go before they do.
+    if exists(&place.region, "storage")?
+        && let Ok(table) = stack_output(&place.region, "storage", "Table")
+    {
+        terminate(&place.region, &table)?;
+    }
+    remove(&place.region, "machines")?;
     if exists(&place.region, "storage")? {
         // A bucket can't be deleted with anything in it. There is none to
         // name if the stack was never finished.
@@ -235,6 +258,27 @@ fn destroy(place: &Place) -> Result<()> {
         remove(&place.region, "storage")?;
     }
     remove(BUDGET_REGION, "budget")
+}
+
+/// Terminates every machine of the platform that has this table.
+fn terminate(region: &str, table: &str) -> Result<()> {
+    let ours = format!("Name=tag:pipe:platform,Values={table}");
+    let alive = "Name=instance-state-name,Values=pending,running,stopping,stopped";
+    let query = "Reservations[].Instances[].InstanceId";
+    let find = ["ec2", "describe-instances", "--filters", &ours, alive];
+    let found = aws(region, &[&find[..], &["--query", query]].concat())?;
+    let ids: Vec<&str> = found
+        .split_whitespace()
+        .filter(|id| *id != "None")
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    eprintln!("terminating {} machines", ids.len());
+    let terminate = ["ec2", "terminate-instances", "--instance-ids"];
+    aws(region, &[&terminate[..], &ids].concat())?;
+    let wait = ["ec2", "wait", "instance-terminated", "--instance-ids"];
+    aws(region, &[&wait[..], &ids].concat()).map(drop)
 }
 
 fn exists(region: &str, name: &str) -> Result<bool> {
@@ -314,9 +358,30 @@ fn package(folder: &Path) -> Result<(PathBuf, String)> {
     archive.write_all(&program).map_err(failed(&file))?;
     archive.finish().map_err(|e| e.to_string())?;
 
-    let hash: String = Sha256::digest(&program)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    Ok((file, format!("functions/{hash}.zip")))
+    Ok((file, format!("functions/{}.zip", hash(&program))))
+}
+
+/// Builds the program that runs jobs, for one processor. It holds all that it
+/// needs, so it runs whatever is on the image. A machine checks what it gets
+/// against the hash in the name.
+fn worker(arch: &str) -> Result<(PathBuf, String)> {
+    let build = format!("{arch}-unknown-linux-musl");
+    eprintln!("building the worker for {arch}");
+    let arguments = [
+        "zigbuild",
+        "--release",
+        "--locked",
+        "--quiet",
+        "-p",
+        "worker",
+    ];
+    output(cargo().args(arguments).args(["--target", &build]))?;
+    let file = target()?.join(build).join("release/pipe-worker");
+    let program = fs::read(&file).map_err(failed(&file))?;
+    Ok((file, format!("workers/{arch}-{}", hash(&program))))
+}
+
+fn hash(bytes: &[u8]) -> String {
+    let hash = Sha256::digest(bytes);
+    hash.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -3,12 +3,13 @@
 //! See `control-plane/tests/lifecycle.rs` for the stand-in, which has to be
 //! new each time. This also needs the `aws` command.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
 use aws_config::{BehaviorVersion, Region};
 use aws_sdk_dynamodb::config::Credentials;
 use control_plane::{Limits, Platform, Settings};
-use infrastructure::{control, storage};
+use infrastructure::{FROM_MACHINES, control, machines, storage};
 use pipeline_api::*;
 use serde_json::{Value, json};
 
@@ -64,35 +65,125 @@ fn create(name: &str, template: &Value, parameters: &[&str]) {
     aws(&create);
 }
 
-/// Does what Step Functions would with a definition.
-async fn execute(platform: &Platform, definition: &Value, mut data: Value) {
-    let mut at = definition["StartAt"].as_str().unwrap();
+/// The functions, each with the settings it was deployed with.
+struct Functions(BTreeMap<String, Platform>);
+
+impl Functions {
+    async fn call(&self, name: &str, event: Value) -> Result<Value, control_plane::Error> {
+        self.0[name].handle(name, event).await
+    }
+
+    async fn api(&self, route: &str, run: &str, body: &Value) -> Value {
+        let event = json!({
+            "routeKey": route,
+            "pathParameters": { "run": run },
+            "body": body.to_string(),
+            "requestContext": { "authorizer": { "iam": { "userArn": "someone" } } },
+        });
+        let answer = self.call("api", event).await.unwrap();
+        serde_json::from_str(answer["body"].as_str().unwrap()).unwrap()
+    }
+
+    async fn schedule(&self, run: &str) {
+        let body = json!({ "run": run }).to_string();
+        let message = json!({ "Records": [{ "body": body }] });
+        self.call("scheduler", message).await.unwrap();
+    }
+}
+
+/// Fills in a step's parameters from the state's data.
+fn fill(parameters: &Value, data: &Value) -> Value {
+    let Value::Object(map) = parameters else {
+        return parameters.clone();
+    };
+    let filled = map.iter().map(|(key, value)| match key.strip_suffix(".$") {
+        None => (key.clone(), fill(value, data)),
+        Some(key) => {
+            let path = value.as_str().unwrap();
+            let value = match path {
+                "$$.Task.Token" => "token".into(),
+                _ => at(data, path),
+            };
+            (key.into(), value)
+        }
+    });
+    filled.collect::<serde_json::Map<_, _>>().into()
+}
+
+fn at(data: &Value, path: &str) -> Value {
+    let pointer = path.strip_prefix('$').unwrap().replace('.', "/");
+    data.pointer(&pointer)
+        .unwrap_or_else(|| panic!("no {path} in {data}"))
+        .clone()
+}
+
+/// Does what Step Functions would with a definition. `outcomes` is how each
+/// machine says its job ended. Gives the steps that were taken.
+async fn execute(
+    functions: &Functions,
+    definition: &Value,
+    mut data: Value,
+    outcomes: &[Value],
+) -> Vec<String> {
+    let mut outcomes = outcomes.iter();
+    let mut step = definition["StartAt"].as_str().unwrap();
+    let mut taken = Vec::new();
     loop {
-        let state = &definition["States"][at];
+        taken.push(step.to_string());
+        let state = &definition["States"][step];
+        let mut next = &state["Next"];
         let result = match state["Type"].as_str().unwrap() {
-            "Pass" => state["Result"].clone(),
             "Task" => {
-                let given = state["Parameters"].as_object().unwrap().iter();
-                let given = given.map(|(key, value)| match key.strip_suffix(".$") {
-                    None => (key.clone(), value.clone()),
-                    Some(key) => {
-                        let path = value.as_str().unwrap().strip_prefix("$.").unwrap();
-                        (key.into(), data[path].clone())
+                let given = fill(&state["Parameters"], &data);
+                let resource = state["Resource"].as_str().unwrap();
+                match resource {
+                    "arn:aws:states:::lambda:invoke.waitForTaskToken" => {
+                        assert_eq!(given["FunctionName"], "${Launcher}");
+                        assert!(at(&data, state["TimeoutSecondsPath"].as_str().unwrap()).is_u64());
+                        let launch = functions.call("launcher", given["Payload"].clone());
+                        launch.await.unwrap();
+                        outcomes.next().unwrap().clone()
                     }
-                });
-                let event = given.collect::<serde_json::Map<_, _>>().into();
-                platform.handle("recorder", event).await.unwrap()
+                    "${Launcher}" => functions.call("launcher", given).await.unwrap(),
+                    "${Recorder}" => functions.call("recorder", given).await.unwrap(),
+                    other => panic!("can't call {other}"),
+                }
+            }
+            "Choice" => {
+                let choice = &state["Choices"][0];
+                let value = at(&data, choice["Variable"].as_str().unwrap());
+                next = match value == choice["BooleanEquals"] {
+                    true => &choice["Next"],
+                    false => &state["Default"],
+                };
+                Value::Null
+            }
+            "Wait" => {
+                assert!(at(&data, state["SecondsPath"].as_str().unwrap()).is_u64());
+                Value::Null
+            }
+            "Pass" => at(&data, state["InputPath"].as_str().unwrap()),
+            "Succeed" => {
+                assert!(outcomes.next().is_none());
+                return taken;
             }
             other => panic!("can't do {other}"),
         };
         if let Some(path) = state["ResultPath"].as_str() {
             data[path.strip_prefix("$.").unwrap()] = result;
         }
-        match state["Next"].as_str() {
-            Some(next) => at = next,
-            None => return assert_eq!(state["End"], true),
-        }
+        step = next.as_str().unwrap();
     }
+}
+
+fn stack_outputs(name: &str) -> BTreeMap<String, String> {
+    let query = "Stacks[0].Outputs[].[OutputKey, OutputValue]";
+    let stacks = ["cloudformation", "describe-stacks", "--stack-name", name];
+    let pairs = aws(&[&stacks[..], &["--query", query]].concat());
+    serde_json::from_value::<Vec<(String, String)>>(pairs)
+        .unwrap()
+        .into_iter()
+        .collect()
 }
 
 #[tokio::test]
@@ -122,46 +213,68 @@ async fn a_job_goes_through_what_the_templates_make() {
         body,
     ]);
     std::fs::remove_file(&program).unwrap();
-    let email = "ParameterKey=AlertEmail,ParameterValue=someone@example.com";
-    let program = "ParameterKey=Program,ParameterValue=program";
+
+    // Moto can't build images, so these are given to it.
+    let mut machines = machines();
+    let resources = machines["Resources"].as_object_mut().unwrap();
+    resources.retain(|_, r| !r["Type"].as_str().unwrap().starts_with("AWS::ImageBuilder"));
+    let outputs = machines["Outputs"].as_object_mut().unwrap();
+    outputs.retain(|name, _| !name.starts_with("Image"));
+    create("pipe-machines", &machines, &[]);
+    let mut given = stack_outputs("pipe-machines");
+    for name in ["ImageArm", "ImageX86"] {
+        let image = aws(&["ec2", "register-image", "--name", name]);
+        given.insert(name.into(), image["ImageId"].as_str().unwrap().into());
+    }
+    assert_eq!(
+        given.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        FROM_MACHINES.into()
+    );
+    for (name, value) in [
+        ("AlertEmail", "someone@example.com"),
+        ("Program", "program"),
+        ("WorkerArm", "workers/aarch64-abc"),
+        ("WorkerX86", "workers/x86_64-def"),
+    ] {
+        given.insert(name.into(), value.into());
+    }
+    // A comma would otherwise end the value.
+    let given = given.iter().map(|(name, value)| {
+        let value = value.replace(',', "\\,");
+        format!("ParameterKey={name},ParameterValue={value}")
+    });
+    let given: Vec<String> = given.collect();
+    let given: Vec<&str> = given.iter().map(String::as_str).collect();
     let mut control = control(&limits);
     // Moto passes over an HTTP API, and then can't give its address.
     control["Outputs"].as_object_mut().unwrap().remove("Url");
-    create("pipe-control", &control, &[email, program]);
+    for name in ["Launcher", "Worker"] {
+        let function = &mut control["Resources"][name]["Properties"];
+        function["Environment"]["Variables"]["PIPE_URL"] = json!("https://api.test");
+    }
+    create("pipe-control", &control, &given);
 
-    // The functions' settings, as they were deployed.
-    let functions = aws(&["lambda", "list-functions"]);
-    let functions = functions["Functions"].as_array().unwrap();
-    assert_eq!(functions.len(), 4);
-    let variables = |f: &Value| f["Environment"]["Variables"].clone();
-    let mut all = functions.iter().map(variables);
-    let set = all.find(|v| v["PIPE_FUNCTION"] == "scheduler").unwrap();
-    let text = |name: &str| set[name].as_str().unwrap().to_string();
-    let number = |name: &str| text(name).parse().unwrap();
     let config = aws_config::defaults(BehaviorVersion::latest())
         .region(Region::new(REGION))
         .credentials_provider(Credentials::new("test", "test", None, None, "test"))
         .endpoint_url(stand_in())
         .load()
         .await;
-    let settings = Settings {
-        table: text("PIPE_TABLE"),
-        bucket: text("PIPE_BUCKET"),
-        queue: text("PIPE_QUEUE"),
-        state_machine: text("PIPE_STATE_MACHINE"),
-        limits: Limits {
-            jobs: number("PIPE_MAX_JOBS"),
-            jobs_per_run: number("PIPE_MAX_JOBS_PER_RUN"),
-            cpus: number("PIPE_MAX_CPUS"),
-            job_hours: number("PIPE_MAX_JOB_HOURS"),
-        },
-    };
-    let platform = Platform::new(&config, settings);
+    let deployed = aws(&["lambda", "list-functions"]);
+    let deployed = deployed["Functions"].as_array().unwrap().iter();
+    let functions = deployed.map(|function| {
+        let set = &function["Environment"]["Variables"];
+        let settings = Settings::read(|name| Some(set[name].as_str()?.into())).unwrap();
+        let name = set["PIPE_FUNCTION"].as_str().unwrap().to_string();
+        (name, Platform::new(&config, settings))
+    });
+    let functions = Functions(functions.collect());
+    assert_eq!(functions.0.len(), 6);
 
     let evaluation = Pipelines::new().add("test", |p| {
         p.on_request();
         let job = p.job("job", Machine::linux(Arch::Any));
-        job.run("a", "true");
+        job.retry_lost_machine(1).run("a", "true");
         let after = p.job("after", Machine::linux(Arch::Any));
         after.needs(&job).run("a", "true");
     });
@@ -172,38 +285,46 @@ async fn a_job_goes_through_what_the_templates_make() {
         "pipeline": pipeline,
         "commit": "0".repeat(40),
     });
-    let call = |route: &str, run: &str| {
-        json!({
-            "routeKey": route,
-            "pathParameters": { "run": run },
-            "body": submission.to_string(),
-            "requestContext": { "authorizer": { "iam": { "userArn": "someone" } } },
-        })
-    };
-    let answer = platform
-        .handle("api", call("POST /runs", ""))
-        .await
-        .unwrap();
-    let body: Value = serde_json::from_str(answer["body"].as_str().unwrap()).unwrap();
-    let run = body["run"].as_str().unwrap();
+    let answer = functions.api("POST /runs", "", &submission).await;
+    let run = answer["run"].as_str().unwrap();
+    functions.schedule(run).await;
 
-    let message = json!({ "Records": [{ "body": json!({ "run": run }).to_string() }] });
-    platform.handle("scheduler", message.clone()).await.unwrap();
+    // What the scheduler really gave the state machine.
+    let machine = &stack_outputs("pipe-control")["StateMachine"];
+    let list = [
+        "stepfunctions",
+        "list-executions",
+        "--state-machine-arn",
+        machine,
+    ];
+    let executions = aws(&list);
+    let execution = executions["executions"][0]["executionArn"]
+        .as_str()
+        .unwrap();
+    let describe = ["stepfunctions", "describe-execution", "--execution-arn"];
+    let input = aws(&[&describe[..], &[execution]].concat());
+    let input = serde_json::from_str(input["input"].as_str().unwrap()).unwrap();
     let definition = control["Resources"]["Job"]["Properties"]["DefinitionString"].as_str();
-    let definition = &serde_json::from_str(definition.unwrap()).unwrap();
-    execute(&platform, definition, json!({ "run": run, "job": "job" })).await;
-    platform.handle("scheduler", message).await.unwrap();
+    let definition = serde_json::from_str(definition.unwrap()).unwrap();
+    let outcomes = [
+        json!({ "status": "lost", "reason": "AWS took its machine back" }),
+        json!({ "status": "failed", "reason": "'a' exited with 1" }),
+    ];
+    let taken = execute(&functions, &definition, input, &outcomes).await;
+    let once = ["Run", "Terminate", "Record", "Again"];
+    assert_eq!(taken[..4], once);
+    assert_eq!(taken[4..6], ["Wait", "Count"]);
+    assert_eq!(taken[6..10], once);
+    assert_eq!(taken[10..], ["Done"]);
+    functions.schedule(run).await;
 
-    let answer = platform
-        .handle("api", call("GET /runs/{run}", run))
-        .await
-        .unwrap();
-    let body: Value = serde_json::from_str(answer["body"].as_str().unwrap()).unwrap();
+    let body = functions.api("GET /runs/{run}", run, &json!({})).await;
     assert_eq!(body["status"], "failed");
-    assert_eq!(
-        body["jobs"]["job"]["reason"],
-        "this platform can't run commands yet"
-    );
-    assert!(body["jobs"]["job"]["started"].is_string());
+    let job = &body["jobs"]["job"];
+    assert_eq!(job["reason"], "'a' exited with 1");
+    assert_eq!(job["attempt"], 2);
     assert_eq!(body["jobs"]["after"]["status"], "skipped");
+    let query = "Reservations[].Instances[].State.Name";
+    let machines = aws(&["ec2", "describe-instances", "--query", query]);
+    assert_eq!(machines, json!(["terminated", "terminated"]));
 }

@@ -31,8 +31,8 @@ pub fn check(pipeline: &Pipeline, limits: &Limits) -> Vec<Problem> {
             let why = "AWS runs only Linux jobs; run this one on a Mac or on GitHub";
             refuse(at(), why.into());
         }
-        match machines::cpus(&job.requires) {
-            None => refuse(at(), "needs more than any machine here has".into()),
+        match machines::cpus(job) {
+            None => refuse(at(), "needs more than any machine it could have".into()),
             Some(cpus) if cpus > limits.cpus => {
                 let most = limits.cpus;
                 refuse(
@@ -70,7 +70,7 @@ pub fn check(pipeline: &Pipeline, limits: &Limits) -> Vec<Problem> {
             );
         }
         for (_, settings) in job.extensions.iter().filter(|(id, _)| ours(id)) {
-            for key in settings.keys() {
+            for key in settings.keys().filter(|key| *key != machines::ONLY) {
                 refuse(at(), format!("aws has no setting '{key}' for a job"));
             }
         }

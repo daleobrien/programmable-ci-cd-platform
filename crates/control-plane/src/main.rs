@@ -7,7 +7,7 @@ use serde_json::Value;
 async fn main() -> Result<(), Error> {
     lambda_runtime::tracing::init_default_subscriber();
     let function = &std::env::var("PIPE_FUNCTION")?;
-    let settings = Settings::from_environment()?;
+    let settings = Settings::read(|name| std::env::var(name).ok())?;
     let config = aws_config::load_defaults(BehaviorVersion::latest()).await;
     let platform = &Platform::new(&config, settings);
     lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| {
