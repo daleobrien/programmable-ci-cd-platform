@@ -8,6 +8,10 @@ use crate::{NAME, arn};
 /// Installs what is on every machine. It runs as root.
 const TOOLS: &str = include_str!("tools.sh");
 
+/// Where AWS lists Canonical's newest images. Minimal leaves out what is only
+/// for people who log in, and starts sooner.
+const BASE: &str = "/aws/service/canonical/ubuntu/server-minimal/24.04/stable/current";
+
 /// Ubuntu's own images are 8 GB.
 const IMAGE_GIB: u32 = 16;
 
@@ -206,7 +210,7 @@ fn images(add: &mut impl FnMut(String, &str, Value)) {
     let tools = tools.to_string();
     // Neither a component nor a recipe can change, so a new one needs a new
     // name. That makes a new image, and then the old one is deleted.
-    let hash: String = Sha256::digest(format!("{tools} {IMAGE_GIB}"))
+    let hash: String = Sha256::digest(format!("{tools} {BASE} {IMAGE_GIB}"))
         .iter()
         .take(5)
         .map(|b| format!("{b:02x}"))
@@ -229,9 +233,7 @@ fn images(add: &mut impl FnMut(String, &str, Value)) {
     } in KINDS
     {
         let lower = name.to_lowercase();
-        let parent = format!(
-            "ssm:/aws/service/canonical/ubuntu/server/24.04/stable/current/{ubuntu}/hvm/ebs-gp3/ami-id"
-        );
+        let parent = format!("ssm:{BASE}/{ubuntu}/hvm/ebs-gp3/ami-id");
         add(
             format!("Recipe{name}"),
             "AWS::ImageBuilder::ImageRecipe",
@@ -273,6 +275,9 @@ fn images(add: &mut impl FnMut(String, &str, Value)) {
                 // The script checks what it installed. A second machine to
                 // do that again would double the time.
                 "ImageTestsConfiguration": { "ImageTestsEnabled": false },
+                // A list of the image's packages, which takes minutes to make
+                // and nothing reads.
+                "EnhancedImageMetadataEnabled": false,
                 "DeletionSettings": { "ExecutionRole": arn("CleanerRole") },
             }),
         );

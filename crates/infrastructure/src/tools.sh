@@ -20,8 +20,11 @@ chown -R pipe: /opt/rustup
 ln -s /opt/cargo/bin/* /usr/local/bin/
 
 # A machine does one job and goes, so nothing should start by itself.
-systemctl disable apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service \
-  motd-news.timer man-db.timer || true
+# One at a time, as a minimal image may not have them all.
+for unit in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service \
+  motd-news.timer man-db.timer; do
+  systemctl disable "$unit" || true
+done
 apt-get clean
 
 # The way a job will have them.
