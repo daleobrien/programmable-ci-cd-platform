@@ -1,11 +1,12 @@
 //! Running one job.
 
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pipeline_ir::{
     CacheBase, Command as Run, ContextValue, Environment, Id, Input, Job, JobOutput, Origin,
@@ -16,6 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::files;
 use crate::process::{self, Ended, Sink, Stop};
 use crate::run::{Attempt, Event, Outcome, Shared};
+use crate::times::{self, Given, Times};
 
 /// Only what a command needs to find its tools and speak the user's language.
 /// Everything else a job uses it must declare.
@@ -33,6 +35,8 @@ struct Running<'a> {
     stop: &'a Stop,
     folder: PathBuf,
     say: Sink,
+    /// The times of this attempt's inputs, if it has caches.
+    given: RefCell<Option<Given>>,
 }
 
 /// Why an attempt didn't succeed.
@@ -64,7 +68,11 @@ pub fn run_once(shared: &Shared, id: &Id, stop: &Stop, attempt: u64) -> Attempt 
         Ok(running) => running,
         Err(why) => return Attempt::Broken(why),
     };
-    match running.attempt(attempt) {
+    let result = running.attempt(attempt);
+    if !matches!(result, Err(Trouble::Stopped)) {
+        running.keep_caches();
+    }
+    match result {
         Ok(()) => Attempt::Succeeded,
         Err(Trouble::Stopped) => Attempt::Cancelled,
         Err(Trouble::Failed(why)) => Attempt::Failed(why),
@@ -102,6 +110,7 @@ impl<'a> Running<'a> {
             stop,
             folder,
             say,
+            given: RefCell::default(),
         })
     }
 
@@ -109,10 +118,7 @@ impl<'a> Running<'a> {
         let last = self.job.retry.command_failure + 1;
         for attempt in 1.. {
             let result = self.attempt(attempt);
-            // Even after a failure: what was built is still worth having.
-            if let Err(why) = self.put_caches_away() {
-                (self.say)(&format!("couldn't keep a cache: {why}"));
-            }
+            self.keep_caches();
             match result {
                 Ok(()) => {
                     self.tidy();
@@ -132,6 +138,13 @@ impl<'a> Running<'a> {
             }
         }
         unreachable!("the last attempt returns")
+    }
+
+    /// Even after a failure: what was built is still worth having.
+    fn keep_caches(&self) {
+        if let Err(why) = self.put_caches_away() {
+            (self.say)(&format!("couldn't keep a cache: {why}"));
+        }
     }
 
     /// Leaves only the log and outputs. A failed job's files stay, to look at.
@@ -189,13 +202,24 @@ impl<'a> Running<'a> {
             };
             files::copy(&from, &workspace.join(input.path.as_str()))?;
         }
+        let mut resumed = None;
         if let Some((path, saved)) = &checkpoint
             && saved.exists()
         {
             files::remove(path)?;
             files::rename(saved, path)?;
+            // An earlier attempt made these, so they aren't inputs.
+            resumed = Some(path.as_path());
         }
-        self.bring_caches()
+        if self.job.dependency_caches.is_empty() {
+            return Ok(());
+        }
+        // Before the caches are among them.
+        let inputs = times::inputs(&workspace, resumed)?;
+        let old = self.bring_caches()?;
+        let given = times::give(&workspace, inputs, old.as_ref())?;
+        self.given.replace(Some(given));
+        Ok(())
     }
 
     /// Each path of each cache: where the job has it, and where it's kept.
@@ -215,8 +239,9 @@ impl<'a> Running<'a> {
             })
     }
 
-    /// Moves caches in, dropping those kept for other key files.
-    fn bring_caches(&self) -> Result<(), String> {
+    /// Moves caches in, dropping those kept for other key files. Gives the
+    /// times that go with them, if they were all kept together.
+    fn bring_caches(&self) -> Result<Option<Times>, String> {
         for (id, cache) in &self.job.dependency_caches {
             let mut hash = Sha256::new();
             for file in &cache.key_files {
@@ -229,13 +254,21 @@ impl<'a> Running<'a> {
             hash.update(format!("{:?}", cache.paths));
             let key: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
             let kept = self.shared.cache_folder(self.id, id);
-            let same = fs::read_to_string(kept.join("key")).is_ok_and(|k| k == key);
-            if !same || !self.shared.use_caches {
+            let same = || fs::read_to_string(kept.join("key")).is_ok_and(|k| k == key);
+            if let Some(bring) = &self.shared.bring
+                && self.shared.use_caches
+                && !same()
+            {
+                files::remove(&kept)?;
+                bring(id, &key, &kept);
+            }
+            if !same() || !self.shared.use_caches {
                 files::remove(&kept)?;
                 files::at(&kept, fs::create_dir_all(&kept))?;
                 files::at(&kept, fs::write(kept.join("key"), key))?;
             }
         }
+        let mut old = self.take_times()?;
         for (path, kept) in self.cached() {
             if !kept.exists() {
                 continue;
@@ -245,20 +278,58 @@ impl<'a> Running<'a> {
                     "not using a cache: {} came with the inputs",
                     path.display()
                 ));
+                old = None;
             } else {
                 files::rename(&kept, &path)?;
             }
         }
-        Ok(())
+        Ok(old)
+    }
+
+    fn times_files(&self) -> impl Iterator<Item = PathBuf> {
+        let caches = self.job.dependency_caches.keys();
+        caches.map(|id| self.shared.cache_folder(self.id, id).join("times"))
+    }
+
+    /// The times kept with the caches, if it was at one time. They are only
+    /// good once: the caches are about to change.
+    fn take_times(&self) -> Result<Option<Times>, String> {
+        let mut all = Vec::new();
+        for file in self.times_files() {
+            all.push(Times::read(&file));
+            files::remove(&file)?;
+        }
+        let first = all[0].take();
+        let together = |first: &Times| {
+            let mut others = all[1..].iter();
+            others.all(|t| t.as_ref().is_some_and(|t| t.stamp == first.stamp))
+        };
+        Ok(first.filter(together))
     }
 
     fn put_caches_away(&self) -> Result<(), String> {
+        // First, as taking caches out changes the folders they were in.
+        let times = self.given.take().map(|given| {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let stamp = format!(
+                "{}-{}",
+                self.shared.run_id,
+                now.unwrap_or_default().as_nanos()
+            );
+            given.untouched(&self.workspace(), &stamp)
+        });
         for (path, kept) in self.cached() {
             // Without a key the job never got as far as using it.
             let keyed = kept.with_file_name("key").exists();
             if keyed && path.exists() {
                 files::remove(&kept)?;
                 files::rename(&path, &kept)?;
+            }
+        }
+        // Last, so that there are none unless every cache is in place.
+        if let Some(times) = times {
+            for file in self.times_files() {
+                times.write(&file)?;
             }
         }
         Ok(())

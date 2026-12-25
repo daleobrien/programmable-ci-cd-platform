@@ -12,7 +12,8 @@
 //! jobs/<job>/workspace, home, tmp
 //! jobs/<job>/outputs/<output>/<its own name>
 //! jobs/<job>/log
-//! caches/<job>/<cache>           kept for the next run
+//! caches/<job>/<cache>           kept for the next run, with the times of the
+//!                                inputs it was built from
 //! ```
 //!
 //! A job's folders are in the same place every time, because Cargo and other
@@ -25,9 +26,11 @@ mod job;
 mod process;
 mod run;
 pub mod sources;
+mod times;
 
 pub use host::Host;
 pub use process::Stop;
 pub use run::{
-    Attempt, Event, Finished, Outcome, Report, Settings, Single, output_path, run, state_folder,
+    Attempt, Bring, Event, Finished, Outcome, Report, Settings, Single, output_path, run,
+    state_folder,
 };

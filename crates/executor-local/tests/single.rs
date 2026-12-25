@@ -34,6 +34,8 @@ fn single(name: &str, job: &str, define: impl FnOnce(&Pipeline)) -> Single {
         run_id: "run".into(),
         commit: "abc".into(),
         attempt: 2,
+        use_caches: true,
+        bring: None,
     }
 }
 

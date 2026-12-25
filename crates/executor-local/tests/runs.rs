@@ -484,6 +484,141 @@ fn caches_last_until_their_key_files_change() {
     assert_eq!(count(&mut bench), 2);
 }
 
+/// Runs a job that has Make build something from two files and a third that
+/// need not be there. Gives what Make built again.
+fn made(bench: &mut Bench, first: &str) -> Vec<String> {
+    let script = format!(
+        "{first}\ncd code; mkdir -p built; make --silent 2>&1 | grep -v 'up to date' || true"
+    );
+    bench.run(|p| {
+        let make = job(p, "make");
+        make.input(&p.source("code"), "code");
+        let cache = |path: &str| {
+            let cache = DependencyCache::new().workspace_path(path);
+            cache.key_file("code/Makefile")
+        };
+        make.cache("built", cache("code/built"));
+        make.cache("other", cache("other"));
+        make.run("a", &script);
+    });
+    let printed = bench.printed.lock().unwrap();
+    let lines = printed.iter().filter_map(|l| l.strip_prefix("make: "));
+    let lines = lines.filter(|l| !l.starts_with("== "));
+    lines.map(String::from).collect()
+}
+
+fn makes() -> Bench {
+    let bench = Bench::new();
+    bench.write(
+        "Makefile",
+        "all: built/a built/b\nbuilt/%: %.txt $(wildcard more)\n\tcp $< $@; echo $* $$(cat $@)\n",
+    );
+    bench.write("a.txt", "1");
+    bench.write("b.txt", "1");
+    bench
+}
+
+#[test]
+fn only_what_changed_is_built_again() {
+    let mut bench = makes();
+    assert_eq!(made(&mut bench, ""), ["a 1", "b 1"]);
+    // A run started within the same second gives new files a time that is
+    // still to come, and what is built from those is built once more.
+    let apart = || std::thread::sleep(Duration::from_millis(1100));
+    apart();
+    assert_eq!(made(&mut bench, ""), [""; 0]);
+    bench.write("a.txt", "2");
+    apart();
+    assert_eq!(made(&mut bench, ""), ["a 2"]);
+    // As it was, but not as it was last built.
+    bench.write("a.txt", "1");
+    apart();
+    assert_eq!(made(&mut bench, ""), ["a 1"]);
+    bench.write("more", "");
+    apart();
+    assert_eq!(made(&mut bench, ""), ["a 1", "b 1"]);
+    apart();
+    assert_eq!(made(&mut bench, ""), [""; 0]);
+    // It isn't known what the caches were built from if one is lost.
+    let state = &bench.settings.state;
+    fs::remove_dir_all(state.join("caches/make/other")).unwrap();
+    apart();
+    assert_eq!(made(&mut bench, ""), ["a 1", "b 1"]);
+}
+
+#[test]
+fn what_a_job_changed_before_building_is_new_the_next_time() {
+    let mut bench = makes();
+    assert_eq!(made(&mut bench, "echo 9 > code/a.txt"), ["a 9", "b 1"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(made(&mut bench, ""), ["a 1"]);
+    // The same, hiding it by keeping the time, and by putting it back.
+    let hide = "touch -r code/a.txt t; echo 8 > code/a.txt; touch -r t code/a.txt; \
+                rm code/built/a";
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(made(&mut bench, hide), ["a 8"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(made(&mut bench, ""), ["a 1"]);
+    let undo = "echo 7 > code/a.txt; rm code/built/a; make -s -C code; echo -n 1 > code/a.txt; \
+                touch -t 200001010000 code/a.txt";
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(made(&mut bench, undo), ["a 7"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(made(&mut bench, ""), ["a 1"]);
+}
+
+#[test]
+fn what_failed_half_way_is_built_the_next_time() {
+    let mut bench = makes();
+    assert_eq!(made(&mut bench, ""), ["a 1", "b 1"]);
+    bench.write("a.txt", "2");
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(made(&mut bench, "exit 1"), [""; 0]);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(made(&mut bench, ""), ["a 2"]);
+}
+
+#[test]
+fn cargo_builds_only_what_changed() {
+    let mut bench = Bench::new();
+    let project = bench.settings.project.clone();
+    for name in ["one", "two"] {
+        fs::create_dir_all(project.join(name).join("src")).unwrap();
+        let toml = format!("[package]\nname = \"{name}\"\nedition = \"2024\"\n");
+        bench.write(&format!("{name}/Cargo.toml"), &toml);
+    }
+    bench.write("two/Cargo.toml", "[package]\nname = \"two\"\nedition = \"2024\"\n[dependencies]\none = { path = \"../one\" }\n");
+    bench.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"one\", \"two\"]\nresolver = \"3\"\n",
+    );
+    bench.write("one/src/lib.rs", "pub const N: u32 = 1;");
+    bench.write("two/src/main.rs", "fn main() { println!(\"{}\", one::N) }");
+    let build = |bench: &mut Bench| {
+        std::thread::sleep(Duration::from_millis(1100));
+        let report = bench.run(|p| {
+            let build = job(p, "build");
+            build.input(&p.source("code"), "code");
+            let cache = DependencyCache::new().workspace_path("code/target");
+            build.cache("cargo", cache.key_file("code/Cargo.toml"));
+            build.run("a", "cd code; cargo build --offline 2>&1 | grep -o 'Compiling [a-z]*' || true; target/debug/two");
+        });
+        assert!(!report.failed(), "{:?}", bench.printed);
+        bench.printed.lock().unwrap()[1..]
+            .join(" ")
+            .replace("build: ", "")
+    };
+    assert_eq!(build(&mut bench), "Compiling one Compiling two 1");
+    assert_eq!(build(&mut bench), "1");
+    bench.write(
+        "two/src/main.rs",
+        "fn main() { println!(\"{}\", one::N + 1) }",
+    );
+    assert_eq!(build(&mut bench), "Compiling two 2");
+    bench.write("one/src/lib.rs", "pub const N: u32 = 5;");
+    assert_eq!(build(&mut bench), "Compiling one Compiling two 6");
+}
+
 #[test]
 fn an_output_that_is_missing_or_of_the_wrong_kind_fails_the_job() {
     let mut bench = Bench::new();

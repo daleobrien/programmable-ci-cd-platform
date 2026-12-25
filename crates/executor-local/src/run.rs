@@ -106,11 +106,16 @@ impl Report {
 
 pub(crate) type Listener = Arc<dyn Fn(Event) + Send + Sync>;
 
+/// Fetches a cache, given its name and key, into a folder that isn't there
+/// yet. If it can't, it leaves nothing.
+pub type Bring = Box<dyn Fn(&Id, &str, &Path) + Send + Sync>;
+
 /// What every job of a run can see.
 pub(crate) struct Shared {
     pub pipeline: Pipeline,
     state: PathBuf,
     pub use_caches: bool,
+    pub bring: Option<Bring>,
     pub listener: Listener,
     pub start: Start,
     pub secrets: Arc<BTreeMap<Id, String>>,
@@ -224,6 +229,7 @@ pub fn run(
     let shared = Arc::new(Shared {
         state: state.clone(),
         use_caches: settings.use_caches,
+        bring: None,
         listener: Arc::new(listener),
         // A local run counts as someone asking.
         start: Start {
@@ -263,6 +269,10 @@ pub struct Single {
     pub commit: String,
     /// From 1.
     pub attempt: u64,
+    /// Whether to start with caches, rather than only leave them.
+    pub use_caches: bool,
+    /// Where to find those that aren't in `state`.
+    pub bring: Option<Bring>,
 }
 
 /// How one attempt went.
@@ -294,13 +304,21 @@ impl Single {
         output_path(&folder, &self.pipeline.jobs[&self.job], output)
     }
 
+    /// Where a cache is, once the job has succeeded or failed. If it has no
+    /// `key` in it, the job never got as far as using it.
+    pub fn cache_path(&self, cache: &Id) -> PathBuf {
+        let caches = self.state.join("caches");
+        caches.join(self.job.as_str()).join(cache.as_str())
+    }
+
     /// Runs one attempt. Each line that the job prints goes to `listener`,
     /// without any secret in it.
     pub fn run(self, stop: &Stop, listener: impl Fn(&str) + Send + Sync + 'static) -> Attempt {
         let shared = Shared {
             pipeline: self.pipeline,
             state: self.state,
-            use_caches: true,
+            use_caches: self.use_caches,
+            bring: self.bring,
             listener: Arc::new(move |event| {
                 if let Event::Line { line, .. } = event {
                     listener(line);
