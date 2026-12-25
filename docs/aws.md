@@ -96,10 +96,10 @@ Every push to `main` deploys, once it passes the checks. The pipeline is in [`.p
 
 Run `./install.sh` again:
 
-- **To change a setting**, such as `./install.sh --max-jobs 4`. Settings that are not given stay as they were. They are kept in `pipe-deployer`, so every deployment uses the same.
+- **To change a setting**, such as `./install.sh --max-jobs 4`. Settings that are not given stay as they were. The pipeline uses the limits kept in `pipe-deployer`, and leaves the email and monthly amount as they are on the stacks.
 - **After changing [`deployer.rs`](../crates/infrastructure/src/deployer.rs)**, which a new kind of AWS resource may need. The pipeline cannot change its own role.
 
-This deploys what is in the working folder, with the settings that were saved:
+This deploys what is in the working folder, with the same settings as the pipeline:
 
 ```bash
 cargo run -p infrastructure -- deploy --account <account>

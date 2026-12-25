@@ -111,7 +111,6 @@ impl Settings {
             let missing = || format!("say --{}", key.replace('_', "-"));
             asked.clone().or_else(saved).ok_or_else(missing)
         };
-        let number = |asked: Option<u64>, key: &str| asked.or_else(|| saved[key].as_u64());
         let github_subject = text(&asked.github_subject, "github_subject")?;
         if !github_subject.starts_with("repo:") || github_subject.contains('*') {
             return Err(format!("'{github_subject}' isn't one GitHub repository"));
@@ -126,16 +125,10 @@ impl Settings {
         }
         Ok(Self {
             alert_email,
-            monthly_dollars: number(asked.monthly_dollars, "monthly_dollars")
+            monthly_dollars: number(asked.monthly_dollars, saved, "monthly_dollars")
                 .ok_or("say --monthly-dollars")?,
             github_subject,
-            limits: Limits {
-                jobs: number(asked.max_jobs, "max_jobs").unwrap_or(LIMITS.jobs),
-                jobs_per_run: number(asked.max_jobs_per_run, "max_jobs_per_run")
-                    .unwrap_or(LIMITS.jobs_per_run),
-                cpus: number(asked.max_cpus, "max_cpus").unwrap_or(LIMITS.cpus),
-                job_hours: number(asked.max_job_hours, "max_job_hours").unwrap_or(LIMITS.job_hours),
-            },
+            limits: limits(asked, saved),
         })
     }
 
@@ -150,6 +143,24 @@ impl Settings {
             "max_job_hours": self.limits.job_hours,
         })
         .to_string()
+    }
+}
+
+fn number(asked: Option<u64>, saved: &Value, key: &str) -> Option<u64> {
+    asked.or_else(|| saved[key].as_u64())
+}
+
+fn limits(asked: &SettingOptions, saved: &Value) -> Limits {
+    let or = |asked, key, default| number(asked, saved, key).unwrap_or(default);
+    Limits {
+        jobs: or(asked.max_jobs, "max_jobs", LIMITS.jobs),
+        jobs_per_run: or(
+            asked.max_jobs_per_run,
+            "max_jobs_per_run",
+            LIMITS.jobs_per_run,
+        ),
+        cpus: or(asked.max_cpus, "max_cpus", LIMITS.cpus),
+        job_hours: or(asked.max_job_hours, "max_job_hours", LIMITS.job_hours),
     }
 }
 
@@ -276,7 +287,7 @@ fn install(place: &Place, asked: &SettingOptions) -> Result<()> {
     write_template(&folder, "deployer", &template)?;
     apply(region, &folder, "deployer", &[], &[])?;
     // As the pipeline will, so that what it lacks shows now.
-    deploy_stacks(place, &settings, &folder)
+    deploy_stacks(place, &settings.limits, Some(&settings), &folder)
 }
 
 /// Whether the account has GitHub's provider without us. It can't have two,
@@ -330,21 +341,27 @@ fn deploy(place: &Place, from: Option<&Path>) -> Result<()> {
             "it isn't installed in {region}; run ./install.sh first"
         ));
     }
-    let settings = Settings::new(&SettingOptions::default(), &saved)?;
+    let limits = limits(&SettingOptions::default(), &saved);
     match from {
-        Some(folder) => deploy_stacks(place, &settings, folder),
+        Some(folder) => deploy_stacks(place, &limits, None, folder),
         None => {
             let folder = target()?.join("pipe-aws");
             build(&folder)?;
-            deploy_stacks(place, &settings, &folder)
+            deploy_stacks(place, &limits, None, &folder)
         }
     }
 }
 
-/// Every stack but the deployer, with the programs in `folder`.
-fn deploy_stacks(place: &Place, settings: &Settings, folder: &Path) -> Result<()> {
+/// Every stack but the deployer, with the programs in `folder`. Without
+/// `chosen`, the stacks keep the email and budget that they have.
+fn deploy_stacks(
+    place: &Place,
+    limits: &Limits,
+    chosen: Option<&Settings>,
+    folder: &Path,
+) -> Result<()> {
     let region = &place.region;
-    templates(folder, &settings.limits)?;
+    templates(folder, limits)?;
     let functions = program(folder, FUNCTIONS, |hash| format!("functions/{hash}.zip"))?;
     let arm = program(folder, WORKER_ARM, |hash| format!("workers/aarch64-{hash}"))?;
     let x86 = program(folder, WORKER_X86, |hash| format!("workers/x86_64-{hash}"))?;
@@ -352,10 +369,16 @@ fn deploy_stacks(place: &Place, settings: &Settings, folder: &Path) -> Result<()
     // CloudFormation does the work as this, whoever asked.
     let changer = stack_output(region, "deployer", "Changer")?;
     let role = ["--role-arn", &changer];
-    let email = format!("AlertEmail={}", settings.alert_email);
-    let dollars = format!("MonthlyDollars={}", settings.monthly_dollars);
+    // The command keeps a stack's own value for any that it isn't given.
+    let email = chosen.map(|c| format!("AlertEmail={}", c.alert_email));
+    let dollars = chosen.map(|c| format!("MonthlyDollars={}", c.monthly_dollars));
+    let watch: Vec<&str> = [&email, &dollars]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
     // Before anything that could spend.
-    apply(BUDGET_REGION, folder, "budget", &role, &[&email, &dollars])?;
+    apply(BUDGET_REGION, folder, "budget", &role, &watch)?;
     apply(region, folder, "storage", &role, &[])?;
     let bucket = stack_output(region, "storage", "Bucket")?;
     for (file, key) in [&functions, &arm, &x86] {
@@ -369,7 +392,6 @@ fn deploy_stacks(place: &Place, settings: &Settings, folder: &Path) -> Result<()
     eprintln!("the first time, or when the images change, this can take half an hour");
     apply(region, folder, "machines", &options, &[])?;
     let mut parameters = vec![
-        email,
         format!("Program={}", functions.1),
         format!("WorkerArm={}", arm.1),
         format!("WorkerX86={}", x86.1),
@@ -378,6 +400,7 @@ fn deploy_stacks(place: &Place, settings: &Settings, folder: &Path) -> Result<()
         let value = stack_output(region, "machines", name)?;
         parameters.push(format!("{name}={value}"));
     }
+    parameters.extend(email);
     let parameters: Vec<&str> = parameters.iter().map(String::as_str).collect();
     apply(region, folder, "control", &options, &parameters)?;
     println!("{}", stack_output(region, "control", "Url")?);

@@ -198,15 +198,21 @@ fn assert_deploys(log: &[String]) {
 }
 
 #[test]
-fn deploying_uses_the_saved_settings_and_leaves_the_deployer_alone() {
-    let fake = Fake::new("deploy", WORKING);
+fn deploying_keeps_the_stacks_email_and_leaves_the_deployer_alone() {
+    // What was saved doesn't matter, as the stacks have their own.
+    let fake = Fake::new("deploy", &WORKING.replace("saved@example.com", "pipe"));
     let folder = built(&fake);
     let (worked, error, log) = fake.run(&["deploy", "--from", &folder]);
     assert!(worked, "{error}");
     let saved = "cloudformation describe-stacks --stack-name pipe-deployer";
     assert_starts(&log[..3], &["sts", "cloudformation list-stacks", saved]);
     assert_deploys(&log[3..]);
-    assert!(log[4].contains("AlertEmail=saved@example.com MonthlyDollars=20"));
+    for line in &log {
+        assert!(
+            !line.contains("AlertEmail") && !line.contains("MonthlyDollars"),
+            "{line}"
+        );
+    }
     let control = fs::read_to_string(format!("{folder}/control.json")).unwrap();
     assert!(control.contains(r#""PIPE_MAX_CPUS": "16""#));
 }
@@ -284,6 +290,8 @@ fn installing_makes_the_deployer_first_and_keeps_other_settings() {
     // It isn't there to be used yet.
     assert!(!log[7].contains("--role-arn"));
     assert_deploys(&log[start.len()..]);
+    let given = |line: &&String| line.contains("AlertEmail=saved@example.com");
+    assert_eq!(log.iter().filter(given).count(), 2, "{log:#?}");
     let file = log[7].split("--template-file ").nth(1).unwrap();
     let file = fs::read_to_string(file.split(' ').next().unwrap()).unwrap();
     let template: serde_json::Value = serde_json::from_str(&file).unwrap();
