@@ -1255,7 +1255,7 @@ CPU quotas in Melbourne are 128 for Spot and 256 for On-Demand, enough for one r
 
 **Progress**
 
-**Run on AWS on 25 December 2026.** The exit criteria are met, except two. No job tried to read another job's data on AWS, which only tests against Moto cover. And the cost target is for the routing eval, which has only [run in part](docs/routing-eval.md#what-a-partial-run-showed): its results matched, but no whole run was timed. `pipe run --aws` and the fallback to On-Demand have not been tried on AWS either. [The AWS guide](docs/aws.md#what-the-first-machines-showed) has the results.
+**Run on AWS on 25 December 2026.** The exit criteria are met, except two. No job tried to read another job's data on AWS, which only tests against Moto cover. And the cost target is for the routing eval, which has only [run in part](docs/routing-eval.md#what-a-partial-run-showed): its results matched, but no whole run was timed. The fallback to On-Demand has not been tried on AWS either. [The AWS guide](docs/aws.md#what-the-first-machines-showed) has the results.
 
 Changes from the design:
 
@@ -1295,10 +1295,10 @@ Changes from the design:
 
 **Progress**
 
-Started. Tested against Moto, but not yet run on AWS:
+Started:
 
-- **`concurrency` groups**, with `cancel_in_progress`. [The AWS guide](docs/aws.md#runs-that-mustnt-overlap) says how they behave.
-- **`pipe run --aws --jobs`**, so that eCad's Linux jobs can run without its Mac one.
+- **`concurrency` groups**, with `cancel_in_progress`. [The AWS guide](docs/aws.md#runs-that-mustnt-overlap) says how they behave. Waiting and cancelling have only been tested against Moto.
+- **`pipe run --aws --jobs`**, so that eCad's Linux jobs can run without its Mac one. Its core tests [passed on both architectures](docs/aws.md#ecads-core-tests-on-both-processors) on 26 December 2026.
 
 Still to do: queue priorities, cancelling by hand, checkpoints, and the same test pipelines run locally and on AWS.
 

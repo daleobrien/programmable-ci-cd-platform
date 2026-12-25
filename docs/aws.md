@@ -2,7 +2,7 @@
 
 What Phases 4 and 5 built, and how to deploy it. It takes runs, works out which jobs are ready, and runs each on an EC2 machine of its own.
 
-**Both parts have run on AWS.** The control plane was [deployed and tested](#what-the-first-deployment-showed) first, and then [jobs ran on real machines](#what-the-first-machines-showed). `pipe run --aws` has not: so far it has only been tested on a Mac.
+**Both parts have run on AWS.** The control plane was [deployed and tested](#what-the-first-deployment-showed) first, and then [jobs ran on real machines](#what-the-first-machines-showed). `pipe run --aws` has since [run eCad's core tests](#ecads-core-tests-on-both-processors) on both processors.
 
 ## What it makes
 
@@ -38,7 +38,7 @@ Three things can end a machine, and any one is enough:
 
 ### Runs that mustn't overlap
 
-Runs in the same [`concurrency` group](writing-pipelines.md#starting-a-run) take turns, in the order they were submitted. **This has only been tested against Moto.**
+Runs in the same [`concurrency` group](writing-pipelines.md#starting-a-run) take turns, in the order they were submitted. On AWS, one run has joined a group and left it. **Waiting and cancelling have only been tested against Moto.**
 
 - **A run that is waiting starts no jobs.** `GET /runs/<run>` gives the run it waits for as `waiting_for`, and `pipe run --aws` says so.
 - **With `cancel_in_progress`, a new run cancels every one before it in the group.** Their waiting jobs end at once. A running job is told at its next report, within 30 seconds, and has its `cancel_grace` to stop. A job whose machine is still starting is stopped once that is up.
@@ -215,6 +215,20 @@ Three faults showed only on AWS, and are fixed:
 - Step Functions calls a missed heartbeat `States.Timeout`, so a lost machine was not tried again.
 - The `pipe-control` template had grown past the 51,200 bytes that CloudFormation takes directly. It now goes through the bucket.
 
+### eCad's core tests on both processors
+
+On 26 December 2026, `pipe run ecad-ci --aws <url> --jobs core-x86,core-arm` ran eCad's commit `e176e21`. Both jobs passed first time, on Spot:
+
+| | `core-arm` | `core-x86` |
+|---|---|---|
+| Machine | `m8g.xlarge` | `m7i-flex.xlarge` |
+| Dispatched to started | 21 seconds | 31 seconds |
+| Dispatched to ended | 3 min 39 s | 3 min 33 s |
+
+No machine or disk was left, nothing was counted as in use, and the run had left its group.
+
+### Testing a lost network
+
 To cut a network in a test, use a network ACL. Changing the security group leaves open connections working.
 
-Not checked: `pipe run --aws` against the real API, falling back to On-Demand, and that alarm and budget emails arrive.
+Not checked: falling back to On-Demand, and that alarm and budget emails arrive.
