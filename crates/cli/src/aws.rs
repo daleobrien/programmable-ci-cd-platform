@@ -6,7 +6,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
@@ -20,6 +20,11 @@ use serde_json::{Value, json};
 use crate::run::Options;
 
 const EVERY: Duration = Duration::from_secs(2);
+
+/// CloudWatch can take seconds to show what it was sent, and doesn't say if
+/// there is more to come. So a job's log is over once the job is, and nothing
+/// has been added for this long.
+const QUIET: Duration = Duration::from_secs(10);
 
 pub fn run(
     url: &str,
@@ -74,8 +79,8 @@ fn follow(
     };
     let ended = loop {
         let found = api.call("GET", &format!("/runs/{run}"), None)?;
-        jobs.show(&found)?;
-        if found["status"] != "active" {
+        let shown = jobs.show(&found)?;
+        if found["status"] != "active" && shown {
             break found;
         }
         thread::sleep(EVERY);
@@ -205,6 +210,8 @@ struct Seen {
     said: BTreeSet<String>,
     /// Where its log goes on from.
     after: Option<String>,
+    /// When it was over, or its log was last added to after that.
+    quiet: Option<Instant>,
     /// All of the log has been shown.
     done: bool,
 }
@@ -215,7 +222,10 @@ impl Jobs<'_> {
         let _ = writeln!(io::stdout(), "{job:width$} | {line}", width = self.width);
     }
 
-    fn show(&mut self, found: &Value) -> Result<(), String> {
+    /// Shows what's new. Gives whether that is all there is from the jobs that
+    /// are over.
+    fn show(&mut self, found: &Value) -> Result<bool, String> {
+        let mut all = true;
         for (id, job) in found["jobs"].as_object().into_iter().flatten() {
             let mut seen = self.seen.remove(id).unwrap_or_default();
             let line = describe(job);
@@ -225,34 +235,53 @@ impl Jobs<'_> {
                 self.say(id, &line);
             }
             if job["started"].is_string() && !seen.done {
-                self.log(id, &mut seen)?;
+                let more = self.log(id, &mut seen)?;
+                if ended {
+                    if more {
+                        seen.quiet = None;
+                    }
+                    let quiet = seen.quiet.get_or_insert_with(Instant::now);
+                    seen.done = quiet.elapsed() >= QUIET;
+                }
+            } else {
                 seen.done = ended;
             }
-            if ended && seen.said.insert(line.clone()) {
+            if seen.done && seen.said.insert(line.clone()) {
                 self.say(id, &line);
             }
+            all &= seen.done || !ended;
             self.seen.insert(id.clone(), seen);
         }
-        Ok(())
+        Ok(all)
     }
 
-    /// Shows what there is of a log that hasn't been shown.
-    fn log(&self, id: &str, seen: &mut Seen) -> Result<(), String> {
+    /// Shows what there is of a log that hasn't been shown. Gives whether
+    /// there was any.
+    fn log(&self, id: &str, seen: &mut Seen) -> Result<bool, String> {
+        let mut more = false;
+        let mut place = seen.after.clone();
         loop {
             let mut path = format!("/runs/{}/jobs/{id}/logs", self.run);
-            if let Some(after) = &seen.after {
+            if let Some(after) = &place {
                 path += &format!("?after={}", after.replace('/', "%2F"));
             }
             let answer = self.api.call("GET", &path, None)?;
-            for line in answer["lines"].as_array().into_iter().flatten() {
+            let lines = answer["lines"].as_array().map_or(&[][..], Vec::as_slice);
+            for line in lines {
                 self.say(id, line["text"].as_str().unwrap_or_default());
             }
             // The same place again is the end, for now.
             let next = answer["next"].as_str().map(String::from);
-            if next.is_none() || next == seen.after {
-                return Ok(());
+            // Only a place after something shown is kept: one from an empty
+            // answer could be past lines that are still on their way.
+            if !lines.is_empty() {
+                more = true;
+                seen.after.clone_from(&next);
             }
-            seen.after = next;
+            if next.is_none() || next == place {
+                return Ok(more);
+            }
+            place = next;
         }
     }
 }
