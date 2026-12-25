@@ -252,6 +252,19 @@ fn a_first_install_needs_to_be_told() {
 }
 
 #[test]
+fn an_email_that_is_not_one_is_refused_even_if_saved() {
+    let expect = "error: 'pipe' isn't an email address; give one with --alert-email\n";
+    let saved = WORKING.replace("saved@example.com", "pipe");
+    let asked = ["install", "--alert-email", "pipe"];
+    for (does, arguments) in [(saved.as_str(), &["install"][..]), (WORKING, &asked)] {
+        let (worked, error, log) = Fake::new("email", does).run(arguments);
+        assert!(!worked);
+        assert_eq!(error, expect);
+        assert!(!log.iter().any(|l| l.contains("deploy --")), "{log:#?}");
+    }
+}
+
+#[test]
 #[ignore = "builds the programs, which is slow the first time"]
 fn installing_makes_the_deployer_first_and_keeps_other_settings() {
     let fake = Fake::new("install", WORKING);

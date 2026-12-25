@@ -116,8 +116,16 @@ impl Settings {
         if !github_subject.starts_with("repo:") || github_subject.contains('*') {
             return Err(format!("'{github_subject}' isn't one GitHub repository"));
         }
+        let alert_email = text(&asked.alert_email, "alert_email")?;
+        // AWS would refuse it too, but only once it had been saved.
+        let parts = alert_email.split_once('@');
+        if !parts.is_some_and(|(name, domain)| !name.is_empty() && domain.contains('.')) {
+            return Err(format!(
+                "'{alert_email}' isn't an email address; give one with --alert-email"
+            ));
+        }
         Ok(Self {
-            alert_email: text(&asked.alert_email, "alert_email")?,
+            alert_email,
             monthly_dollars: number(asked.monthly_dollars, "monthly_dollars")
                 .ok_or("say --monthly-dollars")?,
             github_subject,
