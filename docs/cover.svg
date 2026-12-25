@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+<rect width="1280" height="640" fill="#fff"/>
+<rect x="1" y="1" width="1278" height="638" rx="18" fill="#fff" stroke="#d0d7de" stroke-width="2"/>
+<rect x="50" y="135" width="680" height="370" rx="12" fill="#f6f8fa"/>
+<g font-family="Menlo, DejaVu Sans Mono, monospace" font-size="19" fill="#111" xml:space="preserve">
+<text x="78" y="181"><tspan font-weight="bold">let</tspan> core = core_tests(p, &amp;ecad, "core-x86", X86_64);</text>
+<text x="78" y="213"><tspan font-weight="bold">let</tspan> page = web_page(p, &amp;ecad);</text>
+<text x="78" y="245"></text>
+<text x="78" y="277"><tspan font-weight="bold">let</tspan> publish = p.job("publish", Machine::linux(Any));</text>
+<text x="78" y="309">publish.external_effects();</text>
+<text x="78" y="341">publish.when(branch().equals("main"));</text>
+<text x="78" y="373">publish.needs(&amp;core);</text>
+<text x="78" y="405">publish.input(&amp;page, "ecad/build/web");</text>
+<text x="78" y="437">publish.run("deploy", "npx wrangler deploy")</text>
+<text x="124" y="469">.env("CLOUDFLARE_API_TOKEN", &amp;token);</text>
+</g>
+<g fill="none" stroke="#111" stroke-width="3"><path d="M925 230 C985 230 985 320 1036 320" stroke-dasharray="8 7"/><path d="M925 410 C985 410 985 320 1036 320"/></g><path d="M1034 310 L1054 320 L1034 330 Z" fill="#111"/>
+<g font-family="Menlo, DejaVu Sans Mono, monospace" text-anchor="middle">
+<rect x="780" y="195" width="145" height="70" rx="10" fill="#fff" stroke="#111" stroke-width="3"/><text x="852.5" y="227" font-size="19" font-weight="bold" fill="#111">core-x86</text><text x="852.5" y="249" font-size="14" fill="#666">Linux x86_64</text>
+<rect x="780" y="375" width="145" height="70" rx="10" fill="#fff" stroke="#111" stroke-width="3"/><text x="852.5" y="407" font-size="19" font-weight="bold" fill="#111">web</text><text x="852.5" y="429" font-size="14" fill="#666">Linux x86_64</text>
+<rect x="1056" y="285" width="174" height="70" rx="10" fill="#111" stroke="#111" stroke-width="3"/><text x="1143.0" y="317" font-size="19" font-weight="bold" fill="#fff">publish</text><text x="1143.0" y="339" font-size="14" fill="#ccc">only on main</text>
+<text x="962" y="425" font-size="16" fill="#666" text-anchor="start">page</text></g></svg>
