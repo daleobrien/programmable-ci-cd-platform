@@ -1,0 +1,62 @@
+# Made by pipe from the pipeline 'ci'.
+# To change it, change .pipe and run: pipe compile --target github
+# sha256:0346c9a703c95337883aea9f5cfe061c67c67afdccde9ca479673718def9f09a
+
+name: ci
+
+on:
+  pull_request: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: 'ci-${{ github.ref }}'
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: 'bash --noprofile --norc -euo pipefail {0}'
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Get pipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: pipe
+          persist-credentials: 'false'
+      - name: 'Leave out pipe''s Git folder'
+        env:
+          TO: pipe
+        run: 'rm -rf -- "$TO/.git"'
+      - name: Install the toolchain
+        working-directory: pipe
+        run: rustup toolchain install --no-self-update
+      - name: Bring back cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |-
+            ~/.cargo/registry
+            pipe/target
+          key: 'ci.check.cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''pipe/Cargo.lock'', ''pipe/rust-toolchain.toml'') }}'
+      - name: format
+        timeout-minutes: 60
+        working-directory: pipe
+        run: |-
+          cargo fmt --all --check
+          cargo fmt --manifest-path .pipe/Cargo.toml --check
+      - name: clippy
+        timeout-minutes: 60
+        working-directory: pipe
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: test
+        timeout-minutes: 60
+        working-directory: pipe
+        run: cargo test --locked --workspace
+      - name: workflows
+        timeout-minutes: 60
+        working-directory: pipe
+        run: cargo run --locked -p pipe-cli -- --locked compile --target github --check
