@@ -11,11 +11,13 @@ mod digest;
 mod graph;
 mod model;
 mod names;
+mod run;
 mod validate;
 
 pub use digest::{canonical, digest};
 pub use model::*;
 pub use names::{EnvName, Id, RelPath};
+pub use run::{Ended, Next, Start};
 pub use validate::{Problem, validate};
 
 /// The version this crate reads and writes.

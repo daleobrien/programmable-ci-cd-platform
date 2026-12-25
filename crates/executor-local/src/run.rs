@@ -10,12 +10,11 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pipeline_ir::{Id, Job, Origin, Pipeline, RunOn, Scalar, Source, Value};
+use pipeline_ir::{Ended, Id, Job, Next, Origin, Pipeline, RunOn, Source, Start, Value};
 use sha2::{Digest, Sha256};
 
 use crate::files;
 use crate::host::Host;
-use crate::inputs;
 use crate::job;
 use crate::process::Stop;
 use crate::sources::{self, Checkout};
@@ -70,11 +69,11 @@ pub struct Finished {
 }
 
 impl Finished {
-    fn good(&self) -> bool {
+    fn ended(&self) -> Ended {
         match self.outcome {
-            Outcome::Succeeded => true,
-            Outcome::Failed(_) => self.allowed_to_fail,
-            _ => false,
+            Outcome::Succeeded => Ended::Succeeded,
+            Outcome::Failed(_) => Ended::Failed,
+            _ => Ended::NotRun,
         }
     }
 
@@ -113,11 +112,10 @@ pub(crate) struct Shared {
     state: PathBuf,
     pub use_caches: bool,
     pub listener: Listener,
-    pub parameters: BTreeMap<Id, Scalar>,
+    pub start: Start,
     pub secrets: Arc<BTreeMap<Id, String>>,
     pub run_id: String,
     pub commit: String,
-    pub branch: String,
 }
 
 impl Shared {
@@ -192,7 +190,7 @@ pub fn run(
         Err(TryLockError::Error(e)) => return files::at(state, Err(e)),
     }
 
-    let parameters = inputs::parameters(&pipeline, &settings.parameters)?;
+    let parameters = pipeline.values(&settings.parameters)?;
     let chosen = choose(&pipeline, &settings.jobs)?;
     let left_out = left_out(&pipeline, &chosen, &settings);
     let runs: Vec<&Job> = chosen
@@ -219,11 +217,15 @@ pub fn run(
         state: state.clone(),
         use_caches: settings.use_caches,
         listener: Arc::new(listener),
-        parameters,
+        // A local run counts as someone asking.
+        start: Start {
+            event: "manual".into(),
+            branch,
+            parameters,
+        },
         secrets: Arc::new(secrets),
         run_id: format!("local-{}-{}", started.as_secs(), std::process::id()),
         commit,
-        branch,
         pipeline: pipeline.clone(),
     });
     for id in used_sources(&runs) {
@@ -374,12 +376,6 @@ struct Schedule {
     finished: BTreeMap<Id, Finished>,
 }
 
-enum Next {
-    Wait,
-    Run,
-    Skip(String),
-}
-
 impl Schedule {
     fn new(
         shared: Arc<Shared>,
@@ -468,36 +464,9 @@ impl Schedule {
     }
 
     fn next(&self, id: &Id) -> Next {
-        let job = &self.shared.pipeline.jobs[id];
-        let before: BTreeSet<&Id> = job.dependencies().collect();
-        if before.iter().any(|d| !self.finished.contains_key(*d)) {
-            return Next::Wait;
-        }
-        match job.run_on {
-            RunOn::Success => {
-                if let Some(bad) = before.iter().find(|d| !self.finished[**d].good()) {
-                    return Next::Skip(format!("{bad} didn't succeed"));
-                }
-            }
-            RunOn::Failure if !self.any_failed(&before) => {
-                return Next::Skip("nothing before it failed".into());
-            }
-            RunOn::Failure | RunOn::Always => {}
-        }
-        match &job.when {
-            Some(c) if !inputs::holds(c, &self.shared.parameters, &self.shared.branch) => {
-                Next::Skip("its condition doesn't hold".into())
-            }
-            _ => Next::Run,
-        }
-    }
-
-    /// Whether any of these failed, or anything they waited for.
-    fn any_failed(&self, jobs: &BTreeSet<&Id>) -> bool {
-        jobs.iter().any(|id| {
-            let before = self.shared.pipeline.jobs[*id].dependencies().collect();
-            self.finished[*id].failed() || self.any_failed(&before)
-        })
+        let ended = self.finished.iter().map(|(id, f)| (id.clone(), f.ended()));
+        let ended = ended.collect();
+        self.shared.pipeline.next(id, &ended, &self.shared.start)
     }
 
     /// Whether there is room beside the jobs already running.

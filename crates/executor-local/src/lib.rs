@@ -20,7 +20,6 @@
 
 mod files;
 mod host;
-mod inputs;
 mod job;
 mod process;
 mod run;

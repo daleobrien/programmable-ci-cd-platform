@@ -14,7 +14,6 @@ use pipeline_ir::{
 use sha2::{Digest, Sha256};
 
 use crate::files;
-use crate::inputs;
 use crate::process::{self, Ended, Sink, Stop};
 use crate::run::{Event, Outcome, Shared};
 
@@ -358,14 +357,14 @@ impl Running<'_> {
     fn value(&self, value: &Value, attempt: u64) -> String {
         match value {
             Value::Literal(text) => text.clone(),
-            Value::Param(id) => inputs::text(&self.shared.parameters[id]),
+            Value::Param(id) => self.shared.start.parameters[id].to_string(),
             Value::Secret(id) => self.shared.secrets[id].clone(),
             Value::Context(context) => match context {
                 ContextValue::RunId => self.shared.run_id.clone(),
                 ContextValue::JobId => self.id.to_string(),
                 ContextValue::Attempt => attempt.to_string(),
                 ContextValue::Commit => self.shared.commit.clone(),
-                ContextValue::Branch => self.shared.branch.clone(),
+                ContextValue::Branch => self.shared.start.branch.clone(),
             },
         }
     }
