@@ -108,15 +108,17 @@ fn functions() -> [(&'static str, Vec<Value>); 6] {
             image("ImageX86"),
         ]),
     );
-    let mut pause = allow(&["dynamodb:UpdateItem"], table());
-    pause["Condition"] =
-        json!({ "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": ["PLATFORM"] } });
+    // To pause, and to put a run in its group. Never to change a run.
+    let mut update = allow(&["dynamodb:UpdateItem"], table());
+    update["Condition"] = json!({
+        "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["PLATFORM", "GROUP#*"] },
+    });
     [
         (
             "Api",
             vec![
                 allow(&["dynamodb:Query", "dynamodb:PutItem"], table()),
-                pause,
+                update,
                 allow(
                     &["s3:PutObject", "s3:GetObject"],
                     json!([pipelines(), below("bucket-arn", "/sources/*")]),

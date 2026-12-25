@@ -31,6 +31,8 @@ fn main() -> std::process::ExitCode {
         take.input(&page, "in").run("look", "cat in/page; exit 4");
         let after = p.job("after", Machine::linux(Arch::Any));
         after.needs(&take).run("a", "true");
+        let mac = p.job("mac", Machine::macos(Arch::Any));
+        mac.run("a", "true");
     }).write()
 }
 "#;
@@ -104,6 +106,9 @@ async fn a_run_goes_there_and_back() {
         &world.url,
         "--param",
         "who=you",
+        // And so not the Mac's, which would be refused.
+        "--jobs",
+        "after",
         "--outputs",
     ])
     .arg(&outputs)

@@ -223,8 +223,8 @@ async fn heartbeat(platform: &Platform, job: &Job) -> Result<Answer> {
             _ => return Err(aws(e)),
         },
     };
-    // Nobody is waiting for the job any more, so there's no point going on.
-    Ok((200, json!({ "stop": over })))
+    // Nobody is waiting for the job any more, or its run is cancelled.
+    Ok((200, json!({ "stop": over || job.stopping })))
 }
 
 async fn write(platform: &Platform, pass: &Pass, mut lines: Vec<Line>) -> Result<Answer> {

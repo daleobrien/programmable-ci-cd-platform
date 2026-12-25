@@ -36,6 +36,16 @@ Three things can end a machine, and any one is enough:
 - It shuts down when its worker ends, or 30 minutes after the job's own time limit. Shutting down terminates it.
 - Every minute, the waker terminates any machine whose job is over.
 
+### Runs that mustn't overlap
+
+Runs in the same [`concurrency` group](writing-pipelines.md#starting-a-run) take turns, in the order they were submitted. **This has only been tested against Moto.**
+
+- **A run that is waiting starts no jobs.** `GET /runs/<run>` gives the run it waits for as `waiting_for`, and `pipe run --aws` says so.
+- **With `cancel_in_progress`, a new run cancels every one before it in the group.** Their waiting jobs end at once. A running job is told at its next report, within 30 seconds, and has its `cancel_grace` to stop. A job whose machine is still starting is stopped once that is up.
+- **The new run still waits for the old ones to end**, so the two never overlap.
+- **A cancelled job is not tried again**, and no more jobs of its run start, `always` included. The run ends as `cancelled`, unless every job had already ended.
+- **Groups are shared by everything on the platform.** Two projects that both call a group `ci` wait for each other, or cancel each other. Runs with no branch count as one branch.
+
 ### What a job's code can reach
 
 A job can read everything on its machine, so nothing there is worth much:
@@ -51,10 +61,10 @@ A job can still use the internet, on ports 80 and 443.
 
 | What | For now |
 |---|---|
-| Secrets, containers and `concurrency` groups | Refused when the run is submitted |
+| Secrets and containers | Refused when the run is submitted |
 | Checkpoints | Ignored: a job that is tried again starts from nothing |
 | Dependency caches | Ignored: every job starts cold |
-| Cancelling a run | Not possible. Pausing stops new jobs, not running ones |
+| Cancelling a run by hand | Not possible. Pausing stops new jobs, not running ones |
 | Outputs over 5 GB, or kept over 365 days | The job fails, or is refused |
 | Logs over 50 MB | The rest is dropped, and the log says so |
 
@@ -133,6 +143,12 @@ cargo run -p infrastructure -- templates /tmp/pipe-templates
 pipe run <pipeline> --aws <url> --outputs <folder>
 ```
 
+`--jobs` runs only some jobs, and those they wait for. The platform refuses a run with a job it can't do, so eCad's checks, which have a Mac job, need it:
+
+```bash
+pipe run ecad-ci --aws <url> --jobs core-x86,core-arm
+```
+
 This sends the project's working files, less those that Git ignores, then shows the logs until the run ends. The run goes on if the command stops. It uses the credentials of the `aws` command, which need the `Submitter` policy in `pipe-control`. That allows starting and reading runs, but not pausing.
 
 The API behind it, where every request must be signed:
@@ -141,7 +157,7 @@ The API behind it, where every request must be signed:
 |---|---|
 | `POST /sources` | Gives a link to upload the source to. The body has its `sha256` |
 | `POST /runs` | Starts a run. The body has `idempotency_key`, `pipeline` (from `pipe ir`), `commit`, and optionally `branch`, `source` (its SHA-256) and `parameters` |
-| `GET /runs/<run>` | Shows a run and its jobs |
+| `GET /runs/<run>` | Shows a run and its jobs, and what it is waiting for or was cancelled by |
 | `GET /runs/<run>/jobs/<job>/logs` | Shows what a job printed, from `after` if given |
 | `GET /runs/<run>/jobs/<job>/outputs/<output>` | Gives a link to an output |
 | `POST /pause`, `POST /resume` | Stops and restarts the starting of jobs |

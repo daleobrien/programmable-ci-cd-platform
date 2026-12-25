@@ -7,11 +7,16 @@
 //! pk          sk          
 //! RUN#<run>   RUN         status, what was asked for, jobs it has in use
 //! RUN#<run>   JOB#<job>   status, times, why, its machine and secrets
+//! GROUP#<..>  GROUP       runs that mustn't overlap, in order; the first may go
 //! PLATFORM    PLATFORM    jobs and CPUs in use, paused
 //! ```
 //!
 //! A job goes `pending` to `dispatched` to `running` to an end, or straight
 //! from `pending` to `skipped`. It is in use between the two.
+//!
+//! A run is cancelled by marking it, which stops any more of its jobs being
+//! let in. Those that are waiting then end at once, and those in use are
+//! marked for their workers to stop.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
@@ -20,13 +25,14 @@ use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::primitives::{DateTime, DateTimeFormat};
 use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem, Update};
 use aws_sdk_s3::primitives::ByteStream;
-use pipeline_ir::{Ended, Id, Pipeline, Scalar};
+use pipeline_ir::{Concurrency, Ended, Id, Pipeline, Scalar};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Platform, Result, aws, machines};
+use crate::{Error, Platform, Result, aws, hash, machines};
 
-/// DynamoDB changes at most 100 items at once, and the run is one.
-pub const MOST_JOBS: usize = 99;
+/// DynamoDB changes at most 100 items at once, and the run and its group are
+/// two.
+pub const MOST_JOBS: usize = 98;
 
 type Item = HashMap<String, AttributeValue>;
 
@@ -36,6 +42,7 @@ pub enum RunStatus {
     Active,
     Succeeded,
     Failed,
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +54,7 @@ pub enum JobStatus {
     Succeeded,
     Failed,
     Skipped,
+    Cancelled,
 }
 
 impl JobStatus {
@@ -54,7 +62,7 @@ impl JobStatus {
         match self {
             Self::Succeeded => Some(Ended::Succeeded),
             Self::Failed => Some(Ended::Failed),
-            Self::Skipped => Some(Ended::NotRun),
+            Self::Skipped | Self::Cancelled => Some(Ended::NotRun),
             Self::Pending | Self::Dispatched | Self::Running => None,
         }
     }
@@ -76,6 +84,10 @@ pub struct Run {
     pub parameters: BTreeMap<Id, Scalar>,
     pub submitted_by: String,
     pub created: String,
+    /// The key of the group it mustn't overlap others in.
+    pub group: Option<String>,
+    /// The newer run that is taking its place.
+    pub cancelled_by: Option<String>,
     pub ended: Option<String>,
 }
 
@@ -98,6 +110,8 @@ pub struct Job {
     pub(crate) task_token: Option<String>,
     /// The hash of the token that its worker shows.
     pub(crate) worker: Option<String>,
+    /// Its worker is to stop it.
+    pub(crate) stopping: bool,
     /// Why it failed or was skipped.
     pub reason: Option<String>,
     /// Times, by what happened then.
@@ -112,7 +126,7 @@ pub enum Admission {
     Admitted,
     /// Someone else has dealt with this job.
     NotPending,
-    /// A limit is reached, or the platform is paused.
+    /// A limit is reached, the platform is paused, or the run is cancelled.
     NoRoom,
 }
 
@@ -169,6 +183,8 @@ fn read_run(id: &str, item: &Item) -> Result<Run> {
         parameters: serde_json::from_str(&need(item, "parameters")?)?,
         submitted_by: need(item, "submitted_by")?,
         created: need(item, "created")?,
+        group: get(item, "concurrency_group"),
+        cancelled_by: get(item, "cancelled_by"),
         ended: get(item, "ended"),
     })
 }
@@ -185,6 +201,7 @@ fn read_job(item: &Item) -> Result<Job> {
         launch_secret: get(item, "launch_secret"),
         task_token: get(item, "task_token"),
         worker: get(item, "worker"),
+        stopping: item.contains_key("stopping"),
         reason: get(item, "reason"),
         dispatched: get(item, "dispatched"),
         started: get(item, "started"),
@@ -194,6 +211,17 @@ fn read_job(item: &Item) -> Result<Job> {
 
 fn run_key(run: &str) -> String {
     format!("RUN#{run}")
+}
+
+/// Where a group's runs are kept. Its name can be of any length, and a key
+/// can't.
+pub fn group_key(concurrency: &Concurrency, branch: &str) -> String {
+    let name = concurrency.group.as_str();
+    let hash = match concurrency.per_branch {
+        true => hash(&[name, branch]),
+        false => hash(&[name]),
+    };
+    format!("GROUP#{hash}")
 }
 
 fn job_key(job: &Id) -> String {
@@ -251,7 +279,8 @@ impl Platform {
         Ok(pipeline)
     }
 
-    /// Adds a run with all its jobs, unless there is one with this ID.
+    /// Adds a run with all its jobs, unless there is one with this ID. If it
+    /// has a group, it goes last there.
     pub(crate) async fn create_run(&self, run: &Run, pipeline: &Pipeline) -> Result<bool> {
         let mut items = vec![HashMap::from([
             ("pk".to_string(), text(run_key(&run.id))),
@@ -273,6 +302,9 @@ impl Platform {
             ("submitted_by".into(), text(&run.submitted_by)),
             ("created".into(), text(&run.created)),
         ])];
+        if let Some(group) = &run.group {
+            items[0].insert("concurrency_group".into(), text(group));
+        }
         items.extend(pipeline.jobs.iter().map(|(id, job)| {
             let cpus = machines::cpus(job).unwrap_or(job.requires.cpus);
             HashMap::from([
@@ -290,6 +322,18 @@ impl Platform {
                 .condition_expression("attribute_not_exists(pk)")
                 .build()?;
             writes.push(TransactWriteItem::builder().put(put).build());
+        }
+        if let Some(group) = &run.group {
+            let list = |runs| AttributeValue::L(runs);
+            let update = Update::builder()
+                .table_name(&self.settings.table)
+                .key("pk", text(group))
+                .key("sk", text("GROUP"))
+                .update_expression("SET run_ids = list_append(if_not_exists(run_ids, :none), :run)")
+                .expression_attribute_values(":none", list(vec![]))
+                .expression_attribute_values(":run", list(vec![text(&run.id)]))
+                .build()?;
+            writes.push(TransactWriteItem::builder().update(update).build());
         }
         Ok(self.write(writes).await?.is_empty())
     }
@@ -316,6 +360,55 @@ impl Platform {
             }
         }
         Ok(run.map(|run| (run, jobs)))
+    }
+
+    /// The runs of a group that haven't ended, oldest first. Only the first
+    /// may start jobs.
+    pub(crate) async fn group(&self, key: &str) -> Result<Vec<String>> {
+        let query = self.db.query().table_name(&self.settings.table);
+        let query = query
+            .key_condition_expression("pk = :pk")
+            .expression_attribute_values(":pk", text(key))
+            .consistent_read(true);
+        let found = query.send().await.map_err(aws)?;
+        let runs = found.items().first().and_then(|item| item.get("run_ids"));
+        let Some(AttributeValue::L(runs)) = runs else {
+            return Ok(Vec::new());
+        };
+        let runs = runs.iter().filter_map(|run| run.as_s().ok().cloned());
+        Ok(runs.collect())
+    }
+
+    /// Marks a run as replaced by a newer one, after which none of its jobs is
+    /// let in. False if it's over, or was marked already.
+    pub(crate) async fn cancel(&self, run: &str, by: &str) -> Result<bool> {
+        let change = Change::new(
+            run_key(run),
+            "RUN".into(),
+            "SET cancelled_by = :by",
+            "#status = :active AND attribute_not_exists(cancelled_by)",
+        )
+        .value(":active", status(RunStatus::Active))
+        .value(":by", text(by));
+        Ok(self.change([change]).await?.is_empty())
+    }
+
+    /// Ends a cancelled run's job if it's waiting, or else has its worker stop
+    /// it. Changes nothing if it's over.
+    pub(crate) async fn cancel_job(&self, run: &str, job: &Id, why: &str) -> Result<()> {
+        if self.drop_job(run, job, JobStatus::Cancelled, why).await? {
+            return Ok(());
+        }
+        let stop = Change::new(
+            run_key(run),
+            job_key(job),
+            "SET stopping = :yes",
+            "#status IN (:dispatched, :running)",
+        )
+        .value(":dispatched", status(JobStatus::Dispatched))
+        .value(":running", status(JobStatus::Running))
+        .value(":yes", AttributeValue::Bool(true));
+        self.change([stop]).await.map(drop)
     }
 
     pub(crate) async fn active_runs(&self) -> Result<Vec<String>> {
@@ -375,7 +468,7 @@ impl Platform {
                     run_key(run),
                     "RUN".into(),
                     "ADD in_use :one",
-                    "in_use < :most",
+                    "in_use < :most AND attribute_not_exists(cancelled_by)",
                 )
                 .value(":one", number(1))
                 .value(":most", number(limits.jobs_per_run)),
@@ -403,14 +496,19 @@ impl Platform {
 
     /// False if the job wasn't waiting.
     pub(crate) async fn skip(&self, run: &str, job: &Id, why: &str) -> Result<bool> {
+        self.drop_job(run, job, JobStatus::Skipped, why).await
+    }
+
+    /// Ends a job that hasn't started. False if it wasn't waiting.
+    async fn drop_job(&self, run: &str, job: &Id, end: JobStatus, why: &str) -> Result<bool> {
         let change = Change::new(
             run_key(run),
             job_key(job),
-            "SET #status = :skipped, reason = :why, ended = :now",
+            "SET #status = :end, reason = :why, ended = :now",
             "#status = :pending",
         )
         .value(":pending", status(JobStatus::Pending))
-        .value(":skipped", status(JobStatus::Skipped))
+        .value(":end", status(end))
         .value(":why", text(why))
         .value(":now", text(now()));
         Ok(self.change([change]).await?.is_empty())
@@ -554,17 +652,49 @@ impl Platform {
         Ok(failed.is_empty())
     }
 
-    pub(crate) async fn end_run(&self, run: &str, end: RunStatus) -> Result<bool> {
-        let change = Change::new(
-            run_key(run),
-            "RUN".into(),
-            "SET #status = :end, ended = :now REMOVE active",
-            "#status = :active",
-        )
-        .value(":active", status(RunStatus::Active))
-        .value(":end", status(end))
-        .value(":now", text(now()));
-        Ok(self.change([change]).await?.is_empty())
+    /// Ends a run, and lets the next in its group go. False if it had ended,
+    /// or has been cancelled since it was read.
+    pub(crate) async fn end_run(&self, run: &Run, end: RunStatus) -> Result<bool> {
+        let change = || {
+            let condition = match run.cancelled_by {
+                Some(_) => "#status = :active",
+                None => "#status = :active AND attribute_not_exists(cancelled_by)",
+            };
+            Change::new(
+                run_key(&run.id),
+                "RUN".into(),
+                "SET #status = :end, ended = :now REMOVE active",
+                condition,
+            )
+            .value(":active", status(RunStatus::Active))
+            .value(":end", status(end))
+            .value(":now", text(now()))
+        };
+        let Some(group) = &run.group else {
+            return Ok(self.change([change()]).await?.is_empty());
+        };
+        // Its place moves up whenever one before it leaves.
+        const TRIES: u32 = 6;
+        for _ in 0..TRIES {
+            let runs = self.group(group).await?;
+            let Some(place) = runs.iter().position(|id| *id == run.id) else {
+                // It leaves as it ends, so someone else has just done this.
+                return Ok(false);
+            };
+            let leave = Change::new(
+                group.clone(),
+                "GROUP".into(),
+                &format!("REMOVE run_ids[{place}]"),
+                &format!("run_ids[{place}] = :run"),
+            )
+            .value(":run", text(&run.id));
+            match self.change([change(), leave]).await?.first() {
+                None => return Ok(true),
+                Some(0) => return Ok(false),
+                Some(_) => {}
+            }
+        }
+        Err(format!("run {} couldn't leave its group", run.id).into())
     }
 
     async fn change<const N: usize>(&self, changes: [Change; N]) -> Result<Vec<usize>> {

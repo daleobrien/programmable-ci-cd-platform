@@ -17,7 +17,7 @@ use links::{Refused, again, agent, check};
 use pipeline_ir::{Origin, Pipeline, Source};
 use serde_json::{Value, json};
 
-use crate::run::Options;
+use crate::run::{CANCELLED, Options};
 
 const EVERY: Duration = Duration::from_secs(2);
 
@@ -41,6 +41,12 @@ fn follow(
     pipeline: &Pipeline,
     options: &Options,
 ) -> Result<ExitCode, String> {
+    // The platform would refuse a run for one job that it can't do.
+    let chosen = pipeline.choose(&options.jobs)?;
+    let mut pipeline = pipeline.clone();
+    pipeline.jobs.retain(|id, _| chosen.contains(id));
+    let pipeline = &pipeline;
+
     let given: BTreeMap<String, String> = options.parameters.iter().cloned().collect();
     // Only to say what is wrong with them before anything is sent.
     pipeline.values(&given)?;
@@ -77,8 +83,16 @@ fn follow(
         width: width.unwrap_or(0),
         seen: BTreeMap::new(),
     };
+    let mut waited_for = None;
     let ended = loop {
         let found = api.call("GET", &format!("/runs/{run}"), None)?;
+        let first = found["waiting_for"].as_str().map(String::from);
+        if first != waited_for {
+            if let Some(first) = &first {
+                println!("waiting for run {first} to end");
+            }
+            waited_for = first;
+        }
         let shown = jobs.show(&found)?;
         if found["status"] != "active" && shown {
             break found;
@@ -99,6 +113,7 @@ fn follow(
     println!("\n{} {status}", pipeline.name);
     Ok(match status {
         "succeeded" => ExitCode::SUCCESS,
+        "cancelled" => ExitCode::from(CANCELLED),
         _ => ExitCode::FAILURE,
     })
 }

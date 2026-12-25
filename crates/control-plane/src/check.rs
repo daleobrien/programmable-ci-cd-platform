@@ -16,9 +16,6 @@ pub fn check(pipeline: &Pipeline, limits: &Limits) -> Vec<Problem> {
     if pipeline.jobs.len() > MOST_JOBS {
         refuse("jobs".into(), format!("AWS takes at most {MOST_JOBS}"));
     }
-    if pipeline.concurrency.is_some() {
-        refuse("concurrency".into(), "not supported on AWS yet".into());
-    }
     let ours = |id: &pipeline_ir::Id| id.as_str() == "aws";
     for (_, settings) in pipeline.extensions.iter().filter(|(id, _)| ours(id)) {
         for key in settings.keys() {
@@ -82,20 +79,31 @@ pub fn check(pipeline: &Pipeline, limits: &Limits) -> Vec<Problem> {
 mod tests {
     use super::*;
 
+    /// Those that a deployment has unless told otherwise.
+    const LIMITS: Limits = Limits {
+        jobs: 8,
+        jobs_per_run: 4,
+        cpus: 128,
+        job_hours: 30,
+    };
+
+    #[test]
+    fn all_of_ecads_checks_but_the_macs_can_run() {
+        let text = include_str!("../../pipeline-ir/tests/valid/ecad-ci.json");
+        let mut pipeline = pipeline_ir::parse(text).unwrap();
+        let wrong = check(&pipeline, &LIMITS);
+        assert!(!wrong.is_empty() && wrong.iter().all(|p| p.at == "jobs.mac-app"));
+        pipeline.jobs.retain(|id, _| id.as_str() != "mac-app");
+        assert_eq!(check(&pipeline, &LIMITS), []);
+    }
+
     #[test]
     fn ecads_routing_evals_can_run() {
-        // The limits that a deployment has unless told otherwise.
-        let limits = Limits {
-            jobs: 8,
-            jobs_per_run: 4,
-            cpus: 128,
-            job_hours: 30,
-        };
         let large = include_str!("../../pipeline-ir/tests/valid/ecad-routing-eval.json");
         let small = include_str!("../../pipeline-ir/tests/valid/ecad-routing-eval-small.json");
         for (text, kind) in [(large, "c8g.24xlarge"), (small, "c8g.12xlarge")] {
             let pipeline = pipeline_ir::parse(text).unwrap();
-            assert_eq!(check(&pipeline, &limits), [], "{kind}");
+            assert_eq!(check(&pipeline, &LIMITS), [], "{kind}");
             for job in pipeline.jobs.values() {
                 let kinds: Vec<_> = machines::choose(job).into_iter().map(|m| m.kind).collect();
                 assert_eq!(kinds, [kind]);

@@ -191,7 +191,7 @@ pub fn run(
     }
 
     let parameters = pipeline.values(&settings.parameters)?;
-    let chosen = choose(&pipeline, &settings.jobs)?;
+    let chosen = pipeline.choose(&settings.jobs)?;
     let left_out = left_out(&pipeline, &chosen, &settings);
     let runs: Vec<&Job> = chosen
         .iter()
@@ -304,28 +304,6 @@ impl Drop for Lock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
-}
-
-/// The jobs asked for, and all they wait for.
-fn choose(pipeline: &Pipeline, asked: &[String]) -> Result<BTreeSet<Id>, String> {
-    if asked.is_empty() {
-        return Ok(pipeline.jobs.keys().cloned().collect());
-    }
-    let mut next = Vec::new();
-    for name in asked {
-        let found = pipeline.jobs.keys().find(|id| id.as_str() == name);
-        next.push(found.ok_or_else(|| {
-            let names: Vec<&str> = pipeline.jobs.keys().map(Id::as_str).collect();
-            format!("no job '{name}'; there are: {}", names.join(", "))
-        })?);
-    }
-    let mut chosen = BTreeSet::new();
-    while let Some(id) = next.pop() {
-        if chosen.insert(id.clone()) {
-            next.extend(pipeline.jobs[id].dependencies());
-        }
-    }
-    Ok(chosen)
 }
 
 /// Jobs this run won't do, with why. Those that need one to succeed can't be

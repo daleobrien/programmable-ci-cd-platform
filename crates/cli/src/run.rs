@@ -11,7 +11,7 @@ use executor_local::{Event, Finished, Host, Outcome, Report, Settings, Stop};
 use pipeline_ir::Pipeline;
 
 /// What a shell gives for a program stopped by Ctrl-C.
-const CANCELLED: u8 = 130;
+pub const CANCELLED: u8 = 130;
 
 #[derive(Args)]
 pub struct Options {
@@ -22,14 +22,14 @@ pub struct Options {
     local: bool,
     /// Run on the AWS platform at this address, with the credentials that the
     /// `aws` command uses
-    #[arg(long, value_name = "URL", conflicts_with_all = ["local", "jobs", "external_effects", "no_cache"])]
+    #[arg(long, value_name = "URL", conflicts_with_all = ["local", "external_effects", "no_cache"])]
     pub aws: Option<String>,
     /// Bring the outputs of a run on AWS to this folder
     #[arg(long, value_name = "FOLDER", requires = "aws")]
     pub outputs: Option<PathBuf>,
     /// Only these jobs, and those they wait for
     #[arg(long, value_delimiter = ',', value_name = "JOB,...")]
-    jobs: Vec<String>,
+    pub jobs: Vec<String>,
     /// Give a parameter a value
     #[arg(long = "param", value_name = "NAME=VALUE", value_parser = pair)]
     pub parameters: Vec<(String, String)>,

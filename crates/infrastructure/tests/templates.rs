@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use infrastructure::{FROM_MACHINES, Limits, budget, control, deployer, machines, storage};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const LIMITS: Limits = Limits {
     jobs: 8,
@@ -124,6 +124,21 @@ fn no_role_can_do_or_reach_everything() {
         });
     }
     assert!(statements > 10);
+}
+
+#[test]
+fn the_api_cannot_change_a_run() {
+    let control = control(&LIMITS);
+    let role = &control["Resources"]["ApiRole"]["Properties"]["Policies"][0];
+    let mut found = 0;
+    for statement in statements(role) {
+        if actions(statement).any(|a| a == "dynamodb:UpdateItem") {
+            let keys = &statement["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"];
+            assert_eq!(*keys, json!(["PLATFORM", "GROUP#*"]));
+            found += 1;
+        }
+    }
+    assert_eq!(found, 1);
 }
 
 #[test]

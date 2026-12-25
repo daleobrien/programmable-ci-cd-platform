@@ -1,6 +1,6 @@
 //! Moves a run on: skips jobs, starts jobs, and ends the run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use aws_sdk_sfn::operation::start_execution::StartExecutionError;
 use pipeline_ir::{Ended, Id, Next, Start};
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::launcher::SPARE_SECONDS;
 use crate::recorder::Tries;
 use crate::store::Admission;
-use crate::{Job, JobStatus, Platform, Result, RunStatus, aws, hash};
+use crate::{Job, JobStatus, Platform, Result, Run, RunStatus, aws, hash};
 
 #[derive(Deserialize)]
 struct Event {
@@ -32,7 +32,12 @@ pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
     let event: Event = serde_json::from_value(event)?;
     for record in event.records {
         let message: Message = serde_json::from_str(&record.body)?;
-        advance(platform, &message.run).await?;
+        // One run's end can let another go. If this stops part way, the waker
+        // sees to the rest.
+        let mut next = VecDeque::from([message.run]);
+        while let Some(run) = next.pop_front() {
+            next.extend(advance(platform, &run).await?);
+        }
     }
     Ok(Value::Null)
 }
@@ -45,19 +50,34 @@ fn ended(jobs: &BTreeMap<Id, Job>) -> BTreeMap<Id, Ended> {
 }
 
 /// Does whatever a run needs next. Safe to do again at any point, or twice at
-/// once: a step that someone else has done changes nothing.
-async fn advance(platform: &Platform, id: &str) -> Result<()> {
+/// once: a step that someone else has done changes nothing. Gives the other
+/// runs that this affects.
+async fn advance(platform: &Platform, id: &str) -> Result<Vec<String>> {
     let Some((run, mut jobs)) = platform.run(id).await? else {
         return Err(format!("no run '{id}'").into());
     };
     if run.status != RunStatus::Active {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let pipeline = platform.load_pipeline(&run.digest).await?;
+    if let Some(by) = &run.cancelled_by {
+        jobs = stop(platform, id, &jobs, by).await?;
+    } else if let Some(group) = &run.group {
+        let runs = platform.group(group).await?;
+        let ahead = runs.iter().take_while(|other| *other != id);
+        let ahead: Vec<String> = ahead.cloned().collect();
+        if !ahead.is_empty() {
+            let newest = pipeline.concurrency.is_some_and(|c| c.cancel_in_progress);
+            return match newest {
+                true => replace(platform, ahead, id).await,
+                false => Ok(Vec::new()),
+            };
+        }
+    }
     let start = Start {
         event: "manual".into(),
-        branch: run.branch,
-        parameters: run.parameters,
+        branch: run.branch.clone(),
+        parameters: run.parameters.clone(),
     };
 
     // Again after a skip, since that may settle others.
@@ -105,14 +125,62 @@ async fn advance(platform: &Platform, id: &str) -> Result<()> {
         let failed = ended
             .iter()
             .any(|(id, e)| pipeline.counts_as_failure(id, *e));
-        let end = if failed {
+        // One that got to its end before it could be stopped is not cancelled.
+        let end = if jobs.values().any(|j| j.status == JobStatus::Cancelled) {
+            RunStatus::Cancelled
+        } else if failed {
             RunStatus::Failed
         } else {
             RunStatus::Succeeded
         };
-        platform.end_run(id, end).await?;
+        return end_run(platform, &run, end).await;
     }
-    Ok(())
+    Ok(Vec::new())
+}
+
+/// Gives the run that may go now, if there is one.
+async fn end_run(platform: &Platform, run: &Run, end: RunStatus) -> Result<Vec<String>> {
+    let ended = platform.end_run(run, end).await?;
+    match &run.group {
+        Some(group) if ended => Ok(platform.group(group).await?.into_iter().take(1).collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Cancels the runs before one that is to take their place. It still waits
+/// for them to end. Gives those that are to be told.
+async fn replace(platform: &Platform, ahead: Vec<String>, by: &str) -> Result<Vec<String>> {
+    let mut told = Vec::new();
+    for run in ahead {
+        if platform.cancel(&run, by).await? {
+            println!("{run} is cancelled by {by}");
+            told.push(run);
+        }
+    }
+    Ok(told)
+}
+
+/// Has a cancelled run's jobs end, and gives how they are after that.
+async fn stop(
+    platform: &Platform,
+    run: &str,
+    jobs: &BTreeMap<Id, Job>,
+    by: &str,
+) -> Result<BTreeMap<Id, Job>> {
+    for (id, job) in jobs {
+        if job.status.ended().is_none() && !job.stopping {
+            platform.cancel_job(run, id, &replaced(by)).await?;
+        }
+    }
+    // One read as waiting may have been let in just before the run was
+    // cancelled.
+    let (_, jobs) = platform.run(run).await?.ok_or("the run has gone")?;
+    Ok(jobs)
+}
+
+/// Why a job was cancelled.
+pub fn replaced(by: &str) -> String {
+    format!("run {by} took its place")
 }
 
 /// Starts a job's state machine, unless it has been already. Its name comes

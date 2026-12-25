@@ -17,6 +17,29 @@ impl Job {
 }
 
 impl Pipeline {
+    /// The jobs asked for, and all they wait for. Asking for none is asking
+    /// for every one.
+    pub fn choose(&self, asked: &[String]) -> Result<BTreeSet<Id>, String> {
+        if asked.is_empty() {
+            return Ok(self.jobs.keys().cloned().collect());
+        }
+        let mut next = Vec::new();
+        for name in asked {
+            let found = self.jobs.keys().find(|id| id.as_str() == name);
+            next.push(found.ok_or_else(|| {
+                let names: Vec<&str> = self.jobs.keys().map(Id::as_str).collect();
+                format!("no job '{name}'; there are: {}", names.join(", "))
+            })?);
+        }
+        let mut chosen = BTreeSet::new();
+        while let Some(id) = next.pop() {
+            if chosen.insert(id.clone()) {
+                next.extend(self.jobs[id].dependencies());
+            }
+        }
+        Ok(chosen)
+    }
+
     /// Every job, each after all it waits for, and otherwise by name. If
     /// that can't be done the error is a cycle, its first job repeated last.
     /// Dependencies on jobs that don't exist are passed over.

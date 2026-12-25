@@ -383,6 +383,149 @@ async fn pausing_stops_new_jobs() {
     assert_eq!(aws.statuses(run).await, "job=dispatched");
 }
 
+/// Two jobs, the second waiting for the first, and one that always runs.
+fn grouped(concurrency: Concurrency) -> Value {
+    pipeline(|p| {
+        p.on_request();
+        p.concurrency(concurrency);
+        let first = job(p, "first");
+        job(p, "second").needs(&first);
+        job(p, "tidy").needs(&first).always();
+    })
+}
+
+const WAITING: &str = "first=pending second=pending tidy=pending";
+const STARTED: &str = "first=dispatched second=pending tidy=pending";
+
+#[tokio::test]
+#[ignore = "needs a stand-in for AWS"]
+async fn runs_in_a_group_take_turns() {
+    let aws = aws(LIMITS).await;
+    let grouped = grouped(Concurrency::group("one"));
+    let one = &aws.submit("1", &grouped).await;
+    let two = &aws.submit("2", &grouped).await;
+    let three = &aws.submit("3", &grouped).await;
+    // Sent again, it keeps its one place.
+    let (status, _) = aws.call("POST /runs", "", request("2", &grouped)).await;
+    assert_eq!(status, 200);
+
+    // Whichever is looked at first, the oldest goes first.
+    for run in [three, two, one] {
+        aws.schedule(run).await;
+    }
+    assert_eq!(aws.statuses(one).await, STARTED);
+    assert_eq!(aws.statuses(two).await, WAITING);
+    assert_eq!(aws.statuses(three).await, WAITING);
+    assert_eq!(aws.run(one).await["waiting_for"], Value::Null);
+    assert_eq!(aws.run(three).await["waiting_for"], **one);
+
+    // The next starts when it ends, and not before.
+    aws.finished(one, "first", "failed").await.unwrap();
+    aws.schedule(one).await;
+    aws.schedule(two).await;
+    assert_eq!(aws.statuses(two).await, WAITING);
+    aws.finished(one, "tidy", "succeeded").await.unwrap();
+    aws.schedule(one).await;
+    assert_eq!(aws.run(one).await["status"], "failed");
+    assert_eq!(aws.statuses(two).await, STARTED);
+    assert_eq!(aws.statuses(three).await, WAITING);
+    assert_eq!(aws.run(three).await["waiting_for"], **two);
+}
+
+#[tokio::test]
+#[ignore = "needs a stand-in for AWS"]
+async fn groups_are_apart_and_so_may_branches_be() {
+    let aws = aws(LIMITS).await;
+    let submit = async |key: &str, group: Concurrency, branch: &str| {
+        let body = request(key, &grouped(group));
+        let mut body: Value = serde_json::from_str(&body).unwrap();
+        body["branch"] = json!(branch);
+        let (status, body) = aws.call("POST /runs", "", body.to_string()).await;
+        assert_eq!(status, 201, "{body}");
+        let run = body["run"].as_str().unwrap().to_string();
+        aws.schedule(&run).await;
+        aws.statuses(&run).await
+    };
+    let group = Concurrency::group;
+    assert_eq!(submit("1", group("a").per_branch(), "x").await, STARTED);
+    assert_eq!(submit("2", group("a").per_branch(), "y").await, STARTED);
+    assert_eq!(submit("3", group("a").per_branch(), "x").await, WAITING);
+    assert_eq!(submit("4", group("b"), "x").await, STARTED);
+    assert_eq!(submit("5", group("b"), "y").await, WAITING);
+}
+
+#[tokio::test]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_newer_run_can_take_the_place_of_others() {
+    let aws = aws(LIMITS).await;
+    let grouped = grouped(Concurrency::group("one").cancel_in_progress());
+    let one = &aws.submit("1", &grouped).await;
+    aws.schedule(one).await;
+    aws.launch(one, "first", 1).await.unwrap();
+    let (_, script) = aws.machines().await.remove(0);
+    let token = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest("mine")
+    };
+    let token: String = token.iter().map(|b| format!("{b:02x}")).collect();
+    let body = json!({ "worker": token });
+    let taken = aws
+        .worker("POST /worker/register", pass(&script), body)
+        .await;
+    assert_eq!(taken.0, 200);
+
+    // Those that hadn't started end at once. One that has is given time to
+    // stop, and the newest waits for that.
+    let two = &aws.submit("2", &grouped).await;
+    let three = &aws.submit("3", &grouped).await;
+    aws.schedule(three).await;
+    let ended = aws.run(two).await;
+    assert_eq!(ended["status"], "cancelled");
+    assert_eq!(ended["cancelled_by"], **three);
+    let none = "first=cancelled second=cancelled tidy=cancelled";
+    assert_eq!(aws.statuses(two).await, none);
+    assert_eq!(aws.run(one).await["status"], "active");
+    let left = "first=running second=cancelled tidy=cancelled";
+    assert_eq!(aws.statuses(one).await, left);
+    assert_eq!(aws.statuses(three).await, WAITING);
+    let mine = format!("{one}.first.mine");
+    let (status, beat) = aws.worker("POST /worker/heartbeat", &mine, json!({})).await;
+    assert_eq!((status, &beat["stop"]), (200, &json!(true)));
+
+    // Being stopped looks like a failure, or a lost machine, and neither is
+    // tried again.
+    let lost = json!({ "Error": "States.Timeout" });
+    let next = aws.ended(one, "first", lost, first()).await.unwrap();
+    assert_eq!(next, json!({ "again": false }));
+    aws.schedule(one).await;
+    let ended = aws.run(one).await;
+    assert_eq!(ended["status"], "cancelled");
+    let why = format!("run {three} took its place");
+    assert_eq!(ended["jobs"]["first"]["reason"], why);
+    assert_eq!(aws.statuses(three).await, STARTED);
+    assert_eq!(aws.in_use().await.0, "1");
+}
+
+#[tokio::test]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_run_that_ends_before_it_can_be_stopped_is_not_cancelled() {
+    let aws = aws(LIMITS).await;
+    let one = pipeline(|p| {
+        p.on_request();
+        p.concurrency(Concurrency::group("one").cancel_in_progress());
+        job(p, "job");
+    });
+    let old = &aws.submit("1", &one).await;
+    aws.schedule(old).await;
+    let new = &aws.submit("2", &one).await;
+    aws.schedule(new).await;
+    assert_eq!(aws.run(old).await["cancelled_by"], **new);
+    aws.finished(old, "job", "succeeded").await.unwrap();
+    aws.schedule(old).await;
+    assert_eq!(aws.run(old).await["status"], "succeeded");
+    assert_eq!(aws.statuses(new).await, "job=dispatched");
+}
+
 #[tokio::test]
 #[ignore = "needs a stand-in for AWS"]
 async fn a_job_the_platform_loses_has_failed() {
@@ -427,7 +570,6 @@ async fn a_bad_request_is_refused_with_every_reason() {
     let aws = aws(LIMITS).await;
     let bad = pipeline(|p| {
         p.on_request();
-        p.concurrency(Concurrency::group("one"));
         p.text_parameter("who", "");
         let mac = p.job("mac", Machine::macos(Arch::Any).cpus(20));
         mac.timeout(hours(31)).run("a", "true");
@@ -438,7 +580,6 @@ async fn a_bad_request_is_refused_with_every_reason() {
         body["errors"],
         json!([
             "idempotency_key: must have 1 to 128 characters",
-            "concurrency: not supported on AWS yet",
             "jobs.mac: AWS runs only Linux jobs; run this one on a Mac or on GitHub",
             "jobs.mac: needs a machine with 48 CPUs; the limit is 16",
             "jobs.mac: may take 1860 minutes; the limit is 30 hours",

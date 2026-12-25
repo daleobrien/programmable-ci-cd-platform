@@ -1221,7 +1221,7 @@ Differences from eCad's workflows to settle before replacing them:
 - **A run's whole life works**: skips, failures, limits, pausing, and messages that are lost or repeated.
 - **Local and AWS runs share one set of rules** for which job is next, now in `pipeline-ir`.
 - **Brought forward from Phase 6:** ready-job detection, limits on concurrent jobs, and waking stalled runs. The guardrails and the test job needed them.
-- **Refused for now:** pipelines with a `concurrency` group, until Phase 6. That includes `ecad-ci` and `ecad-publish-web`.
+- **Refused at first:** pipelines with a `concurrency` group. Phase 6 has since added them.
 
 CPU quotas in Melbourne are 128 for Spot and 256 for On-Demand, enough for one routing eval at a time. Lambda is limited to 10 functions at once in this account, which should be raised before many jobs run together.
 
@@ -1292,6 +1292,15 @@ Changes from the design:
 - Survive duplicated, reordered and dropped SQS messages.
 - Run eCad's Linux jobs on both architectures.
 - Complete a `core` routing eval across a forced interruption, without manual steps and without routing finished boards again.
+
+**Progress**
+
+Started. Tested against Moto, but not yet run on AWS:
+
+- **`concurrency` groups**, with `cancel_in_progress`. [The AWS guide](docs/aws.md#runs-that-mustnt-overlap) says how they behave.
+- **`pipe run --aws --jobs`**, so that eCad's Linux jobs can run without its Mac one.
+
+Still to do: queue priorities, cancelling by hand, checkpoints, and the same test pipelines run locally and on AWS.
 
 ### Phase 7 — GitHub ephemeral runner integration
 

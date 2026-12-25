@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::files::{output_key, source_key};
-use crate::store::now;
+use crate::store::{group_key, now};
 use crate::worker::stream;
 use crate::{Job, JobStatus, Platform, Result, Run, RunStatus, aws, check, hash};
 
@@ -78,7 +78,7 @@ pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
         "GET /runs/{run}" => {
             let id = request.path_parameters.get("run");
             match platform.run(id.map_or("", |id| id)).await? {
-                Some((run, jobs)) => (200, view(&run, &jobs)),
+                Some((run, jobs)) => (200, view(platform, &run, &jobs).await?),
                 None => (404, errors(["no such run"])),
             }
         }
@@ -251,7 +251,10 @@ async fn submit(platform: &Platform, request: &Request) -> Result<(u16, Value)> 
     let caller = caller(request);
     let digest = pipeline_ir::digest(&pipeline);
     let source = submission.source.unwrap_or_default();
+    let group = pipeline.concurrency.as_ref();
     let run = Run {
+        group: group.map(|c| group_key(c, &submission.branch)),
+        cancelled_by: None,
         id: hash(&[caller, &submission.idempotency_key])[..32].into(),
         status: RunStatus::Active,
         pipeline: pipeline.name.to_string(),
@@ -284,11 +287,22 @@ async fn submit(platform: &Platform, request: &Request) -> Result<(u16, Value)> 
     if there.status == RunStatus::Active {
         platform.run_changed(&run.id).await?;
     }
-    Ok((if created { 201 } else { 200 }, view(&there, &jobs)))
+    Ok((
+        if created { 201 } else { 200 },
+        view(platform, &there, &jobs).await?,
+    ))
 }
 
 /// A run as callers see it.
-fn view(run: &Run, jobs: &BTreeMap<Id, Job>) -> Value {
+async fn view(platform: &Platform, run: &Run, jobs: &BTreeMap<Id, Job>) -> Result<Value> {
+    // The run that has its group, until it's this one.
+    let first = match &run.group {
+        Some(group) if run.status == RunStatus::Active => {
+            platform.group(group).await?.into_iter().next()
+        }
+        _ => None,
+    };
+    let waiting_for = first.filter(|first| *first != run.id);
     let jobs = jobs.iter().map(|(id, job)| {
         let job = json!({
             "status": job.status,
@@ -304,7 +318,7 @@ fn view(run: &Run, jobs: &BTreeMap<Id, Job>) -> Value {
         });
         (id.to_string(), job)
     });
-    json!({
+    Ok(json!({
         "run": run.id,
         "status": run.status,
         "pipeline": run.pipeline,
@@ -315,6 +329,8 @@ fn view(run: &Run, jobs: &BTreeMap<Id, Job>) -> Value {
         "submitted_by": run.submitted_by,
         "created": run.created,
         "ended": run.ended,
+        "waiting_for": waiting_for,
+        "cancelled_by": run.cancelled_by,
         "jobs": jobs.collect::<serde_json::Map<_, _>>(),
-    })
+    }))
 }

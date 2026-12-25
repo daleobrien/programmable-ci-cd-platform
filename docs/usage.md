@@ -96,5 +96,5 @@ differently is a warning. A workflow that `pipe` didn't make is never replaced.
 pipe run <pipeline> --aws <url> --outputs <folder>
 ```
 
-This uses the credentials of the `aws` command. `--param` and `--source` work
-as they do here. [The AWS platform](aws.md#using-it) has the rest.
+This uses the credentials of the `aws` command. `--param`, `--source`
+and `--jobs` work as they do here. [The AWS platform](aws.md#using-it) has the rest.
