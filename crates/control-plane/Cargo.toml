@@ -1,0 +1,22 @@
+[package]
+name = "control-plane"
+description = "The AWS control plane: takes runs, decides which jobs start, and records how they end."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+aws-config = "1"
+aws-sdk-dynamodb = "1"
+aws-sdk-s3 = "1"
+aws-sdk-sfn = "1"
+aws-sdk-sqs = "1"
+lambda_runtime = "1"
+pipeline-ir = { path = "../pipeline-ir" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "time"] }
+
+[dev-dependencies]
+pipeline-api = { path = "../pipeline-api" }
