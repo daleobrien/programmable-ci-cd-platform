@@ -36,6 +36,10 @@ const CACHE: Yaml = Yaml::Noted(
 /// Unlike GitHub's default, this stops at an unset variable.
 const SHELL: &str = "bash --noprofile --norc -euo pipefail {0}";
 
+/// Lets a job prove to others, such as AWS, which repository and branch it is
+/// from. It then needs no stored key.
+const ID_TOKEN: &str = "id_token";
+
 const LONGEST_MINUTES: u64 = 6 * 60;
 const LONGEST_KEPT_DAYS: u64 = 90;
 const MOST_INPUTS: usize = 25;
@@ -135,8 +139,12 @@ impl Compiler<'_> {
         }
         for (id, job) in &pipeline.jobs {
             for (backend, settings) in &job.extensions {
-                for key in settings.keys().filter(|_| backend.as_str() == "github") {
-                    let why = format!("github has no setting '{key}' for a job");
+                for (key, value) in settings.iter().filter(|_| backend.as_str() == "github") {
+                    let why = match (key.as_str(), value.is_boolean()) {
+                        (ID_TOKEN, true) => continue,
+                        (ID_TOKEN, false) => format!("github's '{ID_TOKEN}' must be true or false"),
+                        _ => format!("github has no setting '{key}' for a job"),
+                    };
                     self.refuse(&format!("jobs.{id}"), why);
                 }
             }
@@ -318,6 +326,11 @@ impl Compiler<'_> {
             }
             self.warn(Some(id), "the image must have bash, git and tar in it");
             parts.push(("container".into(), image.as_str().into()));
+        }
+        if wants_token(job) {
+            // These replace the workflow's, so what it has is said again.
+            let permissions = [("contents", "read".into()), ("id-token", "write".into())];
+            parts.push(("permissions".into(), map(permissions)));
         }
         let (needs, condition) = job_condition(self.pipeline, id);
         if !needs.is_empty() {
@@ -669,6 +682,13 @@ COPYFILE_DISABLE=1 tar -C \"$(dirname -- \"$FROM\")\" -czf \"$RUNNER_TEMP/$PACKE
         step.push(("run".into(), script.into()));
         Yaml::Map(step)
     }
+}
+
+fn wants_token(job: &Job) -> bool {
+    let mut settings = job.extensions.iter();
+    settings.any(|(backend, all)| {
+        backend.as_str() == "github" && all.get(ID_TOKEN).is_some_and(|v| v.as_bool() == Some(true))
+    })
 }
 
 fn named(name: &str) -> Vec<(String, Yaml)> {

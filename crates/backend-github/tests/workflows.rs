@@ -102,12 +102,36 @@ fn what_github_cannot_do_is_refused_all_at_once() {
             job(p, "job").extension("github", json!({"environment": "x"}));
         },
     );
+    assert_refused(
+        &["jobs.job: github's 'id_token' must be true or false"],
+        |p| {
+            p.on_request();
+            job(p, "job").extension("github", json!({"id_token": "write"}));
+        },
+    );
     assert_refused(&["jobs.mac: GitHub runs containers only on Linux"], |p| {
         p.on_request();
         let mac = p.job("mac", Machine::macos(Arch::Any));
         mac.container(&format!("x@sha256:{}", "0".repeat(64)));
         mac.run("a", "true");
     });
+}
+
+#[test]
+fn only_a_job_that_asks_can_prove_who_it_is() {
+    let made = workflow(|p| {
+        p.on_request();
+        job(p, "plain");
+        job(p, "no").extension("github", json!({"id_token": false}));
+        job(p, "yes").extension("github", json!({"id_token": true}));
+    });
+    let permissions = |of: &Value| serde_json::to_value(&of["permissions"]).unwrap();
+    assert_eq!(permissions(&made), json!({"contents": "read"}));
+    for name in ["plain", "no"] {
+        assert_eq!(permissions(&made["jobs"][name]), json!(null));
+    }
+    let expect = json!({"contents": "read", "id-token": "write"});
+    assert_eq!(permissions(&made["jobs"]["yes"]), expect);
 }
 
 #[test]
