@@ -1301,6 +1301,7 @@ Started:
 - **`pipe run --aws --jobs`**, so that eCad's Linux jobs can run without its Mac one. Its core tests [passed on both architectures](docs/aws.md#ecads-core-tests-on-both-processors) on 26 December 2026.
 - **`pipe cancel`**, to stop a run by hand. It [worked on AWS](docs/aws.md#stopping-one-by-hand) on 26 December 2026.
 - **The same test pipelines run locally and on AWS**, with Moto standing in for AWS, and [compared](crates/worker/tests/parity.rs). They cover the rules in section 5.5 for jobs and commands, but not `concurrency` or lost machines, which local runs don't have, or pull requests, which neither has yet. They found two differences, both fixed: AWS retried a job that left out an output, and a local run of a pipeline with no source didn't know its branch or commit.
+- **The tests against Moto run on GitHub**, and a deployment waits for them.
 
 Still to do: queue priorities and checkpoints.
 

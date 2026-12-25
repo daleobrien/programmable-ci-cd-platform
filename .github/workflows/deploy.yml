@@ -1,6 +1,6 @@
 # Made by pipe from the pipeline 'deploy'.
 # To change it, change .pipe and run: pipe compile --target github
-# sha256:4afdcf406441c542f95a24d2bedbd281e553079c4dfe253ae87b906d655ff92d
+# sha256:da9cc94d1d2648282ab3cb8c3c92a47f9fe56795718e7bd602b1f84544c58b9d
 
 name: deploy
 
@@ -119,6 +119,45 @@ jobs:
         timeout-minutes: 60
         working-directory: pipe
         run: cargo run --locked -p pipe-cli -- --locked compile --target github --check
+  test-aws:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Get pipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: pipe
+          persist-credentials: 'false'
+      - name: 'Leave out pipe''s Git folder'
+        env:
+          TO: pipe
+        run: 'rm -rf -- "$TO/.git"'
+      - name: Install the toolchain
+        working-directory: pipe
+        run: rustup toolchain install --no-self-update
+      - name: Bring back cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |-
+            ~/.cargo/registry
+            pipe/target
+          key: 'deploy.test-aws.cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''pipe/Cargo.lock'', ''pipe/rust-toolchain.toml'') }}'
+      - name: tools
+        timeout-minutes: 60
+        working-directory: pipe
+        run: |-
+          python3 -m venv ../tools
+          ../tools/bin/pip install --quiet --require-hashes --only-binary :all: -r .pipe/test-tools.txt
+      - name: test
+        timeout-minutes: 60
+        working-directory: pipe
+        env:
+          PIPE_TEST_AWS: 'http://127.0.0.1:5555'
+        run: |-
+          ../tools/bin/moto_server -p 5555 >../moto.log 2>&1 &
+          trap "kill $!" EXIT
+          curl -fsS --retry 30 --retry-delay 1 --retry-connrefused -o /dev/null "$PIPE_TEST_AWS/moto-api/"
+          cargo test --locked --workspace -- --ignored --skip installing
 
   deploy:
     runs-on: ubuntu-24.04
@@ -128,6 +167,7 @@ jobs:
     needs:
       - build
       - check
+      - test-aws
     if: '${{ github.ref == ''refs/heads/main'' }}'
     timeout-minutes: 140
     steps:

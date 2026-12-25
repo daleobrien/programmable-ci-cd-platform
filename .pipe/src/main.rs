@@ -19,7 +19,9 @@ fn ci(p: &Pipeline) {
     p.on_pull_request();
     p.extension("github", json!({}));
     p.concurrency(Concurrency::group("ci").per_branch().cancel_in_progress());
-    check(p, &p.source("pipe"));
+    let source = p.source("pipe");
+    check(p, &source);
+    test_aws(p, &source);
 }
 
 /// Puts every push to main on AWS.
@@ -35,6 +37,7 @@ fn deploy(p: &Pipeline) {
     );
 
     let checked = check(p, &source);
+    let tested = test_aws(p, &source);
     let programs = build(p, &source);
 
     // It runs only what was built, so that nothing being compiled can use
@@ -43,7 +46,10 @@ fn deploy(p: &Pipeline) {
     deploy.description("Update the platform's stacks on AWS");
     deploy.extension("github", json!({ "id_token": true }));
     deploy.external_effects().timeout(minutes(110));
-    deploy.when(branch().equals("main")).needs(&checked);
+    deploy
+        .when(branch().equals("main"))
+        .needs(&checked)
+        .needs(&tested);
     deploy.input(&programs, "programs");
     // GitHub says who this is, and AWS gives it two hours as the role.
     deploy
@@ -81,6 +87,30 @@ fn check(p: &Pipeline, source: &Source) -> Job {
         "workflows",
         "cargo run --locked -p pipe-cli -- --locked compile --target github --check",
     );
+    job
+}
+
+/// The tests that `cargo test` leaves out, as they need something to act like
+/// AWS. Nothing here can reach the real one.
+fn test_aws(p: &Pipeline, source: &Source) -> Job {
+    let job = p.job("test-aws", Machine::linux(Arch::X86_64));
+    job.description("Test the AWS parts against Moto, which stands in for it");
+    rust(&job, source);
+    job.run(
+        "tools",
+        "python3 -m venv ../tools
+../tools/bin/pip install --quiet --require-hashes --only-binary :all: -r .pipe/test-tools.txt",
+    );
+    // In one command, as what a command leaves running is stopped. The tests
+    // that are skipped build every program for AWS, which the build job does.
+    job.run(
+        "test",
+        r#"../tools/bin/moto_server -p 5555 >../moto.log 2>&1 &
+trap "kill $!" EXIT
+curl -fsS --retry 30 --retry-delay 1 --retry-connrefused -o /dev/null "$PIPE_TEST_AWS/moto-api/"
+cargo test --locked --workspace -- --ignored --skip installing"#,
+    )
+    .env("PIPE_TEST_AWS", "http://127.0.0.1:5555");
     job
 }
 

@@ -185,6 +185,8 @@ Sending the same request twice gives the same run. Using a key again for somethi
 PIPE_TEST_AWS=http://127.0.0.1:5555 cargo test --workspace -- --include-ignored
 ```
 
+GitHub runs these too, for each pull request and before each deployment, which waits for them to pass. It leaves out the two tests whose names start with `installing`, as they build every program for AWS. The version of Moto and all it needs are pinned in [`test-tools.txt`](../.pipe/test-tools.txt), which says how to make it again.
+
 [One set of tests](../crates/worker/tests/parity.rs) runs the same pipelines locally and through the AWS code, and fails if anything differs: how each job and the run ended and why, what was printed, or the files in the outputs. Add a pipeline there when changing what one means.
 
 Moto is not AWS. It accepted a template with a `null` in it, which CloudFormation refuses. It has no HTTP APIs and builds no images, and its machines run nothing, so the tests run the worker themselves.
