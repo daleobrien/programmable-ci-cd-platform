@@ -159,8 +159,32 @@ fn only_machines_call_the_api_unsigned() {
 #[test]
 fn nothing_is_kept_or_runs_for_ever() {
     let template = control(&LIMITS);
-    for (name, log) in of_type(&template, "AWS::Logs::LogGroup") {
-        assert!(log["Properties"]["RetentionInDays"].is_u64(), "{name}");
+    let machines = machines();
+    for template in [&template, &machines] {
+        for (name, log) in of_type(template, "AWS::Logs::LogGroup") {
+            assert!(log["Properties"]["RetentionInDays"].is_u64(), "{name}");
+        }
+    }
+    // Without a log group of ours, AWS makes one that never expires.
+    for (template, kind, setting, group) in [
+        (
+            &template,
+            "AWS::Lambda::Function",
+            "LoggingConfig",
+            "LogGroup",
+        ),
+        (
+            &machines,
+            "AWS::ImageBuilder::Image",
+            "LoggingConfiguration",
+            "LogGroupName",
+        ),
+    ] {
+        for (name, resource) in of_type(template, kind) {
+            let log = &resource["Properties"][setting][group]["Ref"];
+            let log = log.as_str().unwrap_or_else(|| panic!("{name} has no log"));
+            assert_eq!(template["Resources"][log]["Type"], "AWS::Logs::LogGroup");
+        }
     }
     // Longer than every try at a job, so that the job's own limit comes first.
     let limit = definition(&template)["TimeoutSeconds"].as_u64().unwrap();

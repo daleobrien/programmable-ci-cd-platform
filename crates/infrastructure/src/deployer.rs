@@ -297,6 +297,7 @@ fn change_the_stacks() -> Vec<Value> {
                 here("imagebuilder", &format!("*/{NAME}-*")),
                 here("lambda", &format!("function:{control}")),
                 here("logs", &format!("log-group:{control}")),
+                here("logs", &format!("log-group:/aws/imagebuilder/{NAME}-*")),
                 here("sns", &control),
                 here("sqs", &control),
                 s3(&kept),

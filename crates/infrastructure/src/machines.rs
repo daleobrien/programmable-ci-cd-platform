@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::deployer::boundary;
-use crate::{NAME, arn};
+use crate::{DAYS_LOGS_ARE_KEPT, NAME, arn};
 
 /// Installs what is on every machine. It runs as root.
 const TOOLS: &str = include_str!("tools.sh");
@@ -269,6 +269,16 @@ fn images(add: &mut impl FnMut(String, &str, Value)) {
                 "TerminateInstanceOnFailure": true,
             }),
         );
+        // Image Builder would make its own, and keep it for ever. It may only
+        // write to ones that start like this.
+        add(
+            format!("Builder{name}Log"),
+            "AWS::Logs::LogGroup",
+            json!({
+                "LogGroupName": format!("/aws/imagebuilder/{NAME}-machines-{lower}"),
+                "RetentionInDays": DAYS_LOGS_ARE_KEPT,
+            }),
+        );
         add(
             format!("Image{name}"),
             "AWS::ImageBuilder::Image",
@@ -281,6 +291,9 @@ fn images(add: &mut impl FnMut(String, &str, Value)) {
                 // A list of the image's packages, which takes minutes to make
                 // and nothing reads.
                 "EnhancedImageMetadataEnabled": false,
+                "LoggingConfiguration": {
+                    "LogGroupName": { "Ref": format!("Builder{name}Log") },
+                },
                 "DeletionSettings": { "ExecutionRole": arn("CleanerRole") },
             }),
         );
