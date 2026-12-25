@@ -392,7 +392,7 @@ async fn a_job_the_platform_loses_has_failed() {
             "1",
             &pipeline(|p| {
                 p.on_request();
-                job(p, "broken");
+                job(p, "broken").retry_lost_machine(0);
                 job(p, "stopped");
             }),
         )
@@ -412,7 +412,7 @@ async fn a_job_the_platform_loses_has_failed() {
     assert_eq!(ended["status"], "failed");
     assert_eq!(
         ended["jobs"]["broken"]["reason"],
-        "it took too long, and didn't stop when it should have"
+        "its machine stopped answering, or never started"
     );
     assert_eq!(
         ended["jobs"]["stopped"]["reason"],
@@ -583,7 +583,7 @@ async fn a_lost_machine_is_replaced_as_often_as_allowed() {
     aws.schedule(run).await;
     aws.launch(run, "job", 1).await.unwrap();
     let (_, old) = aws.machines().await.remove(0);
-    let lost = || json!({ "Error": "States.HeartbeatTimeout", "Cause": "" });
+    let lost = || json!({ "Error": "States.Timeout" });
     let terminate = || json!({ "event": "terminate", "run": run, "job": "job" });
     aws.platform.handle("launcher", terminate()).await.unwrap();
     assert!(aws.machines().await.is_empty());

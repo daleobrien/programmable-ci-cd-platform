@@ -25,6 +25,8 @@ impl Api {
     pub fn try_post(&self, what: &str, body: &Value) -> Result<Value, Refused> {
         let post = self.agent.post(format!("{}/worker/{what}", self.url));
         let post = post.header("authorization", &self.token);
+        // Without this, API Gateway takes it for something that isn't text.
+        let post = post.header("content-type", "application/json");
         let mut answer = check(post.send(body.to_string()))?;
         // A pipeline can be longer than the usual limit for an answer.
         let read = answer.body_mut().with_config().limit(64 << 20);

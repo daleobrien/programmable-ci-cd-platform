@@ -88,11 +88,6 @@ pub async fn handle(platform: &Platform, mut event: Value) -> Result<Value> {
     } = serde_json::from_value(event)?;
     let (end, why) = match outcome {
         Outcome::Ended { status, reason } => (status, reason),
-        // It had its time, and would only take as long again.
-        Outcome::Broken { error, .. } if error == "States.Timeout" => {
-            let why = "it took too long, and didn't stop when it should have";
-            (End::Failed, why.into())
-        }
         Outcome::Broken { error, cause } => (End::Lost, explain(&error, &cause)),
     };
     let Subject { run, job } = &subject;
@@ -123,7 +118,12 @@ pub async fn handle(platform: &Platform, mut event: Value) -> Result<Value> {
 /// What went wrong with the platform, for whoever started the run.
 fn explain(error: &str, cause: &str) -> String {
     match error {
-        "States.HeartbeatTimeout" => "its machine stopped answering, or never started".into(),
+        // A job's own limit is kept by its worker, so this is nearly always
+        // silence. Step Functions gives it the first name, whatever its
+        // documentation says.
+        "States.Timeout" | "States.HeartbeatTimeout" => {
+            "its machine stopped answering, or never started".into()
+        }
         _ => {
             // Whole causes can be long, and are in the execution.
             let cause: String = cause.chars().take(500).collect();

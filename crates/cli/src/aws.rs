@@ -300,6 +300,8 @@ impl Api {
                 .sign(credentials.clone(), method, &url, &body)
                 .map_err(broken)?;
             let mut request = ureq::http::Request::builder().method(method).uri(&url);
+            // Without this, API Gateway takes it for something that isn't text.
+            request = request.header("content-type", "application/json");
             for (name, value) in &headers {
                 request = request.header(name, value);
             }

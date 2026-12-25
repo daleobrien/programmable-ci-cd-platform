@@ -190,8 +190,8 @@ fn deploy(place: &Place, limits: &Limits, email: &str, dollars: u32) -> Result<(
     let email = format!("AlertEmail={email}");
     let dollars = format!("MonthlyDollars={dollars}");
     // Before anything that could spend.
-    apply(BUDGET_REGION, &folder, "budget", &[&email, &dollars])?;
-    apply(&place.region, &folder, "storage", &[])?;
+    apply(BUDGET_REGION, &folder, "budget", None, &[&email, &dollars])?;
+    apply(&place.region, &folder, "storage", None, &[])?;
     let bucket = stack_output(&place.region, "storage", "Bucket")?;
     for (file, key) in [&functions, &arm, &x86] {
         let (from, to) = (file.to_string_lossy(), format!("s3://{bucket}/{key}"));
@@ -199,7 +199,7 @@ fn deploy(place: &Place, limits: &Limits, email: &str, dollars: u32) -> Result<(
         aws(&place.region, &copy)?;
     }
     eprintln!("the first time, or when the images change, this can take half an hour");
-    apply(&place.region, &folder, "machines", &[])?;
+    apply(&place.region, &folder, "machines", Some(&bucket), &[])?;
     let mut parameters = vec![
         email,
         format!("Program={}", functions.1),
@@ -211,12 +211,25 @@ fn deploy(place: &Place, limits: &Limits, email: &str, dollars: u32) -> Result<(
         parameters.push(format!("{name}={value}"));
     }
     let parameters: Vec<&str> = parameters.iter().map(String::as_str).collect();
-    apply(&place.region, &folder, "control", &parameters)?;
+    apply(
+        &place.region,
+        &folder,
+        "control",
+        Some(&bucket),
+        &parameters,
+    )?;
     println!("{}", stack_output(&place.region, "control", "Url")?);
     Ok(())
 }
 
-fn apply(region: &str, folder: &Path, name: &str, parameters: &[&str]) -> Result<()> {
+/// Creates or updates a stack. AWS takes a long template only from a bucket.
+fn apply(
+    region: &str,
+    folder: &Path,
+    name: &str,
+    bucket: Option<&str>,
+    parameters: &[&str],
+) -> Result<()> {
     eprintln!("deploying {} in {region}", stack(name));
     let file = folder.join(format!("{name}.json"));
     let (file, stack) = (file.to_string_lossy(), stack(name));
@@ -228,6 +241,9 @@ fn apply(region: &str, folder: &Path, name: &str, parameters: &[&str]) -> Result
         "--capabilities",
         "CAPABILITY_IAM",
     ]);
+    if let Some(bucket) = bucket {
+        arguments.extend(["--s3-bucket", bucket, "--s3-prefix", "templates"]);
+    }
     if !parameters.is_empty() {
         arguments.push("--parameter-overrides");
         arguments.extend(parameters);

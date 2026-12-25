@@ -44,6 +44,11 @@ pub async fn world(name: &str) -> World {
             let shown = request.headers().iter();
             let mut shown = shown.filter(|h| h.field.equiv("authorization"));
             let shown = shown.next().map(|h| h.value.to_string());
+            // API Gateway would encode it, and nothing expects that.
+            let mut kinds = request.headers().iter();
+            let json =
+                kinds.any(|h| h.field.equiv("content-type") && h.value == "application/json");
+            assert!(body.is_empty() || json, "{route} doesn't say it's JSON");
             let (status, answer) = match route.as_str() {
                 "POST /worker/heartbeat" => {
                     let stop = telling.stop.load(Ordering::Relaxed);

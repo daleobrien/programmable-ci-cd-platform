@@ -60,6 +60,8 @@ pub fn storage() -> Value {
     let mut rules = vec![
         expire("pipelines/", DAYS_PIPELINES_ARE_KEPT),
         expire("sources/", DAYS_SOURCES_ARE_KEPT),
+        // Only wanted while a stack is being changed.
+        expire("templates/", DAYS_SOURCES_ARE_KEPT),
         json!({
             "Id": "unfinished-uploads",
             "Status": "Enabled",

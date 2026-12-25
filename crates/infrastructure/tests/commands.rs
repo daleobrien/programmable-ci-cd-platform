@@ -178,4 +178,8 @@ fn deploying_starts_with_the_budget() {
         assert!(control.contains(&format!("{name}={key}")), "{log:#?}");
     }
     assert!(control.contains("ImageArm=a-value"), "{log:#?}");
+    // They are too long to send any other way.
+    for line in [&log[7], control] {
+        assert!(line.contains("--s3-bucket the-bucket"), "{line}");
+    }
 }
