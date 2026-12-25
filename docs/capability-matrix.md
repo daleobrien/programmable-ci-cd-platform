@@ -1,6 +1,6 @@
 # Capability matrix: GitHub Actions and AWS
 
-What each backend can do with the [pipeline IR](../crates/pipeline-ir), checked against the providers' documentation on 25 December 2026. The GitHub column covers standard hosted runners, and is what `pipe compile --target github` does. The AWS column is this project's design: the platform limits are real, but nothing is built yet.
+What each backend can do with the [pipeline IR](../crates/pipeline-ir), checked against the providers' documentation on 25 December 2026. The GitHub column covers standard hosted runners, and is what `pipe compile --target github` does. The AWS column is this project's design: the platform limits are real, but only the [control plane](aws.md) is built, and it cannot run jobs yet.
 
 | Level | Meaning | What the compiler does |
 |---|---|---|
@@ -37,7 +37,7 @@ Providers quote sizes loosely. A "16 GB" machine has less than 16 GiB available,
 | `run_on: always` | **Full.** Compiles to `!cancelled()`, not `always()` | **Full** |
 | `allow_failure` | **Full.** `continue-on-error` | **Full** |
 | `when` | **Limited.** String comparison ignores case | **Full** |
-| `concurrency` | **Full**, for up to 100 waiting runs, using `queue: max`. Group names ignore case | **Full** |
+| `concurrency` | **Full**, for up to 100 waiting runs, using `queue: max`. Group names ignore case | **Full** from Phase 6; refused until then |
 
 ## Running a job
 
