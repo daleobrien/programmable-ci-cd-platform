@@ -5,7 +5,7 @@
 //! for AWS itself. See `control-plane/tests/lifecycle.rs`.
 //!
 //! Left out are the differences that `docs/capability-matrix.md` lists, such
-//! as checkpoints and caches.
+//! as checkpoints.
 
 #[path = "../../control-plane/tests/stand_in/mod.rs"]
 mod stand_in;
@@ -184,9 +184,10 @@ fn here(pipeline: &Value, project: &Path, state: &Path) -> Came {
 }
 
 /// Sends a run as `pipe run --aws` does.
-async fn send(world: &World, pipeline: &Value, project: &Path) -> String {
+async fn send(world: &World, pipeline: &Value, project: &Path, key: &str) -> String {
     let checkout = Checkout::open(project).unwrap();
     let (copy, file) = (world.folder.join("sent"), world.folder.join("sent.tar.gz"));
+    let _ = fs::remove_dir_all(&copy);
     let source = pipeline_ir::Source::Triggering { keep_git: false };
     take(&source, Some(&checkout), &copy).unwrap();
     archive::pack_contents(&copy, &file).unwrap();
@@ -197,10 +198,12 @@ async fn send(world: &World, pipeline: &Value, project: &Path) -> String {
         .await
         .unwrap();
     let submission = json!({
-        "idempotency_key": "one",
+        "idempotency_key": key,
         "pipeline": pipeline,
         "commit": checkout.commit,
         "branch": checkout.branch,
+        "project": checkout.project,
+        "uncommitted": checkout.changed,
         "source": hash,
     });
     let answer = world.api("POST /runs", json!({}), submission).await;
@@ -231,8 +234,8 @@ async fn cancel_when_asked(world: &World, run: &str, job: &str) {
     world.wake().await;
 }
 
-async fn on_aws(world: &World, pipeline: &Value, project: &Path, cancels: bool) -> Came {
-    let run = &send(world, pipeline, project).await;
+async fn on_aws(world: &World, pipeline: &Value, project: &Path, key: &str, cancels: bool) -> Came {
+    let run = &send(world, pipeline, project, key).await;
     world.wake().await;
     let found = loop {
         world.schedule(run).await;
@@ -302,9 +305,46 @@ async fn both(name: &str, define: impl FnOnce(&Pipeline)) -> Came {
     let here = tokio::task::spawn_blocking(move || here(&given, &from, &state));
     let here = here.await.unwrap();
     let cancels = here.status == "cancelled";
-    let there = on_aws(&world, &pipeline, &folder, cancels).await;
+    let there = on_aws(&world, &pipeline, &folder, "one", cancels).await;
     assert_eq!(here, there, "here is on the left, and AWS on the right");
     here
+}
+
+/// Runs a job with caches again and again, changing the project in between.
+/// Gives what it printed each time, if that is the same in both places.
+async fn again(name: &str, changes: &[fn(&Path)], define: impl FnOnce(&Pipeline)) -> Vec<String> {
+    let pipeline = stand_in::pipeline(|p| {
+        p.on_request();
+        define(p);
+    });
+    let world = world(&format!("parity-{name}")).await;
+    let folder = world.folder.join("project");
+    project(&folder);
+    let address = "git@example.com:a/b.git";
+    git(&folder, &["remote", "add", "origin", address]);
+    let mut printed = Vec::new();
+    for (n, change) in changes.iter().enumerate() {
+        change(&folder);
+        git(&folder, &["add", "--all"]);
+        git(
+            &folder,
+            &["commit", "--quiet", "--message=x", "--allow-empty"],
+        );
+        // What is made in the same second as its sources is made again.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (given, from, state) = (pipeline.clone(), folder.clone(), world.folder.join("here"));
+        let here = tokio::task::spawn_blocking(move || here(&given, &from, &state));
+        let here = here.await.unwrap();
+        let there = on_aws(&world, &pipeline, &folder, &n.to_string(), false).await;
+        assert_eq!(
+            here, there,
+            "time {n}: here is on the left, and AWS on the right"
+        );
+        assert_eq!(here.status, "succeeded");
+        let lines = here.jobs.values().flat_map(|job| job.printed.clone());
+        printed.push(lines.collect::<Vec<_>>().join(" "));
+    }
+    printed
 }
 
 impl Came {
@@ -516,6 +556,34 @@ async fn retries_are_the_same() {
     assert_eq!(came.jobs["never"].why, "'a' exited with 3");
     assert_eq!(came.jobs["slow"].printed, ["try 1", "try 2"]);
     assert_eq!(came.jobs["no-output"].printed, ["try 1"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn caches_save_the_same_work() {
+    let changes: [fn(&Path); 5] = [
+        |at| {
+            fs::write(at.join("a.txt"), "1").unwrap();
+            fs::write(at.join("b.txt"), "1").unwrap();
+            let rule = "built/%: %.txt\n\t@cp $< $@; echo $* $$(cat $@)\n";
+            fs::write(at.join("Makefile"), format!("all: built/a built/b\n{rule}")).unwrap();
+        },
+        |_| {},
+        |at| fs::write(at.join("a.txt"), "2").unwrap(),
+        |at| fs::write(at.join("a.txt"), "1").unwrap(),
+        |at| fs::write(at.join("src/new"), "nothing to do with it").unwrap(),
+    ];
+    let printed = again("caches", &changes, |p| {
+        let make = p.job("make", Machine::any());
+        make.input(&p.source("code"), "code");
+        let cache = DependencyCache::new().workspace_path("code/built");
+        make.cache("built", cache.key_file("code/.gitignore"));
+        make.run(
+            "a",
+            "cd code; mkdir -p built; make | grep -v 'Nothing' || true",
+        );
+    });
+    assert_eq!(printed.await, ["a 1 b 1", "", "a 2", "a 1", ""]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

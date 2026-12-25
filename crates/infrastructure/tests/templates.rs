@@ -205,7 +205,14 @@ fn nothing_is_kept_or_runs_for_ever() {
     let limit = definition(&template)["TimeoutSeconds"].as_u64().unwrap();
     assert_eq!(limit, 11 * 31 * 3600);
     for (_, bucket) in of_type(&storage(), "AWS::S3::Bucket") {
-        assert!(bucket["Properties"]["LifecycleConfiguration"].is_object());
+        let rules = bucket["Properties"]["LifecycleConfiguration"]["Rules"].as_array();
+        let expires = |prefix: &str| {
+            let mut rules = rules.unwrap().iter().filter(|r| r["Prefix"] == prefix);
+            rules.any(|r| r["Status"] == "Enabled" && r["ExpirationInDays"].is_u64())
+        };
+        for prefix in ["pipelines/", "sources/", "caches/", "templates/"] {
+            assert!(expires(prefix), "{prefix}");
+        }
     }
     of_type(&budget(), "AWS::Budgets::Budget");
 }

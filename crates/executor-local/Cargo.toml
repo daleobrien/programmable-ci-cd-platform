@@ -12,6 +12,7 @@ pipeline-ir = { path = "../pipeline-ir" }
 rustix = { version = "1", features = ["fs", "process"] }
 sha2 = "0.10"
 tar = "0.4"
+zstd = { version = "0.13", features = ["zstdmt"] }
 
 [dev-dependencies]
 pipeline-api = { path = "../pipeline-api" }

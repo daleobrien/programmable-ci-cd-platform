@@ -18,6 +18,8 @@ pub struct Checkout {
     pub commit: String,
     /// Empty if there isn't one.
     pub branch: String,
+    /// Where it's shared, such as `github.com/someone/thing`, or nothing.
+    pub project: String,
     pub changed: bool,
 }
 
@@ -35,9 +37,56 @@ impl Checkout {
             // middle of a rebase.
             commit: line(&["rev-parse", "--verify", "--quiet", "HEAD"]),
             branch: line(&["symbolic-ref", "--quiet", "--short", "HEAD"]),
+            project: project(&line(&["remote", "get-url", "origin"])),
             changed: !git(&top, &["status", "--porcelain"])?.is_empty(),
             top,
         })
+    }
+}
+
+/// The part of a remote's address that names the project, however it's
+/// written. That leaves out any password. A folder on this machine isn't one.
+fn project(url: &str) -> String {
+    let rest = match url.split_once("://") {
+        Some(("https" | "http" | "ssh" | "git", rest)) => rest.to_string(),
+        Some(_) => return String::new(),
+        // As in `git@github.com:someone/thing`.
+        None => match url.split_once(':') {
+            Some((host, path)) if !host.contains('/') => format!("{host}/{path}"),
+            _ => return String::new(),
+        },
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.rsplit('@').next().unwrap_or_default();
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    match host.is_empty() || path.is_empty() {
+        true => String::new(),
+        false => format!("{}/{path}", host.to_lowercase()),
+    }
+}
+
+#[test]
+fn a_project_is_the_same_however_its_address_is_written() {
+    for url in [
+        "https://github.com/a/b.git",
+        "https://GitHub.com/a/b/",
+        "https://me:secret@github.com/a/b",
+        "https://github.com/a/b.git?token=secret",
+        "ssh://git@github.com/a/b.git",
+        "git@github.com:a/b.git",
+    ] {
+        assert_eq!(project(url), "github.com/a/b", "{url}");
+    }
+    for url in [
+        "",
+        "/some/folder",
+        "../b",
+        "file:///some/folder",
+        "https://github.com/",
+    ] {
+        assert_eq!(project(url), "", "{url}");
     }
 }
 

@@ -15,7 +15,8 @@ use pipeline_ir::{Id, Origin, Source};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::files::{output_key, source_key};
+use crate::api::is_hash;
+use crate::files::{branches, cache_key, keeps_no_caches, output_key, source_key};
 use crate::{Job, JobStatus, Platform, Result, aws, sha256};
 
 #[derive(Deserialize)]
@@ -51,6 +52,15 @@ struct Line {
 enum Link {
     Read(Origin),
     Write(Id),
+    ReadCache {
+        cache: Id,
+        key: String,
+    },
+    WriteCache {
+        cache: Id,
+        key: String,
+        sha256: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -207,6 +217,8 @@ async fn register(platform: &Platform, pass: &Pass, register: Register) -> Resul
             "commit": run.commit,
             "parameters": run.parameters,
             "attempt": attempt,
+            "use_caches": run.use_caches,
+            "keeps_no_caches": keeps_no_caches(&run),
         }),
     ))
 }
@@ -253,9 +265,10 @@ async fn write(platform: &Platform, pass: &Pass, mut lines: Vec<Line>) -> Result
 
 /// A link to a file that the job declared, and to no other.
 async fn link(platform: &Platform, pass: &Pass, wanted: Link) -> Result<Answer> {
-    let (run, _) = platform.run(&pass.run).await?.ok_or("the run has gone")?;
+    let (run, jobs) = platform.run(&pass.run).await?.ok_or("the run has gone")?;
     let pipeline = platform.load_pipeline(&run.digest).await?;
     let job = &pipeline.jobs[&pass.job];
+    let image = jobs[&pass.job].image.as_deref().unwrap_or_default();
     let link = match wanted {
         Link::Read(from) if job.inputs.iter().any(|i| i.from == from) => match &from {
             Origin::Source(id) => {
@@ -274,6 +287,28 @@ async fn link(platform: &Platform, pass: &Pass, wanted: Link) -> Result<Answer> 
         Link::Write(name) if job.outputs.contains_key(&name) => {
             let key = output_key(&run.id, &pass.job, &name, &job.outputs[&name])?;
             platform.link_to_write(key, None).await?
+        }
+        Link::ReadCache { cache, key }
+            if job.dependency_caches.contains_key(&cache) && is_hash(&key) =>
+        {
+            let branches = branches(&run).into_iter();
+            for branch in branches.filter(|_| run.use_caches) {
+                let at = cache_key(&run, &pass.job, image, &cache, branch, &key);
+                if platform.is_there(at.clone()).await? {
+                    let link = platform.link_to_read(at).await?;
+                    return Ok((200, json!({ "link": link, "branch": branch })));
+                }
+            }
+            json!({ "link": null })
+        }
+        Link::WriteCache { cache, key, sha256 }
+            if job.dependency_caches.contains_key(&cache) && is_hash(&key) && is_hash(&sha256) =>
+        {
+            if let Some(why) = keeps_no_caches(&run) {
+                return Ok(refuse(403, why));
+            }
+            let at = cache_key(&run, &pass.job, image, &cache, &run.branch, &key);
+            platform.link_to_write(at, Some(&sha256)).await?
         }
         _ => return Ok(refuse(403, "the job doesn't declare that")),
     };

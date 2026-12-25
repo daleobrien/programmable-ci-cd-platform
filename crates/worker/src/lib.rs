@@ -4,6 +4,7 @@
 //! It has no AWS credentials: the control plane gives it a link for each file.
 
 mod api;
+mod caches;
 mod logs;
 
 use std::collections::BTreeSet;
@@ -51,6 +52,9 @@ struct Assignment {
     commit: String,
     parameters: std::collections::BTreeMap<Id, Scalar>,
     attempt: u64,
+    use_caches: bool,
+    /// Why not, if so.
+    keeps_no_caches: Option<String>,
 }
 
 /// A failure that trying again wouldn't mend.
@@ -99,7 +103,10 @@ pub fn work(settings: &Settings) -> Result<(), String> {
         run_id: run.into(),
         commit: assignment.commit,
         attempt: assignment.attempt,
+        use_caches: assignment.use_caches,
+        bring: None,
     };
+    let not_kept = assignment.keeps_no_caches;
 
     let api = Api::new(&settings.url, &format!("{run}.{job}.{token}"));
     let stop = Stop::default();
@@ -108,7 +115,7 @@ pub fn work(settings: &Settings) -> Result<(), String> {
         scope.spawn(|| stay_in_touch(&api, settings.heartbeat, &stop, &over));
         scope.spawn(|| watch_for_notice(&settings.metadata, &stop, &noticed, &over));
         let logs = Logs::start(api.clone());
-        let mut report = attempt(&api, single, &stop, &logs);
+        let mut report = attempt(&api, single, not_kept, &stop, &logs);
         if noticed.load(Ordering::Relaxed) && report.status != "succeeded" {
             report = lost("AWS took its machine back".into());
             logs.say(&report.reason);
@@ -126,7 +133,13 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn attempt(api: &Api, single: Single, stop: &Stop, logs: &Logs) -> Report {
+fn attempt(
+    api: &Api,
+    mut single: Single,
+    not_kept: Option<String>,
+    stop: &Stop,
+    logs: &Logs,
+) -> Report {
     // What can go wrong here is mostly the network, so it may go better on
     // another machine.
     let began = Instant::now();
@@ -140,15 +153,31 @@ fn attempt(api: &Api, single: Single, stop: &Stop, logs: &Logs) -> Report {
         .keys()
         .map(|id| (id.clone(), single.output_path(id)));
     let outputs: Vec<_> = outputs.collect();
+    let caches = job.dependency_caches.keys();
+    let caches = caches.map(|id| (id.clone(), single.cache_path(id)));
+    let caches: Vec<_> = caches.collect();
     let state = single.state.clone();
-    let (status, reason) = match single.run(stop, logs.listener()) {
+    single.bring = Some(caches::bring(api.clone(), &state, logs.listener()));
+    let result = single.run(stop, logs.listener());
+    // First, so that a cache can't take the room they need.
+    let sent = match result {
+        Attempt::Succeeded => send_outputs(api, &outputs, &state),
+        _ => Ok(()),
+    };
+    if let Err(why) = sent {
+        return why;
+    }
+    if !caches.is_empty() && !matches!(result, Attempt::Cancelled) {
+        match not_kept {
+            Some(why) => logs.say(&format!("== caches aren't kept: {why}")),
+            None => caches::keep(api, &caches, &state, stop, logs),
+        }
+    }
+    let (status, reason) = match result {
         Attempt::Succeeded => {
-            return match send_outputs(api, &outputs, &state) {
-                Ok(()) => Report {
-                    status: "succeeded",
-                    reason: String::new(),
-                },
-                Err(why) => why,
+            return Report {
+                status: "succeeded",
+                reason: String::new(),
             };
         }
         Attempt::Failed(why) => ("failed", why),

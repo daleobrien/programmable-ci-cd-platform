@@ -1389,7 +1389,13 @@ The control plane's own code against Moto, with a small server that acts like Gi
 
 ### Phase 8 — Caching and reproducibility
 
-**Status:** planned on 26 December 2026, not started. Dependency caches come first. The result cache waits until a job qualifies for it.
+**Status:** steps 1 to 3 below were built on 26 December 2026. Caches on AWS are tested against Moto only: steps 4 and 5 decide whether they stay. The result cache waits until a job qualifies for it.
+
+Three things came out differently from the plan:
+
+- **A job may change a source and then build from it**, and not do that the next time. The old build would have looked up to date. So a time is remembered only for a file that the job left as it was given.
+- **New files get a time after everything in the cache**, even if the clock of the machine that kept it was ahead.
+- **A cache over 2 GB is not kept, rather than dropped.** The last one that fitted is used until it is 7 days old.
 
 **What there is to save**
 

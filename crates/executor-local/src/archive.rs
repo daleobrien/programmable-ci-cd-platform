@@ -42,6 +42,32 @@ pub fn unpack(archive: &Path, folder: &Path, new: bool) -> Result<(), String> {
     at(folder, tar.unpack(folder))
 }
 
+/// Packs a cache. They can be large, so this uses every CPU, and a format
+/// that is quicker both ways.
+pub fn pack_cache(folder: &Path, archive: &Path) -> Result<(), String> {
+    let file = at(archive, File::create(archive))?;
+    let mut zip = at(archive, zstd::Encoder::new(file, 1))?;
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    at(archive, zip.multithread(cpus as u32))?;
+    let mut tar = tar::Builder::new(zip);
+    tar.follow_symlinks(false);
+    at(folder, tar.append_dir_all("", folder))?;
+    let zip = at(archive, tar.into_inner())?;
+    at(archive, zip.finish()).map(drop)
+}
+
+/// Unpacks a cache with the times it had, to the second.
+pub fn unpack_cache(archive: &Path, folder: &Path) -> Result<(), String> {
+    at(folder, std::fs::create_dir_all(folder))?;
+    let zip = at(
+        archive,
+        zstd::Decoder::new(at(archive, File::open(archive))?),
+    )?;
+    let mut tar = tar::Archive::new(zip);
+    tar.set_preserve_permissions(true);
+    at(folder, tar.unpack(folder))
+}
+
 type Tar = tar::Builder<GzEncoder<File>>;
 
 fn create(archive: &Path) -> Result<Tar, String> {

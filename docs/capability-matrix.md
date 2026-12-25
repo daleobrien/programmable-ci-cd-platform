@@ -64,7 +64,7 @@ Providers quote sizes loosely. A "16 GB" machine has less than 16 GiB available,
 | `keep_git: false` | **Helper.** Deletes `.git` after checkout | **Full** |
 | Outputs | **Helper.** Packed with `tar`, because uploads drop permissions and skip hidden files | **Full.** Packed the same way |
 | `retention_days` | **Limited to** 90 days | **Full** |
-| `dependency_caches` | **Limited.** 10 GB for each repository by default, and saved only when the job succeeds | **Full** |
+| `dependency_caches` | **Limited.** 10 GB for each repository by default, and saved only when the job succeeds. Cargo compiles a project's own code again, as every file is new | **Full.** Up to 2 GB each, packed, and started again after 7 days |
 | `result_cache` | **Limited.** Ignored: the job always runs | **Full.** From Phase 8 |
 
 ## Starting a run

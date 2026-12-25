@@ -65,10 +65,20 @@ struct Submission {
     commit: String,
     #[serde(default)]
     branch: String,
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    uncommitted: bool,
+    #[serde(default = "yes")]
+    use_caches: bool,
     /// The SHA-256 of the triggering source's archive, already uploaded.
     source: Option<String>,
     #[serde(default)]
     parameters: BTreeMap<String, String>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
@@ -134,7 +144,7 @@ fn caller(request: &Request) -> &str {
     &request.request_context.authorizer.iam.user_arn
 }
 
-fn is_hash(text: &str) -> bool {
+pub(crate) fn is_hash(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -237,6 +247,9 @@ async fn submit(platform: &Platform, request: &Request) -> Result<(u16, Value)> 
     if submission.branch.len() > 255 {
         wrong.push("branch: is too long".into());
     }
+    if submission.project.len() > 255 {
+        wrong.push("project: is too long".into());
+    }
     let given = submission.parameters.iter();
     if given.map(|(k, v)| k.len() + v.len()).sum::<usize>() > MOST_PARAMETER_BYTES {
         wrong.push("parameters: are too long".into());
@@ -272,7 +285,7 @@ async fn submit(platform: &Platform, request: &Request) -> Result<(u16, Value)> 
     let source = submission.source.unwrap_or_default();
     let group = pipeline.concurrency.as_ref();
     let run = Run {
-        group: group.map(|c| group_key(c, &submission.branch)),
+        group: group.map(|c| group_key(&submission.project, c, &submission.branch)),
         cancelled_by: None,
         id: hash(&[caller, &submission.idempotency_key])[..32].into(),
         status: RunStatus::Active,
@@ -281,12 +294,17 @@ async fn submit(platform: &Platform, request: &Request) -> Result<(u16, Value)> 
             &digest,
             &submission.commit,
             &submission.branch,
+            &submission.project,
+            &format!("{} {}", submission.uncommitted, submission.use_caches),
             &source,
             &serde_json::to_string(&parameters)?,
         ]),
         digest,
         commit: submission.commit,
         branch: submission.branch,
+        project: submission.project,
+        uncommitted: submission.uncommitted,
+        use_caches: submission.use_caches,
         source,
         parameters,
         submitted_by: caller.into(),
@@ -344,6 +362,8 @@ async fn view(platform: &Platform, run: &Run, jobs: &BTreeMap<Id, Job>) -> Resul
         "digest": run.digest,
         "commit": run.commit,
         "branch": run.branch,
+        "project": run.project,
+        "uncommitted": run.uncommitted,
         "parameters": run.parameters,
         "submitted_by": run.submitted_by,
         "created": run.created,

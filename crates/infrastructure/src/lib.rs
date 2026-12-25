@@ -32,6 +32,7 @@ const DAYS_LOGS_ARE_KEPT: u32 = 30;
 const DAYS_PIPELINES_ARE_KEPT: u64 = 90;
 /// A run needs its source only until its last job starts.
 const DAYS_SOURCES_ARE_KEPT: u64 = 30;
+const DAYS_CACHES_ARE_KEPT: u64 = 14;
 
 fn arn(resource: &str) -> serde_json::Value {
     serde_json::json!({ "Fn::GetAtt": [resource, "Arn"] })

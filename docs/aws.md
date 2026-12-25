@@ -44,7 +44,7 @@ Runs in the same [`concurrency` group](writing-pipelines.md#starting-a-run) take
 - **With `cancel_in_progress`, a new run cancels every one before it in the group.** Their waiting jobs end at once. A running job is told at its next report, within 30 seconds, and has its `cancel_grace` to stop. A job whose machine is still starting is stopped once that is up, and one with no machine yet is not given one.
 - **The new run still waits for the old ones to end**, so the two never overlap.
 - **A cancelled job is not tried again**, and no more jobs of its run start, `always` included. The run ends as `cancelled`, unless every job had already ended.
-- **Groups are shared by everything on the platform.** Two projects that both call a group `ci` wait for each other, or cancel each other. Runs with no branch count as one branch.
+- **Each project has its own groups.** A project is known by the address of its repository's `origin`. Those without one share their groups. Runs with no branch count as one branch.
 
 ### Stopping a run
 
@@ -59,13 +59,26 @@ pipe cancel <run> --aws <url>
 - It works while the platform is paused. Pausing only stops new jobs, so to stop all spending, pause and then cancel the runs that are going.
 - Anyone who can submit runs can stop any run, not only their own.
 
+### Caches
+
+**Tested against Moto, and not yet on AWS.** [What a cache is](writing-pipelines.md#files) is the same as in a local run. Here it goes to S3 when the job ends, and to the next machine from there.
+
+- **It belongs to one project, pipeline, job, branch and machine image.** A branch with none starts with `main`'s. It can't change that one: it leaves its own.
+- **A run with uncommitted changes, no branch, or no `origin` leaves none.** The first two can still start with one.
+- **A job that failed leaves one too**, as what it compiled is still good. One that was stopped or lost doesn't.
+- **It starts again after 7 days**, as nothing takes old builds out of it.
+- **A cache never fails a job.** If one is missing, damaged, too big, or takes over a minute to move, the job goes on without. The job's log says so, or else its size and how long it took.
+- `pipe run --aws --no-cache` starts without, and leaves new ones.
+
+The project and branch are what the caller says they are. That will do only while everyone who can submit a run is trusted.
+
 ### What a job's code can reach
 
 A job can read everything on its machine, so nothing there is worth much:
 
 - The machine has no AWS credentials, and nothing can connect to it.
 - Its start-up script holds a secret that takes that one job, once. The worker has used it before the job's code starts.
-- The worker's own token reaches only that job's declared files, its log and its result, and stops working when the attempt ends. Files move over links that last an hour.
+- The worker's own token reaches only that job's declared files and caches, its log and its result, and stops working when the attempt ends. Files move over links that last an hour.
 - The token that Step Functions uses stays in the control plane.
 
 A job can still use the internet, on ports 80 and 443.
@@ -76,7 +89,6 @@ A job can still use the internet, on ports 80 and 443.
 |---|---|
 | Secrets and containers | Refused when the run is submitted |
 | Checkpoints | Ignored: a job that is tried again starts from nothing |
-| Dependency caches | Ignored: every job starts cold |
 | Outputs over 5 GB, or kept over 365 days | The job fails, or is refused |
 | Logs over 50 MB | The rest is dropped, and the log says so |
 
@@ -90,6 +102,7 @@ A job can still use the internet, on ports 80 and 443.
 | Longest job timeout | 30 hours |
 | Stop starting jobs | `POST /pause`, until `POST /resume` |
 | Logs, sources and stored pipelines | Deleted after 30, 30 and 90 days |
+| Caches | Deleted 14 days after a job last left one there, and never over 2 GB each |
 | Outputs | Deleted after 7, 14, 30, 90 or 365 days: the shortest that is at least what the job asked |
 
 A budget only sends emails, and can be hours behind. Use the pause switch to stop spending. It does not stop jobs that have already started; [`pipe cancel`](#stopping-a-run) does. The budget covers the whole account, not just this platform.

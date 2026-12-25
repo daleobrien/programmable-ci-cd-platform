@@ -148,6 +148,12 @@ job.cache(
 
 A job's result must be the same without its caches.
 
+Files that a job is given normally count as new, so Cargo and Make build all
+that depends on them. With a cache, a file that is the same as when the cache
+was kept gets back the time it had then, so only what changed is built again.
+That needs every cache of the job to be from the same earlier run. A file that
+the job itself changed counts as new the next time.
+
 ## Values
 
 Data reaches a command only through its environment, never by building the

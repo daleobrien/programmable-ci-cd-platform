@@ -14,7 +14,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 use sha2::{Digest, Sha256};
@@ -73,6 +73,12 @@ impl Times {
         }
         files::at(file, fs::write(file, text))
     }
+}
+
+/// How long ago the cache in a folder was first empty, if it says.
+pub fn age(cache: &Path) -> Option<Duration> {
+    let times = Times::read(&cache.join("times"))?;
+    Some(Duration::from_secs(now().saturating_sub(times.begun)))
 }
 
 /// The inputs of a job, as they are and with the times they were given.

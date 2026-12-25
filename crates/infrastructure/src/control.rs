@@ -174,7 +174,10 @@ fn functions() -> [(&'static str, Vec<Value>); 6] {
                 ),
                 allow(
                     &["s3:GetObject", "s3:PutObject"],
-                    below("bucket-arn", "/outputs/*"),
+                    json!([
+                        below("bucket-arn", "/outputs/*"),
+                        below("bucket-arn", "/caches/*"),
+                    ]),
                 ),
                 allow(
                     &["logs:CreateLogStream", "logs:PutLogEvents"],

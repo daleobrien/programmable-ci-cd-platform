@@ -466,6 +466,13 @@ async fn groups_are_apart_and_so_may_branches_be() {
     assert_eq!(submit("3", group("a").per_branch(), "x").await, WAITING);
     assert_eq!(submit("4", group("b"), "x").await, STARTED);
     assert_eq!(submit("5", group("b"), "y").await, WAITING);
+    // Another project can use the same name.
+    let mut body: Value = serde_json::from_str(&request("6", &grouped(group("b")))).unwrap();
+    body["project"] = json!("example.com/a/b");
+    let (_, body) = aws.call("POST /runs", "", body.to_string()).await;
+    let run = body["run"].as_str().unwrap();
+    aws.schedule(run).await;
+    assert_eq!(aws.statuses(run).await, STARTED);
 }
 
 #[tokio::test]
@@ -664,6 +671,8 @@ async fn only_its_machine_can_take_a_job() {
         p.on_request();
         let make = job(p, "make");
         make.file("page", "page.txt").keep_days(20);
+        let cache = DependencyCache::new().home_path("built");
+        make.cache("built", cache.key_file("key"));
         job(p, "take").input(&make.file("other", "other.txt"), "x");
         job(p, "apart");
     });
@@ -732,7 +741,20 @@ async fn only_its_machine_can_take_a_job() {
         url.contains(&format!("/outputs/30/{run}/make/page.tar.gz")),
         "{url}"
     );
+    let key = "a".repeat(64);
+    let mine_only = json!({ "read_cache": { "cache": "built", "key": key } });
+    assert_eq!(
+        aws.worker(link, mine, mine_only).await,
+        (200, json!({ "link": null }))
+    );
     for wrong in [
+        json!({ "read_cache": { "cache": "other", "key": key } }),
+        json!({ "read_cache": { "cache": "built", "key": "../../outputs/x" } }),
+        json!({ "write_cache": { "cache": "other", "key": key, "sha256": key } }),
+        json!({ "write_cache": { "cache": "built", "key": "../x", "sha256": key } }),
+        json!({ "write_cache": { "cache": "built", "key": key, "sha256": "" } }),
+        // It doesn't know which project this is, so nothing may be left.
+        json!({ "write_cache": { "cache": "built", "key": key, "sha256": key } }),
         json!({ "write": "nothing" }),
         json!({ "read": { "job_output": { "job": "make", "output": "page" } } }),
         json!({ "read": { "source": "code" } }),

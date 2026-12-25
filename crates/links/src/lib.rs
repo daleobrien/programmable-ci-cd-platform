@@ -64,32 +64,42 @@ pub fn check(answer: Result<Answer, ureq::Error>) -> Result<Answer, Refused> {
 }
 
 pub fn download(link: &Value, to: &Path) -> Result<(), String> {
-    let url = link["url"].as_str().ok_or("a link has no address")?;
-    again(|| {
-        let mut get = agent(None).get(url);
-        for (name, value) in headers(link) {
-            get = get.header(name, value);
-        }
-        let mut from = check(get.call())?.into_body().into_reader();
-        let file = File::create(to).map_err(|e| Refused::Final(e.to_string()))?;
-        let copied = std::io::copy(&mut from, &mut &file);
-        copied.map(drop).map_err(|e| Refused::ForNow(e.to_string()))
-    })
+    again(|| download_once(link, to, None))
+}
+
+/// One try, for as long as `limit`.
+pub fn download_once(link: &Value, to: &Path, limit: Option<Duration>) -> Result<(), Refused> {
+    let mut get = agent(limit).get(address(link)?);
+    for (name, value) in headers(link) {
+        get = get.header(name, value);
+    }
+    let mut from = check(get.call())?.into_body().into_reader();
+    let file = File::create(to).map_err(|e| Refused::Final(e.to_string()))?;
+    let copied = std::io::copy(&mut from, &mut &file);
+    copied.map(drop).map_err(|e| Refused::ForNow(e.to_string()))
 }
 
 pub fn upload(link: &Value, from: &Path) -> Result<(), String> {
-    let url = link["url"].as_str().ok_or("a link has no address")?;
-    again(|| {
-        let broken = |e: std::io::Error| Refused::Final(e.to_string());
-        let file = File::open(from).map_err(broken)?;
-        // S3 has to be told, and takes nothing sent in chunks.
-        let size = file.metadata().map_err(broken)?.len();
-        let mut put = agent(None).put(url).header("content-length", size);
-        for (name, value) in headers(link) {
-            put = put.header(name, value);
-        }
-        check(put.send(&file)).map(drop)
-    })
+    again(|| upload_once(link, from, None))
+}
+
+/// One try, for as long as `limit`.
+pub fn upload_once(link: &Value, from: &Path, limit: Option<Duration>) -> Result<(), Refused> {
+    let broken = |e: std::io::Error| Refused::Final(e.to_string());
+    let file = File::open(from).map_err(broken)?;
+    // S3 has to be told, and takes nothing sent in chunks.
+    let size = file.metadata().map_err(broken)?.len();
+    let mut put = agent(limit).put(address(link)?);
+    put = put.header("content-length", size);
+    for (name, value) in headers(link) {
+        put = put.header(name, value);
+    }
+    check(put.send(&file)).map(drop)
+}
+
+fn address(link: &Value) -> Result<&str, Refused> {
+    let url = link["url"].as_str();
+    url.ok_or_else(|| Refused::Final("a link has no address".into()))
 }
 
 fn headers(link: &Value) -> impl Iterator<Item = (&str, &str)> {

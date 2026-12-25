@@ -39,7 +39,7 @@ pipe run ecad-ci --local --source ecad=../eCad # take a source from another fold
 | `--param <NAME=VALUE>` | Give a parameter a value |
 | `--source <NAME=FOLDER>` | Take a source from a folder on this machine |
 | `--external-effects` | Also run jobs that change something outside the run |
-| `--no-cache` | Start with empty caches |
+| `--no-cache` | Start with empty caches. Also works with `--aws` |
 
 Each source is copied when the run starts, with any uncommitted changes
 but without what Git ignores, so every job sees the same files whatever is

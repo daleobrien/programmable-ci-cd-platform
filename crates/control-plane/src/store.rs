@@ -79,6 +79,13 @@ pub struct Run {
     pub request: String,
     pub commit: String,
     pub branch: String,
+    /// Where the source is shared, such as `github.com/someone/thing`, or
+    /// nothing. Like the branch, it is only what the caller says.
+    pub project: String,
+    /// Whether the source has changes that no commit has.
+    pub uncommitted: bool,
+    /// Whether jobs start with caches, rather than only leave them.
+    pub use_caches: bool,
     /// The SHA-256 of the archive of the triggering source, or nothing.
     pub source: String,
     pub parameters: BTreeMap<Id, Scalar>,
@@ -178,6 +185,9 @@ fn read_run(id: &str, item: &Item) -> Result<Run> {
         request: need(item, "request")?,
         commit: need(item, "commit")?,
         branch: need(item, "branch")?,
+        project: get(item, "project").unwrap_or_default(),
+        uncommitted: item.contains_key("uncommitted"),
+        use_caches: !item.contains_key("no_caches"),
         // Runs from before there were sources don't have it.
         source: get(item, "source").unwrap_or_default(),
         parameters: serde_json::from_str(&need(item, "parameters")?)?,
@@ -215,11 +225,13 @@ fn run_key(run: &str) -> String {
 
 /// Where a group's runs are kept. Its name can be of any length, and a key
 /// can't.
-pub fn group_key(concurrency: &Concurrency, branch: &str) -> String {
+///
+/// Projects can use the same names without waiting for each other.
+pub fn group_key(project: &str, concurrency: &Concurrency, branch: &str) -> String {
     let name = concurrency.group.as_str();
     let hash = match concurrency.per_branch {
-        true => hash(&[name, branch]),
-        false => hash(&[name]),
+        true => hash(&[project, name, branch]),
+        false => hash(&[project, name]),
     };
     format!("GROUP#{hash}")
 }
@@ -294,6 +306,7 @@ impl Platform {
             ("request".into(), text(&run.request)),
             ("commit".into(), text(&run.commit)),
             ("branch".into(), text(&run.branch)),
+            ("project".into(), text(&run.project)),
             ("source".into(), text(&run.source)),
             (
                 "parameters".into(),
@@ -302,6 +315,14 @@ impl Platform {
             ("submitted_by".into(), text(&run.submitted_by)),
             ("created".into(), text(&run.created)),
         ])];
+        for (name, set) in [
+            ("uncommitted", run.uncommitted),
+            ("no_caches", !run.use_caches),
+        ] {
+            if set {
+                items[0].insert(name.into(), text("yes"));
+            }
+        }
         if let Some(group) = &run.group {
             items[0].insert("concurrency_group".into(), text(group));
         }

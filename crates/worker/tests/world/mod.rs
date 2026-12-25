@@ -140,7 +140,18 @@ impl World {
 
     /// Submits a run, with these files as its source.
     pub async fn submit(&self, pipeline: Value, files: &[(&str, &str)]) -> String {
+        self.submit_with(pipeline, files, json!({})).await
+    }
+
+    /// The same, but for what `with` has.
+    pub async fn submit_with(
+        &self,
+        pipeline: Value,
+        files: &[(&str, &str)],
+        with: Value,
+    ) -> String {
         let source = self.folder.join("source");
+        let _ = fs::remove_dir_all(&source);
         fs::create_dir_all(&source).unwrap();
         for (name, text) in files {
             let path = source.join(name);
@@ -156,13 +167,16 @@ impl World {
         let put = put.key(format!("sources/{hash}.tar.gz"));
         let body = fs::read(&file).unwrap().into();
         put.body(body).send().await.unwrap();
-        let run = json!({
+        let mut run = json!({
             "idempotency_key": "one",
             "pipeline": pipeline,
             "commit": "0".repeat(40),
             "branch": "main",
             "source": hash,
         });
+        for (name, value) in with.as_object().unwrap() {
+            run[name] = value.clone();
+        }
         let answer = self.api("POST /runs", json!({}), run).await;
         answer["run"].as_str().unwrap().into()
     }

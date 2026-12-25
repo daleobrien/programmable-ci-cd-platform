@@ -100,6 +100,9 @@ fn follow(
         "pipeline": pipeline,
         "commit": checkout.commit,
         "branch": checkout.branch,
+        "project": checkout.project,
+        "uncommitted": checkout.changed,
+        "use_caches": !options.no_cache,
         "source": source,
         "parameters": given,
     });

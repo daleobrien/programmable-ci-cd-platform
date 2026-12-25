@@ -22,7 +22,7 @@ pub struct Options {
     local: bool,
     /// Run on the AWS platform at this address, with the credentials that the
     /// `aws` command uses
-    #[arg(long, value_name = "URL", conflicts_with_all = ["local", "external_effects", "no_cache"])]
+    #[arg(long, value_name = "URL", conflicts_with_all = ["local", "external_effects"])]
     pub aws: Option<String>,
     /// Bring the outputs of a run on AWS to this folder
     #[arg(long, value_name = "FOLDER", requires = "aws")]
@@ -41,7 +41,7 @@ pub struct Options {
     external_effects: bool,
     /// Start with empty caches
     #[arg(long)]
-    no_cache: bool,
+    pub no_cache: bool,
 }
 
 fn pair(text: &str) -> Result<(String, String), String> {

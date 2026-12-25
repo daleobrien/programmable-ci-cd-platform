@@ -94,6 +94,8 @@ async fn a_run_goes_there_and_back() {
     git(&project, &["init", "--quiet", "--initial-branch=main"]);
     git(&project, &["add", "."]);
     git(&project, &["commit", "--quiet", "--message=one"]);
+    let address = "https://me:secret@example.com/a/b.git";
+    git(&project, &["remote", "add", "origin", address]);
     // Work that isn't committed goes too, as it does in a local run.
     fs::write(project.join("new.txt"), "not committed\n").unwrap();
 
@@ -106,6 +108,7 @@ async fn a_run_goes_there_and_back() {
         &world.url,
         "--param",
         "who=you",
+        "--no-cache",
         // And so not the Mac's, which would be refused.
         "--jobs",
         "after",
@@ -131,6 +134,11 @@ async fn a_run_goes_there_and_back() {
     let lines: Vec<&str> = out.lines().collect();
     let has = |line: &str| assert!(lines.contains(&line), "no '{line}' in:\n{out}\n{error}");
     assert!(lines[0].ends_with("with uncommitted changes"), "{out}");
+    let run = lines.iter().find_map(|l| l.strip_prefix("run ")).unwrap();
+    let path = serde_json::json!({ "run": run });
+    let run = world.api("GET /runs/{run}", path, Value::Null).await;
+    assert_eq!(run["project"], "example.com/a/b");
+    assert_eq!(run["uncommitted"], true);
     has("make  | not committed");
     has("make  | .gitignore");
     assert!(

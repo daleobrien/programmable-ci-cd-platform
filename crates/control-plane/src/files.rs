@@ -7,7 +7,8 @@ use aws_sdk_s3::presigning::{PresignedRequest, PresigningConfig};
 use pipeline_ir::{Id, Output};
 use serde_json::{Value, json};
 
-use crate::{Platform, Result, aws};
+use crate::store::Run;
+use crate::{Platform, Result, aws, hash};
 
 /// How long outputs can be kept. The bucket has a rule for each.
 pub const KEPT_DAYS: [u64; 5] = [7, 14, 30, 90, 365];
@@ -27,6 +28,44 @@ pub fn source_key(hash: &str) -> String {
 pub fn output_key(run: &str, job: &Id, name: &Id, output: &Output) -> Result<String> {
     let days = kept_days(output.retention_days).ok_or("an output is kept too long")?;
     Ok(format!("outputs/{days}/{run}/{job}/{name}.tar.gz"))
+}
+
+/// The branch whose caches every other can start with.
+const MAIN: &str = "main";
+
+/// Why a run leaves no caches, if it doesn't.
+pub fn keeps_no_caches(run: &Run) -> Option<&'static str> {
+    if run.project.is_empty() {
+        return Some("its repository has no address to know it by");
+    }
+    if run.uncommitted {
+        return Some("it has uncommitted changes");
+    }
+    run.branch.is_empty().then_some("it has no branch")
+}
+
+/// Whose caches a job can start with, the best first. A branch reads what
+/// `main` left, and never the other way round.
+pub fn branches(run: &Run) -> Vec<&str> {
+    let mut branches = vec![run.branch.as_str(), MAIN];
+    branches.dedup();
+    branches.retain(|branch| !branch.is_empty() && !run.project.is_empty());
+    branches
+}
+
+/// `key` is the worker's hash of what the cache depends on. The rest is only
+/// ours to say, so a job can't reach any cache but its own.
+pub fn cache_key(run: &Run, job: &Id, image: &str, cache: &Id, branch: &str, key: &str) -> String {
+    let of = hash(&[
+        &run.project,
+        &run.pipeline,
+        job.as_str(),
+        cache.as_str(),
+        // Another image can have another compiler or library.
+        image,
+        branch,
+    ]);
+    format!("caches/{of}/{key}.tar.zst")
 }
 
 /// A link, with the headers that have to be sent to it.
