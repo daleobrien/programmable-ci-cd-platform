@@ -1255,7 +1255,7 @@ CPU quotas in Melbourne are 128 for Spot and 256 for On-Demand, enough for one r
 
 **Progress**
 
-**Run on AWS on 25 December 2026.** The exit criteria are met, except two. No job tried to read another job's data on AWS, which only tests against Moto cover. And the cost target is for the routing eval, which has not run. It is [written and priced](docs/routing-eval.md). `pipe run --aws` and the fallback to On-Demand have not been tried on AWS either. [The AWS guide](docs/aws.md#what-the-first-machines-showed) has the results.
+**Run on AWS on 25 December 2026.** The exit criteria are met, except two. No job tried to read another job's data on AWS, which only tests against Moto cover. And the cost target is for the routing eval, which has only [run in part](docs/routing-eval.md#what-a-partial-run-showed): its results matched, but no whole run was timed. `pipe run --aws` and the fallback to On-Demand have not been tried on AWS either. [The AWS guide](docs/aws.md#what-the-first-machines-showed) has the results.
 
 Changes from the design:
 
