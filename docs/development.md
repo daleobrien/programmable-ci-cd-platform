@@ -29,6 +29,7 @@ cargo run -p pipe-cli -- run ecad-ci --local -C examples/ecad --source ecad=../e
 | File | Made by |
 | ---- | ------- |
 | [`pipeline-ir-0.1.schema.json`](../crates/pipeline-ir/pipeline-ir-0.1.schema.json) | `cargo run -p pipeline-ir --example schema`, which prints it |
+| [This repository's workflows](../.github/workflows) | `cargo run -p pipe-cli -- compile --target github` |
 | [eCad's workflows](../examples/ecad/.github/workflows) | `pipe compile --target github -C examples/ecad` |
 | `docs/cover.png` | `docs/cover.svg`, as below |
 

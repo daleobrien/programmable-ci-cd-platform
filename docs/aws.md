@@ -6,10 +6,11 @@ What Phases 4 and 5 built, and how to deploy it. It takes runs, works out which 
 
 ## What it makes
 
-`pipe-aws` generates four CloudFormation stacks from Rust, in [`crates/infrastructure`](../crates/infrastructure).
+`pipe-aws` generates five CloudFormation stacks from Rust, in [`crates/infrastructure`](../crates/infrastructure).
 
 | Stack | Region | What it has |
 |---|---|---|
+| `pipe-deployer` | Melbourne | The role this repository's pipeline deploys with, a limit on what other roles can do, and the settings |
 | `pipe-budget` | `us-east-1` | An email at 50%, 80% and 100% of a monthly amount, and when the forecast passes it. Melbourne cannot make budgets |
 | `pipe-storage` | Melbourne | The DynamoDB table, S3 bucket and ECR repository |
 | `pipe-machines` | Melbourne | What jobs' machines are made from: a network, a launch template, and an image for each kind of processor |
@@ -75,19 +76,44 @@ With nothing running, expect one or two dollars a month: nine alarms at about $0
 
 ## Deploying
 
-This needs the `aws` command, signed in, and `cargo-zigbuild` with Zig. The account must be named, and must be the one you are signed in to. The worker is built for both processors:
+### The first time
+
+This needs `rustup`, `zig`, `cargo-zigbuild`, and the `aws` and `gh` commands, both signed in. It asks for an email and a monthly amount, shows the account, and waits for a yes:
 
 ```bash
-rustup target add aarch64-unknown-linux-gnu aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+./install.sh
 ```
+
+It sets everything up, then stores the role's name on GitHub as the secret `AWS_DEPLOY_ROLE`. That is the only secret, and it is not a key.
 
 **Deploying starts two machines** the first time, and whenever [what is on the images](../crates/infrastructure/src/tools.sh) changes. Each builds an image and is then terminated.
 
+AWS then emails a link that must be clicked before alarms arrive.
+
+### After that
+
+Every push to `main` deploys, once it passes the checks. The pipeline is in [`.pipe`](../.pipe/src/main.rs), and GitHub runs it, so a push can fix a platform that is broken. To deploy again without a push, start the `deploy` workflow by hand.
+
+Run `./install.sh` again:
+
+- **To change a setting**, such as `./install.sh --max-jobs 4`. Settings that are not given stay as they were. They are kept in `pipe-deployer`, so every deployment uses the same.
+- **After changing [`deployer.rs`](../crates/infrastructure/src/deployer.rs)**, which a new kind of AWS resource may need. The pipeline cannot change its own role.
+
+This deploys what is in the working folder, with the settings that were saved:
+
 ```bash
-cargo run -p infrastructure -- deploy --account <account> --alert-email <email> --monthly-dollars 20
+cargo run -p infrastructure -- deploy --account <account>
 ```
 
-AWS then emails a link that must be clicked before alarms arrive.
+### What the pipeline can do
+
+- GitHub proves which repository and branch a job is from, and AWS gives it the role for two hours. Only `main` can have it, and only the `deploy` job can ask.
+- That role uploads programs and asks CloudFormation to change the other four stacks. CloudFormation makes the changes with a role of its own.
+- Every role in those stacks has a boundary that leaves out IAM. So the pipeline cannot make a role that is an administrator.
+
+Anyone who can push to `main` can still change or delete the platform, and run code as its functions.
+
+### Deleting
 
 This terminates every machine and deletes everything, including the images and the history of runs:
 

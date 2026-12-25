@@ -9,7 +9,7 @@ use std::process::Command;
 use aws_config::{BehaviorVersion, Region};
 use aws_sdk_dynamodb::config::Credentials;
 use control_plane::{Limits, Platform, Settings};
-use infrastructure::{FROM_MACHINES, control, machines, storage};
+use infrastructure::{FROM_MACHINES, control, deployer, machines, storage};
 use pipeline_api::*;
 use serde_json::{Value, json};
 
@@ -195,13 +195,13 @@ async fn a_job_goes_through_what_the_templates_make() {
         cpus: 128,
         job_hours: 30,
     };
+    create("pipe-deployer", &deployer("repo:a@1/b@2", "{}", true), &[]);
     create("pipe-storage", &storage(), &[]);
-    let query = "Stacks[0].Outputs[?OutputKey=='Bucket'].OutputValue | [0]";
-    let bucket = aws(&["cloudformation", "describe-stacks", "--query", query]);
+    let bucket = stack_outputs("pipe-storage")["Bucket"].clone();
     // Moto wants there to be a program, and never runs it.
     let program = std::env::temp_dir().join(format!("pipe-program-{}", std::process::id()));
     std::fs::write(&program, "").unwrap();
-    let (bucket, body) = (bucket.as_str().unwrap(), program.to_str().unwrap());
+    let (bucket, body) = (bucket.as_str(), program.to_str().unwrap());
     aws(&[
         "s3api",
         "put-object",
