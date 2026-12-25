@@ -12,7 +12,7 @@ use serde_json::Value;
 
 /// A folder with a pipeline crate in `.pipe/`.
 pub struct Project {
-    root: PathBuf,
+    pub root: PathBuf,
 }
 
 impl Project {

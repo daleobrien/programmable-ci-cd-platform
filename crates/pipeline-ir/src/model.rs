@@ -69,10 +69,15 @@ pub enum Parameter {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "on", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Trigger {
-    Push { branches: Vec<String> },
+    /// To one of these branches, by its exact name.
+    Push {
+        branches: Vec<String>,
+    },
     PullRequest {},
     Manual {},
-    Schedule { cron: String },
+    Schedule {
+        cron: String,
+    },
 }
 
 /// Files a pipeline starts from.
@@ -82,7 +87,8 @@ pub enum Source {
     /// The revision that started the run. For a pull request, that's its
     /// changes merged into the branch it targets.
     Triggering {
-        /// Whether jobs get the `.git` folder as well.
+        /// Whether jobs get the `.git` folder as well. It has the commit, but
+        /// maybe none before it.
         keep_git: bool,
     },
     /// Another repository, at one commit.
@@ -237,7 +243,7 @@ pub struct JobOutput {
 }
 
 /// Files a job leaves for others. Permissions, symlinks and folders must
-/// survive the transfer.
+/// survive the transfer. The path itself can't be a symlink.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Output {

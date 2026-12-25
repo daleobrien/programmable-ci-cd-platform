@@ -1,0 +1,221 @@
+# Made by pipe from the pipeline 'ecad-ci'.
+# To change it, change .pipe and run: pipe compile --target github
+# sha256:7cc10b51708c0fb471e34943818b49a5ad4e4c32694379e92f901da58e33a333
+
+name: ecad-ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: 'ecad-ci-${{ github.ref }}'
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: 'bash --noprofile --norc -euo pipefail {0}'
+
+jobs:
+  core-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Get ecad
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ecad
+          persist-credentials: 'false'
+      - name: 'Leave out ecad''s Git folder'
+        env:
+          TO: ecad
+        run: 'rm -rf -- "$TO/.git"'
+      - name: Install the toolchain
+        working-directory: ecad
+        run: rustup toolchain install --no-self-update
+      - name: Bring back cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |-
+            ~/.cargo/registry
+            ecad/target
+          key: 'ecad-ci.core-arm.cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''ecad/Cargo.lock'', ''ecad/rust-toolchain.toml'') }}'
+      - name: test
+        timeout-minutes: 60
+        working-directory: ecad
+        run: cargo test --locked -p ecad-core -p ecad-api -p ecad-server -p ecad-eval
+      - name: clippy
+        timeout-minutes: 60
+        working-directory: ecad
+        run: cargo clippy --locked -p ecad-core -p ecad-api -p ecad-server -p ecad-eval --all-targets -- -D warnings
+  core-x86:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Get ecad
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ecad
+          persist-credentials: 'false'
+      - name: 'Leave out ecad''s Git folder'
+        env:
+          TO: ecad
+        run: 'rm -rf -- "$TO/.git"'
+      - name: Install the toolchain
+        working-directory: ecad
+        run: rustup toolchain install --no-self-update
+      - name: Bring back cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |-
+            ~/.cargo/registry
+            ecad/target
+          key: 'ecad-ci.core-x86.cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''ecad/Cargo.lock'', ''ecad/rust-toolchain.toml'') }}'
+      - name: test
+        timeout-minutes: 60
+        working-directory: ecad
+        run: cargo test --locked -p ecad-core -p ecad-api -p ecad-server -p ecad-eval
+      - name: clippy
+        timeout-minutes: 60
+        working-directory: ecad
+        run: cargo clippy --locked -p ecad-core -p ecad-api -p ecad-server -p ecad-eval --all-targets -- -D warnings
+  mac-app:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Get ecad
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ecad
+          persist-credentials: 'false'
+      - name: 'Leave out ecad''s Git folder'
+        env:
+          TO: ecad
+        run: 'rm -rf -- "$TO/.git"'
+      - name: Install the toolchain
+        working-directory: ecad
+        run: rustup toolchain install --no-self-update
+      - name: Bring back cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |-
+            ~/.cargo/registry
+            ecad/target
+          key: 'ecad-ci.mac-app.cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''ecad/Cargo.lock'', ''ecad/rust-toolchain.toml'') }}'
+      - name: format
+        timeout-minutes: 60
+        working-directory: ecad
+        run: cargo fmt --all --check
+      - name: build
+        timeout-minutes: 60
+        working-directory: ecad
+        run: cargo build --locked --workspace
+      - name: test
+        timeout-minutes: 60
+        working-directory: ecad
+        run: cargo test --locked --workspace
+      - name: clippy
+        timeout-minutes: 60
+        working-directory: ecad
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: bundle
+        timeout-minutes: 60
+        working-directory: ecad
+        run: make app
+      - name: Pack app
+        env:
+          FROM: ecad/eCad.app
+          NAME: eCad.app
+          PACKED: mac-app.app.tar.gz
+        run: |
+          if [ -L "$FROM" ] || [ ! -d "$FROM" ]; then
+            echo "::error::The job left no folder $FROM"
+            exit 1
+          fi
+          COPYFILE_DISABLE=1 tar -C "$(dirname -- "$FROM")" -czf "$RUNNER_TEMP/$PACKED" -- "$NAME"
+      - name: Keep app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: '${{ runner.temp }}/mac-app.app.tar.gz'
+          archive: 'false'
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+  routing-cases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Get ecad
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ecad
+          persist-credentials: 'false'
+      - name: 'Leave out ecad''s Git folder'
+        env:
+          TO: ecad
+        run: 'rm -rf -- "$TO/.git"'
+      - name: Install the toolchain
+        working-directory: ecad
+        run: rustup toolchain install --no-self-update
+      - name: Bring back cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |-
+            ~/.cargo/registry
+            ecad/target
+          key: 'ecad-ci.routing-cases.cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''ecad/Cargo.lock'', ''ecad/rust-toolchain.toml'') }}'
+      - name: cases
+        timeout-minutes: 60
+        working-directory: ecad
+        run: cargo run --locked --release -p ecad-eval -- cases
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Get ecad
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ecad
+          persist-credentials: 'false'
+      - name: 'Leave out ecad''s Git folder'
+        env:
+          TO: ecad
+        run: 'rm -rf -- "$TO/.git"'
+      - name: Install the toolchain
+        working-directory: ecad
+        run: rustup toolchain install --no-self-update
+      - name: Bring back cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |-
+            ~/.cargo/registry
+            ecad/target
+          key: 'ecad-ci.web.cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''ecad/Cargo.lock'', ''ecad/rust-toolchain.toml'') }}'
+      - name: build
+        timeout-minutes: 60
+        working-directory: ecad
+        run: make web
+      - name: Pack page
+        env:
+          FROM: ecad/build/web
+          NAME: web
+          PACKED: web.page.tar.gz
+        run: |
+          if [ -L "$FROM" ] || [ ! -d "$FROM" ]; then
+            echo "::error::The job left no folder $FROM"
+            exit 1
+          fi
+          COPYFILE_DISABLE=1 tar -C "$(dirname -- "$FROM")" -czf "$RUNNER_TEMP/$PACKED" -- "$NAME"
+      - name: Keep page
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: '${{ runner.temp }}/web.page.tar.gz'
+          archive: 'false'
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true

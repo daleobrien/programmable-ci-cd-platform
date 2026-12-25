@@ -59,6 +59,18 @@ impl Check<'_> {
             if matches!(trigger, Trigger::Push { branches } if branches.is_empty()) {
                 self.say("triggers", "a push trigger needs a branch");
             }
+            if let Trigger::Push { branches } = trigger {
+                // None of these can be in a branch's name.
+                let odd = |b: &&String| {
+                    b.is_empty() || b.contains([' ', '*', '?', '[', '\\', '~', '^', ':'])
+                };
+                if let Some(branch) = branches.iter().find(odd) {
+                    self.say(
+                        "triggers",
+                        format!("'{branch}' is not a branch's name; patterns aren't supported"),
+                    );
+                }
+            }
         }
         if p.jobs.is_empty() {
             self.say("jobs", "at least one is needed");

@@ -1,0 +1,159 @@
+# Made by pipe from the pipeline 'ecad-publish-web'.
+# To change it, change .pipe and run: pipe compile --target github
+# sha256:bdd490e2213f756b5a9af70a297087518858fac329fb3d230c4c1a6575806796
+
+name: ecad-publish-web
+
+on:
+  workflow_dispatch:
+    inputs:
+      cloudflare-account-id:
+        type: string
+        description: Cloudflare account to publish to
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ecad-publish-web
+  queue: max
+
+defaults:
+  run:
+    shell: 'bash --noprofile --norc -euo pipefail {0}'
+
+jobs:
+  core-x86:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Get ecad
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ecad
+          persist-credentials: 'false'
+      - name: 'Leave out ecad''s Git folder'
+        env:
+          TO: ecad
+        run: 'rm -rf -- "$TO/.git"'
+      - name: Install the toolchain
+        working-directory: ecad
+        run: rustup toolchain install --no-self-update
+      - name: Bring back cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |-
+            ~/.cargo/registry
+            ecad/target
+          key: 'ecad-publish-web.core-x86.cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''ecad/Cargo.lock'', ''ecad/rust-toolchain.toml'') }}'
+      - name: test
+        timeout-minutes: 60
+        working-directory: ecad
+        run: cargo test --locked -p ecad-core -p ecad-api -p ecad-server -p ecad-eval
+      - name: clippy
+        timeout-minutes: 60
+        working-directory: ecad
+        run: cargo clippy --locked -p ecad-core -p ecad-api -p ecad-server -p ecad-eval --all-targets -- -D warnings
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Get ecad
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ecad
+          persist-credentials: 'false'
+      - name: 'Leave out ecad''s Git folder'
+        env:
+          TO: ecad
+        run: 'rm -rf -- "$TO/.git"'
+      - name: Install the toolchain
+        working-directory: ecad
+        run: rustup toolchain install --no-self-update
+      - name: Bring back cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |-
+            ~/.cargo/registry
+            ecad/target
+          key: 'ecad-publish-web.web.cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''ecad/Cargo.lock'', ''ecad/rust-toolchain.toml'') }}'
+      - name: build
+        timeout-minutes: 60
+        working-directory: ecad
+        run: make web
+      - name: Pack page
+        env:
+          FROM: ecad/build/web
+          NAME: web
+          PACKED: web.page.tar.gz
+        run: |
+          if [ -L "$FROM" ] || [ ! -d "$FROM" ]; then
+            echo "::error::The job left no folder $FROM"
+            exit 1
+          fi
+          COPYFILE_DISABLE=1 tar -C "$(dirname -- "$FROM")" -czf "$RUNNER_TEMP/$PACKED" -- "$NAME"
+      - name: Keep page
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: '${{ runner.temp }}/web.page.tar.gz'
+          archive: 'false'
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  publish:
+    runs-on: ubuntu-24.04
+    needs:
+      - core-x86
+      - web
+    if: '${{ github.ref == ''refs/heads/main'' }}'
+    timeout-minutes: 45
+    steps:
+      - name: Check what the run was given
+        env:
+          CLOUDFLARE_API_TOKEN: '${{ secrets.CLOUDFLARE_API_TOKEN }}'
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "::error::The secret CLOUDFLARE_API_TOKEN isn't set"; exit 1; }
+      - name: Get ecad
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ecad
+          persist-credentials: 'false'
+      - name: 'Leave out ecad''s Git folder'
+        env:
+          TO: ecad
+        run: 'rm -rf -- "$TO/.git"'
+      - name: Get page from web
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web.page.tar.gz
+          path: '${{ runner.temp }}'
+      - name: Unpack page
+        env:
+          PACKED: web.page.tar.gz
+          NAME: web
+          TO: ecad/build/web
+        run: |
+          from=$(mktemp -d)
+          tar -C "$from" -xpzf "$RUNNER_TEMP/$PACKED"
+          mkdir -p -- "$TO"
+          cp -RPp -- "$from/$NAME/." "$TO/"
+      - name: Install the toolchain
+        working-directory: ecad
+        run: rustup toolchain install --no-self-update
+      - name: fingerprint
+        timeout-minutes: 15
+        working-directory: ecad
+        run: python3 web/fingerprint.py build/web build/site
+      - name: deploy
+        timeout-minutes: 15
+        working-directory: ecad
+        env:
+          CLOUDFLARE_ACCOUNT_ID: '${{ inputs.cloudflare-account-id }}'
+          CLOUDFLARE_API_TOKEN: '${{ secrets.CLOUDFLARE_API_TOKEN }}'
+        run: npx --yes wrangler@4 deploy --config web/wrangler.jsonc
+      - name: check
+        timeout-minutes: 15
+        working-directory: ecad
+        run: 'web/check_site.sh https://ecad.do.id.au'

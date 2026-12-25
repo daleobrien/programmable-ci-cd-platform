@@ -10,7 +10,10 @@ name = "pipe"
 path = "src/main.rs"
 
 [dependencies]
+backend-github = { path = "../backend-github" }
 clap = { version = "4", features = ["derive"] }
+ctrlc = { version = "3", features = ["termination"] }
+executor-local = { path = "../executor-local" }
 pipeline-api = { path = "../pipeline-api" }
 pipeline-ir = { path = "../pipeline-ir" }
 serde_json = "1"

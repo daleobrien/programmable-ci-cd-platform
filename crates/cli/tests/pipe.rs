@@ -213,3 +213,166 @@ fn a_folder_without_pipelines_says_so() {
     let ran = pipe(&repository(), &["check", "-C", "docs"]);
     assert!(!ran.ok && ran.err.contains("docs has no .pipe/Cargo.toml"));
 }
+
+/// `pipe run --local` in a small project, with its own place for state.
+fn run_command(name: &str) -> Command {
+    let project = project(
+        name,
+        r#"use pipeline_api::*;
+fn main() -> std::process::ExitCode {
+    Pipelines::new().add("demo", |p| {
+        p.on_request();
+        let word = p.text_parameter("word", "").default("hello");
+        let small = || Machine::any().cpus(1).memory_gib(1).disk_gib(1);
+        let make = p.job("make", small());
+        make.run("make", "echo $WORD > page").env("WORD", &word);
+        let page = make.file("page", "page");
+        let show = p.job("show", small());
+        show.input(&page, "page").run("show", "cat page; test $(cat page) != bad");
+        p.job("publish", small()).external_effects()
+            .run("publish", "echo $TOKEN").env("TOKEN", &p.secret("a-token", ""));
+        p.job("wait", small()).when(word.equals("wait")).run("wait", "echo ready; sleep 30");
+    }).write()
+}
+"#,
+    );
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pipe"));
+    command
+        .args(["run", "--local"])
+        .current_dir(project)
+        .env("CARGO_TARGET_DIR", tmp.join("pipelines"))
+        .env("PIPE_STATE", tmp.join(format!("{name}-state")));
+    command
+}
+
+#[test]
+fn a_local_run_shows_what_happened_and_says_so_with_its_status() {
+    let run = |args: &[&str]| {
+        let ran = run_command("local-run").args(args).output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (ran.status.code(), text(ran.stdout), text(ran.stderr))
+    };
+    let (code, out, err) = run(&[]);
+    assert_eq!(code, Some(0), "{err}");
+    for line in [
+        "show    | hello\n",
+        "publish  left out: has external effects\n",
+        "wait     skipped: its condition doesn't hold\n",
+        "\ndemo succeeded, with jobs left out\n",
+    ] {
+        assert!(out.contains(line), "{line:?} not in:\n{out}");
+    }
+    let path = out.lines().find_map(|l| l.trim().strip_prefix("page: "));
+    assert_eq!(fs::read_to_string(path.unwrap()).unwrap(), "hello\n");
+
+    let (code, out, _) = run(&["--param", "word=bad", "--jobs", "show"]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("'show' exited with 1\n") && out.ends_with("demo failed\n"));
+    assert!(!out.contains("publish"));
+
+    let (code, _, err) = run(&["--external-effects"]);
+    assert_eq!(code, Some(1));
+    let expect = "error: secret 'a-token' is needed, and wasn't given; set PIPE_SECRET_A_TOKEN\n";
+    assert_eq!(err, expect);
+
+    let (code, out, err) = run(&["--jobs", "publish"]);
+    assert!(!out.contains("succeeded"));
+    assert_eq!(
+        (code, err.as_str()),
+        (Some(1), "error: no job could run here\n")
+    );
+}
+
+#[test]
+fn ctrl_c_cancels_a_local_run() {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    let mut child = run_command("local-stop")
+        .args(["--param", "word=wait"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.ends_with("| ready\n") {
+        line.clear();
+        assert!(out.read_line(&mut line).unwrap() > 0, "it ended early");
+    }
+    let pid = child.id().to_string();
+    let killed = Command::new("kill").args(["-INT", &pid]).status();
+    assert!(killed.unwrap().success());
+    let mut rest = String::new();
+    out.read_to_string(&mut rest).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    for line in ["wait     cancelled\n", "\ndemo was cancelled"] {
+        assert!(rest.contains(line), "{line:?} not in:\n{rest}");
+    }
+}
+
+/// The committed workflows are the expected ones: if a change to the compiler
+/// is meant, `pipe compile --target github -C examples/ecad` updates them.
+#[test]
+fn ecads_workflows_are_up_to_date() {
+    let ecad = repository().join("examples/ecad");
+    let ran = pipe(&ecad, &["compile", "--target", "github", "--check"]);
+    assert!(ran.ok, "{}", ran.err);
+    assert_eq!(ran.out, "2 workflows are up to date\n");
+    let ran = pipe(&ecad, &["compile", "ecad-routing-eval", "--target=github"]);
+    assert!(!ran.ok && ran.err.contains("jobs.eval: needs 96 CPUs"));
+}
+
+#[test]
+fn compiling_replaces_only_what_pipe_made() {
+    let project = project(
+        "compiling",
+        r#"use pipeline_api::*;
+fn main() -> std::process::ExitCode {
+    Pipelines::new().add("site", |p| {
+        p.on_request();
+        p.extension("github", json!({}));
+        p.job("job", Machine::any()).run("a", "true");
+    }).add("other", |p| {
+        p.on_request();
+        p.job("job", Machine::any().cpus(96)).run("a", "true");
+    }).write()
+}
+"#,
+    );
+    let folder = project.join(".github/workflows");
+    let _ = fs::remove_dir_all(&folder);
+    let compile = |more: &[&str]| pipe(&project, &[&["compile", "--target=github"], more].concat());
+
+    let ran = compile(&["--check"]);
+    assert!(
+        !ran.ok && ran.err.contains("site.yml is out of date"),
+        "{}",
+        ran.err
+    );
+    assert!(!folder.exists());
+    let ran = compile(&[]);
+    assert!(
+        ran.ok && ran.out == "wrote .github/workflows/site.yml\n",
+        "{}",
+        ran.err
+    );
+    assert!(compile(&["--check"]).ok);
+
+    // One left behind would still be run by GitHub.
+    fs::copy(folder.join("site.yml"), folder.join("old.yml")).unwrap();
+    let ran = compile(&["--check"]);
+    let gone = "old.yml is from a pipeline that's gone; delete it";
+    assert!(!ran.ok && ran.err.contains(gone), "{}", ran.err);
+    fs::write(folder.join("old.yml"), "name: mine\n").unwrap();
+    assert!(compile(&["--check"]).ok);
+
+    fs::write(folder.join("site.yml"), "name: mine\n").unwrap();
+    let ran = compile(&[]);
+    assert!(
+        !ran.ok && ran.err.contains("site.yml wasn't made by pipe"),
+        "{}",
+        ran.err
+    );
+    let kept = fs::read_to_string(folder.join("site.yml")).unwrap();
+    assert_eq!(kept, "name: mine\n");
+}

@@ -291,5 +291,9 @@
       "extensions": {}
     }
   },
-  "extensions": {}
+  "extensions": {
+    "github": {
+      "public": true
+    }
+  }
 }

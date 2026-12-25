@@ -18,6 +18,7 @@ fn main() -> ExitCode {
 /// What every change must pass.
 fn ci(p: &Pipeline) {
     p.on_push(["main"]).on_pull_request();
+    github(p);
     p.concurrency(
         Concurrency::group("ecad-ci")
             .per_branch()
@@ -42,6 +43,7 @@ fn ci(p: &Pipeline) {
 /// Puts eCad in the browser.
 fn publish_web(p: &Pipeline) {
     p.on_request();
+    github(p);
     p.concurrency(Concurrency::group("ecad-publish-web"));
     let ecad = p.source("ecad");
     let account = p.text_parameter("cloudflare-account-id", "Cloudflare account to publish to");
@@ -168,6 +170,12 @@ fn web_page(p: &Pipeline, ecad: &Source) -> Output {
     rust(&job, ecad);
     job.run("build", "make web");
     job.directory("page", "ecad/build/web")
+}
+
+/// Has `pipe compile` make a workflow. The repository is public, so its
+/// runners are the larger ones.
+fn github(p: &Pipeline) {
+    p.extension("github", json!({ "public": true }));
 }
 
 /// What every job that compiles eCad needs.

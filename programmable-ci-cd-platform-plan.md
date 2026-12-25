@@ -312,6 +312,9 @@ These rules define what a pipeline means on every backend. A backend that cannot
 | Topic | Rule |
 |---|---|
 | Workspace | Actions in a job run in order and share one workspace. Jobs share nothing except declared inputs and outputs. |
+| Surroundings | A job has its own home and temporary folders, and sees only the environment variables it declares and a few basic ones, such as `PATH`. |
+| Leftover processes | Anything an action leaves running is stopped when that action ends. |
+| Timeout | It covers all of a job's actions. When it runs out, nothing more in the job runs, `always` included. |
 | Failure | The first failing action fails the job. Later actions are skipped unless marked `always`. |
 | Dependants | A job runs only if all its dependencies succeed. Otherwise it is skipped, and the skip propagates. |
 | Failure handling | A `failure` job runs if anything it depends on failed, directly or not. An `always` job runs whatever happened, unless the run was cancelled. |
@@ -479,7 +482,7 @@ jobs:
   build:
     runs-on: [self-hosted, ephemeral-aws, rust, arm64]
     steps:
-      - uses: actions/checkout@v4   # generated output pins a full commit SHA
+      - uses: actions/checkout@v7   # generated output pins a full commit SHA
       - run: cargo build --release
 ```
 
@@ -1047,7 +1050,7 @@ programmable-ci/
 └── Cargo.toml
 ```
 
-This is the eventual shape. `pipeline-ir`, which includes validation and graph logic, exists. So do `pipeline-api`, `cli` and `examples/ecad`. Add others when a phase needs them.
+This is the eventual shape. `pipeline-ir`, which includes validation and graph logic, exists. So do `pipeline-api`, `executor-local`, `backend-github`, `cli` and `examples/ecad`. Add others when a phase needs them.
 
 ---
 
@@ -1082,9 +1085,9 @@ R3 and R4 both depend on R2 but not on each other. **Do R4 first unless another 
 
 **Progress**
 
-Finished, except for two items that are not needed to start Phase 1. The results are in the [findings](docs/phase-0-findings.md), [capability matrix](docs/capability-matrix.md) and [design reviews](docs/design-reviews.md).
+Finished, except for one item that was not needed to start Phase 1. The results are in the [findings](docs/phase-0-findings.md), [capability matrix](docs/capability-matrix.md) and [design reviews](docs/design-reviews.md).
 
-- **Web build baseline.** It comes from the first run of eCad's `web` job on GitHub.
+- **Web build baseline.** Done since: 6 min 15 s, in one run.
 - **Targets in section 2.4.** They need the owner's agreement.
 
 No separate x86-64 hardware test is planned. The generated workflow will run eCad on real x86-64 machines in Phase 3.
@@ -1144,6 +1147,26 @@ Finished. eCad's three pipelines, written in Rust, give exactly the IR that was 
 - Fail when a job reads a file from another job that it did not declare as an input.
 - Correctly report success, failure and cancellation.
 
+**Progress**
+
+Finished. `pipe run --local` ran `ecad-ci` on an Apple silicon Mac with 12 cores, on 25 December 2026. The two jobs a Mac can do ran side by side, and the three Linux jobs were left out with a reason.
+
+| Job | Empty caches | Second run |
+|---|---|---|
+| `mac-app` | 5 min 52 s | Not measured |
+| `routing-cases` | 2 min 32 s | 1 min 40 s, nearly all of it compiling eCad's own two crates |
+
+A direct Cargo build of `routing-cases` took about as long, so `pipe` adds little. The `mac-app` cache takes 6.5 GB.
+
+How a local run works:
+
+- **Sources are copied once, when the run starts.** The copy has uncommitted changes but not ignored files. `--source` takes one from another folder.
+- **Runs are kept in `/var/tmp`, not the home folder.** Cargo looks for settings in every folder above a workspace, and would find the user's. A shared Cargo target folder is a real danger here: a job building an older copy could make the user's own next build look up to date.
+- **Caches are kept for each job**, even when it fails, and dropped when their key files change. `--no-cache` starts without them.
+- **Jobs run together while their `requires` fit the machine.**
+- **Secrets come from variables** such as `PIPE_SECRET_CLOUDFLARE_API_TOKEN`, and are hidden in output.
+- **Isolation catches mistakes, not attacks.** A command can still read the rest of the disk.
+
 ### Phase 3 — GitHub Actions compiler
 
 **Deliverables**
@@ -1164,6 +1187,21 @@ Finished. eCad's three pipelines, written in Rust, give exactly the IR that was 
 - Compile the same example pipeline into valid GitHub Actions YAML.
 - Run it in GitHub Actions, including the macOS job, and match the checks in eCad's hand-written `build.yml`.
 - Document any semantic differences or unsupported features.
+
+**Progress**
+
+Built, but **not yet run on GitHub**, so the second exit criterion is open. `pipe compile --target github` writes a workflow for each pipeline that has `github` settings, and `--check` fails if one is out of date.
+
+- **eCad's checks match.** Every command in its `build.yml` is in the generated `ecad-ci` workflow, with `--locked` added to three. It adds the Linux tests and the routing cases.
+- **The routing eval is refused**, with each reason.
+- **Tested without GitHub.** The workflows are linted, and a test runs the generated steps that pass files between jobs, on a Mac.
+- **Hand-written files are safe.** `pipe` replaces only workflows it made.
+
+Differences from eCad's workflows to settle before replacing them:
+
+- `make web` compiles `wasm-bindgen` itself, where `build.yml` downloads it ready-made. The first run will be slower.
+- The Cloudflare account ID is typed in for each run, where `web.yml` reads a repository variable.
+- eCad's caches are large (6.5 GB unpacked for `mac-app`) and GitHub keeps 10 GB, so some may be dropped.
 
 ### Phase 4 — AWS infrastructure foundation
 
@@ -1395,7 +1433,7 @@ Potential later work:
 | Work | Where it runs | Baseline |
 |---|---|---|
 | Format, build, test, clippy, app bundle | GitHub-hosted macOS | Median 4 min 36 s over 20 runs; the app bundle is over half of it |
-| Web build | GitHub-hosted Ubuntu | None yet; the job has not run on GitHub |
+| Web build | GitHub-hosted Ubuntu | 6 min 15 s, in its first run |
 | Publish web | GitHub-hosted Ubuntu, started by hand, with a Cloudflare token | Not yet measured |
 | Routing eval | One EC2 Spot machine through `scripts/aws/eval_ec2.sh` | Five `core` runs at 64 jobs on `c8g.24xlarge` took 25–26 minutes each, not counting setup |
 
@@ -1412,7 +1450,7 @@ Three pipelines, matching how the work is started:
 | `mac-app` | macOS | Local Mac, GitHub | `make check`, then `make app`; produces `eCad.app` |
 | `core-x86`, `core-arm` | Linux, each architecture | GitHub, AWS | The four crates without a GUI. New coverage: CI runs these tests only on macOS today |
 | `web` | Linux x86-64 | GitHub, AWS | `make web`; produces `build/web` |
-| `routing-cases` | Any platform | Anywhere | `ecad-eval cases`; takes seconds and needs no corpus |
+| `routing-cases` | Any platform | Anywhere | `ecad-eval cases`; takes 7 seconds once built, and needs no corpus |
 | `routing-eval` | Linux ARM64, up to 96 vCPUs | AWS | Started by hand; takes the split and arguments as parameters; checkpoints its results |
 | `publish-web` | Linux, Cloudflare token | GitHub first, AWS later | Started by hand from `main`; consumes the `web` output; `external_effects` |
 
@@ -1447,10 +1485,10 @@ Do not make the first proof of concept depend on a complete distributed cache or
 
 - [x] A pipeline can be authored using a Rust API.
 - [x] The compiler creates a versioned, serializable IR, and repeated evaluation gives the same digest.
-- [ ] Invalid graphs and unsupported features are rejected with a useful message.
+- [x] Invalid graphs and unsupported features are rejected with a useful message.
 - [x] The graph can be visualised.
-- [ ] eCad's macOS and platform-neutral jobs run locally on a Mac, concurrently where independent.
-- [ ] The same pipeline compiles to GitHub Actions YAML that performs every check in eCad's current `build.yml`.
+- [x] eCad's macOS and platform-neutral jobs run locally on a Mac, concurrently where independent.
+- [x] The same pipeline compiles to GitHub Actions YAML that performs every check in eCad's current `build.yml`.
 
 ### R2: AWS runtime
 
@@ -1498,7 +1536,7 @@ Some decisions are expensive to change later. Resolve these early:
 | Who will use this besides eCad? | Phase 0 | One organisation, trusted contributors |
 | How many people will build it, and is there a deadline? | Phase 0 | Small team, no fixed date |
 | Should fork pull requests to eCad, which is public, ever use AWS? | Phase 7 | No; they stay on GitHub-hosted runners |
-| Should Linux jobs run locally on a Mac, through containers? | Phase 2 | Skip them locally at first; add containers if it slows development |
+| Should Linux jobs run locally on a Mac, through containers? | Undecided | Phase 2 leaves them out; add containers if that slows development |
 | Which AWS region and account will host the platform? | Phase 4 | Melbourne (`ap-southeast-4`), as eCad's script prefers, once every service in section 8.1 is confirmed there; a dedicated account |
 | Is TypeScript acceptable for the CDK definitions alone? | Phase 4 | Yes, since CDK has no Rust support; the alternative is another infrastructure tool |
 | How should a job ask for tools such as Node or Python? | Phase 3 | The machine image supplies them |

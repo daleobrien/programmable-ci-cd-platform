@@ -1,6 +1,6 @@
 # Capability matrix: GitHub Actions and AWS
 
-What each backend can do with the [pipeline IR](../crates/pipeline-ir), checked against the providers' documentation on 25 December 2026. The GitHub column covers standard hosted runners. The AWS column is this project's design: the platform limits are real, but nothing is built yet.
+What each backend can do with the [pipeline IR](../crates/pipeline-ir), checked against the providers' documentation on 25 December 2026. The GitHub column covers standard hosted runners, and is what `pipe compile --target github` does. The AWS column is this project's design: the platform limits are real, but nothing is built yet.
 
 | Level | Meaning | What the compiler does |
 |---|---|---|
@@ -25,7 +25,7 @@ What each backend can do with the [pipeline IR](../crates/pipeline-ir), checked 
 
 Asking for more than the limit is **No**, not a warning. Labels are pinned to a version, because `-latest` moves.
 
-Providers quote sizes loosely. A "16 GB" machine has less than 16 GiB available, so compare requirements with a table of usable sizes for each runner, not the advertised number.
+Providers quote sizes loosely. A "16 GB" machine has less than 16 GiB available, so compare requirements with a table of usable sizes for each runner, not the advertised number. The compiler assumes the smaller, private sizes unless the pipeline's `github` settings say `"public": true`.
 
 ## Graph and conditions
 
@@ -33,11 +33,11 @@ Providers quote sizes loosely. A "16 GB" machine has less than 16 GiB available,
 |---|---|---|
 | `needs` and output dependencies | **Full** | **Full** |
 | Skips spread to dependants | **Full** | **Full** |
-| `run_on: failure` | **Full.** `failure()` covers indirect dependencies, as the IR does | **Full** |
+| `run_on: failure` | **Full.** Reads the result of every job before it, so an allowed failure does not count | **Full** |
 | `run_on: always` | **Full.** Compiles to `!cancelled()`, not `always()` | **Full** |
 | `allow_failure` | **Full.** `continue-on-error` | **Full** |
 | `when` | **Limited.** String comparison ignores case | **Full** |
-| `concurrency` | **Limited.** Up to 100 runs wait, using `queue: max`; group names ignore case | **Full** |
+| `concurrency` | **Full**, for up to 100 waiting runs, using `queue: max`. Group names ignore case | **Full** |
 
 ## Running a job
 
@@ -45,12 +45,14 @@ Providers quote sizes loosely. A "16 GB" machine has less than 16 GiB available,
 |---|---|---|
 | Shell command | **Full.** Needs an explicit `shell:`, because the default lacks `nounset` | **Full** |
 | `exec` command | **Helper.** Quoted into a script | **Full** |
-| Parameters, secrets and context in `env` | **Full** | **Full** |
-| `timeout_seconds` | **Limited.** Whole minutes, at most 6 hours | **Full.** Up to 7 days planned |
+| Parameters, secrets and context in `env` | **Helper.** The job first checks that its secrets are set and its integers are in range | **Full** |
+| Leftover processes | **Limited.** Stopped when the job ends, not the action | **Full** |
+| A clean environment | **Limited.** Commands also see GitHub's own variables and home folder | **Full** |
+| `timeout_seconds` | **Limited.** Whole minutes, at most 6 hours. It applies to each command, with the whole job given 30 minutes more; `always` commands still run after it | **Full.** Up to 7 days planned |
 | `cancel_grace_seconds` | **Limited.** Fixed at about 10 seconds: SIGINT, SIGTERM after 7.5, then killed after 2.5 more | **Full** |
 | `retry.infrastructure_loss` | **Limited.** No automatic retry; a person re-runs the job | **Full** |
 | `retry.command_failure` above 0 | **No.** A retry needs a clean workspace | **Full** |
-| `checkpoint` | **No** | **Full** |
+| `checkpoint` | **Limited.** Ignored: a job that is run again starts from nothing | **Full** |
 | `external_effects` | **Full.** Only affects local runs and caching | **Full** |
 
 ## Files
@@ -58,11 +60,11 @@ Providers quote sizes loosely. A "16 GB" machine has less than 16 GiB available,
 | IR feature | GitHub | AWS |
 |---|---|---|
 | Triggering source | **Full.** `actions/checkout` | **Helper.** Archive from S3 |
-| Other Git source at a commit | **Helper.** A second checkout | **Helper.** Archive from S3 |
+| Other Git source at a commit | **Helper.** Fetched by a script, without credentials | **Helper.** Archive from S3 |
 | `keep_git: false` | **Helper.** Deletes `.git` after checkout | **Full** |
 | Outputs | **Helper.** Packed with `tar`, because uploads drop permissions and skip hidden files | **Full.** Packed the same way |
 | `retention_days` | **Limited to** 90 days | **Full** |
-| `dependency_caches` | **Limited.** 10 GB for each repository by default | **Full** |
+| `dependency_caches` | **Limited.** 10 GB for each repository by default, and saved only when the job succeeds | **Full** |
 | `result_cache` | **Limited.** Ignored: the job always runs | **Full.** From Phase 8 |
 
 ## Starting a run
@@ -80,9 +82,9 @@ Providers quote sizes loosely. A "16 GB" machine has less than 16 GiB available,
 |---|---|---|
 | `ecad-ci` | Compiles, with warnings for retries | Refused for `mac-app`; the other jobs can be selected |
 | `ecad-publish-web` | Compiles, with warnings for retries | Can run |
-| `ecad-routing-eval` | Refused: CPUs, memory, disk, timeout and checkpoint | Can run |
+| `ecad-routing-eval` | Refused: CPUs, memory, disk and timeout | Can run |
 
-This is a reading of the matrix, not a compiler's output. The compiler arrives in Phase 3, and this file becomes its test list.
+The GitHub column is the compiler's own output, in [`examples/ecad/.github/workflows`](../examples/ecad/.github/workflows). The workflows have not run on GitHub yet. The AWS column is a reading of the matrix.
 
 The first draft of these pipelines asked for 40 GB of disk and 30 seconds to shut down, which GitHub cannot give. They now ask for 12 GiB and 10 seconds. Whether eCad's Linux builds fit in 12 GiB has not been measured.
 
@@ -94,9 +96,11 @@ The first draft of these pipelines asked for 40 GB of disk and 30 seconds to shu
 
 **Not portable, so kept in `extensions`:** instance types, GitHub permissions and environments, and anything only one backend understands.
 
-GitHub's documentation does not say outright that dependants run after an allowed failure. Confirm that in Phase 3.
+GitHub's documentation does not say outright that dependants run after an allowed failure. The compiler does not rely on it: it writes the condition out, accepting either result.
 
-One exception needs care: comparing strings without regard to case can change a result. The compiler should warn when a condition compares a branch name or a text parameter.
+One exception needs care: comparing strings without regard to case can change a result. The compiler warns when a condition compares a branch name or a free text parameter.
+
+Not every **Limited** row prints a warning. Leftover processes, the environment and the timeout differ for every job, so they are only described here.
 
 ## Sources
 

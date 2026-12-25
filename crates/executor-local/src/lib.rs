@@ -1,0 +1,31 @@
+//! Runs a pipeline's jobs on this machine.
+//!
+//! Each job gets a workspace and a home folder of its own, so it finds only
+//! what it declares, as it would on a fresh machine. That is to catch
+//! mistakes: nothing stops a command from reading the rest of the disk.
+//!
+//! Everything is kept in one folder per pipeline:
+//!
+//! ```text
+//! lock                           held while a run is going
+//! sources/<source>               as they were when the run started
+//! jobs/<job>/workspace, home, tmp
+//! jobs/<job>/outputs/<output>/<its own name>
+//! jobs/<job>/log
+//! caches/<job>/<cache>           kept for the next run
+//! ```
+//!
+//! A job's folders are in the same place every time, because Cargo and other
+//! tools build again when paths change.
+
+mod files;
+mod host;
+mod inputs;
+mod job;
+mod process;
+mod run;
+mod sources;
+
+pub use host::Host;
+pub use process::Stop;
+pub use run::{Event, Finished, Outcome, Report, Settings, output_path, run, state_folder};

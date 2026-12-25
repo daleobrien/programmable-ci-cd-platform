@@ -76,7 +76,7 @@ Known gap: a job cannot say it needs Node or Python. The publish job needs both.
 
 ## Left from Phase 0
 
-- The web build baseline, from the first run of eCad's `web` job on GitHub.
+- ~~The web build baseline.~~ eCad's `web` job took 6 min 15 s in its first run on GitHub, on 25 December 2026.
 - Agreement on the targets in section 2.4 of the plan.
 
 ## Commands
@@ -91,4 +91,12 @@ cargo run -p pipeline-ir --example schema
 
 ```bash
 cargo run -p pipe-cli -- check -C examples/ecad
+```
+
+```bash
+cargo run -p pipe-cli -- run ecad-ci --local -C examples/ecad --source ecad=../eCad
+```
+
+```bash
+cargo run -p pipe-cli -- compile --target github -C examples/ecad
 ```

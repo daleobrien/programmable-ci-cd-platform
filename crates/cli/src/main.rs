@@ -1,7 +1,9 @@
 //! `pipe`: checks a project's pipelines, and shows what they come to.
 
+mod compile;
 mod graph;
 mod project;
+mod run;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -36,6 +38,10 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
     },
+    /// Write a CI provider's own configuration
+    Compile(compile::Options),
+    /// Run a pipeline's jobs
+    Run(run::Options),
     /// Print a pipeline's IR
     Ir {
         /// Which pipeline, if there are several
@@ -51,10 +57,7 @@ enum Format {
 
 fn main() -> ExitCode {
     match run(Args::parse()) {
-        Ok(text) => {
-            print!("{text}");
-            ExitCode::SUCCESS
-        }
+        Ok(code) => code,
         Err(message) => {
             eprintln!("{message}");
             ExitCode::FAILURE
@@ -62,12 +65,19 @@ fn main() -> ExitCode {
     }
 }
 
-/// What to print, or what went wrong.
-fn run(args: Args) -> Result<String, String> {
+/// An error is what to tell the user.
+fn run(args: Args) -> Result<ExitCode, String> {
     let project = Project::find(args.project.as_deref())?;
     let program = project.build(args.locked)?;
     let pipelines = project.evaluate(&program)?;
-    match args.command {
+    let text: String = match args.command {
+        Command::Compile(options) => {
+            return compile::github(&project.root, &pipelines, &options);
+        }
+        Command::Run(options) => {
+            let pipeline = choose(&pipelines, options.pipeline.as_deref())?;
+            return run::local(&project.root, pipeline, &options);
+        }
         Command::Check => {
             if let Some(path) = difference(&pipelines, &project.evaluate(&program)?) {
                 return Err(format!(
@@ -81,7 +91,7 @@ fn run(args: Args) -> Result<String, String> {
                 let s = if jobs == 1 { ' ' } else { 's' };
                 format!("{:width$}  {jobs} job{s}  {}\n", p.name.as_str(), digest(p))
             });
-            Ok(lines.collect())
+            lines.collect()
         }
         Command::Graph { pipeline, format } => {
             let chosen = match &pipeline {
@@ -95,12 +105,14 @@ fn run(args: Args) -> Result<String, String> {
                     Format::Mermaid => graph::mermaid(p),
                 })
                 .collect();
-            Ok(graphs.join("\n"))
+            graphs.join("\n")
         }
         Command::Ir { pipeline } => {
             let pipeline = choose(&pipelines, pipeline.as_deref())?;
             let json = serde_json::to_string_pretty(pipeline).expect("the IR is JSON");
-            Ok(json + "\n")
+            json + "\n"
         }
-    }
+    };
+    print!("{text}");
+    Ok(ExitCode::SUCCESS)
 }
