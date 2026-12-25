@@ -5,6 +5,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 
 struct Fake(PathBuf);
 
@@ -270,12 +271,28 @@ fn an_email_that_is_not_one_is_refused_even_if_saved() {
     }
 }
 
+/// Installs, and gives every command and the deployer's template. An install
+/// writes that to Cargo's target folder, which every test shares, so there is
+/// only one at a time until it has been read.
+#[track_caller]
+fn install(fake: &Fake, arguments: &[&str]) -> (Vec<String>, String) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    // Another test failing is no reason for this one to.
+    let _lock = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let (worked, error, log) = fake.run(&[&["install"], arguments].concat());
+    assert!(worked, "{error}");
+    let deployer = "cloudformation deploy --stack-name pipe-deployer";
+    let line = log.iter().find(|l| l.starts_with(deployer)).unwrap();
+    let file = line.split("--template-file ").nth(1).unwrap();
+    let template = fs::read_to_string(file.split(' ').next().unwrap()).unwrap();
+    (log, template)
+}
+
 #[test]
 #[ignore = "builds the programs, which is slow the first time"]
 fn installing_makes_the_deployer_first_and_keeps_other_settings() {
     let fake = Fake::new("install", WORKING);
-    let (worked, error, log) = fake.run(&["install", "--max-jobs", "6"]);
-    assert!(worked, "{error}");
+    let (log, template) = install(&fake, &["--max-jobs", "6"]);
     let start = [
         "sts",
         "cloudformation list-stacks",
@@ -292,9 +309,7 @@ fn installing_makes_the_deployer_first_and_keeps_other_settings() {
     assert_deploys(&log[start.len()..]);
     let given = |line: &&String| line.contains("AlertEmail=saved@example.com");
     assert_eq!(log.iter().filter(given).count(), 2, "{log:#?}");
-    let file = log[7].split("--template-file ").nth(1).unwrap();
-    let file = fs::read_to_string(file.split(' ').next().unwrap()).unwrap();
-    let template: serde_json::Value = serde_json::from_str(&file).unwrap();
+    let template: serde_json::Value = serde_json::from_str(&template).unwrap();
     assert!(template["Resources"].get("Provider").is_none());
     let settings = template["Outputs"]["Settings"]["Value"].as_str().unwrap();
     let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
@@ -310,14 +325,9 @@ fn installing_again_mends_a_mistyped_email_from_the_stack_that_uses_it() {
         "    *OutputKey*Url*)",
         "    *pipe-control*ParameterKey*AlertEmail*) echo used@example.com;;\n    *OutputKey*Url*)",
     );
-    let (worked, error, log) = Fake::new("mend", &does).run(&["install"]);
-    assert!(worked, "{error}");
+    let (log, template) = install(&Fake::new("mend", &does), &[]);
     let given = |line: &&String| line.contains("AlertEmail=used@example.com");
     assert_eq!(log.iter().filter(given).count(), 2, "{log:#?}");
-    let deployer = "cloudformation deploy --stack-name pipe-deployer";
-    let line = log.iter().find(|l| l.starts_with(deployer)).unwrap();
-    let file = line.split("--template-file ").nth(1).unwrap();
-    let template = fs::read_to_string(file.split(' ').next().unwrap()).unwrap();
     assert!(template.contains("used@example.com"));
 }
 
