@@ -38,7 +38,7 @@ Three things can end a machine, and any one is enough:
 
 ### Runs that mustn't overlap
 
-Runs in the same [`concurrency` group](writing-pipelines.md#starting-a-run) take turns, in the order they were submitted. On AWS, one run has joined a group and left it. **Waiting and cancelling have only been tested against Moto.**
+Runs in the same [`concurrency` group](writing-pipelines.md#starting-a-run) take turns, in the order they were submitted. Both waiting and cancelling have [worked on AWS](#runs-in-a-group).
 
 - **A run that is waiting starts no jobs.** `GET /runs/<run>` gives the run it waits for as `waiting_for`, and `pipe run --aws` says so.
 - **With `cancel_in_progress`, a new run cancels every one before it in the group.** Their waiting jobs end at once. A running job is told at its next report, within 30 seconds, and has its `cancel_grace` to stop. A job whose machine is still starting is stopped once that is up.
@@ -226,6 +226,19 @@ On 26 December 2026, `pipe run ecad-ci --aws <url> --jobs core-x86,core-arm` ran
 | Dispatched to ended | 3 min 39 s | 3 min 33 s |
 
 No machine or disk was left, nothing was counted as in use, and the run had left its group.
+
+### Runs in a group
+
+Also on 26 December 2026, five short runs in two groups, on `c8g.large` Spot machines:
+
+| What | Result |
+|---|---|
+| Two runs taking turns | The second waited 47 seconds, and started its job in the second that the first ended |
+| A run with a job going, when a newer one came | The job was told to stop 22 seconds later, had 2 seconds to tidy up, and ended as cancelled. Its `always` job did not run |
+| A run that was waiting, when a newer one came | Cancelled within about a second, without a machine |
+| The newest | Started its job within a second of the last one ending, and succeeded |
+
+Nothing was left running or counted as in use. Not tried on AWS: cancelling a job whose machine is still starting.
 
 ### Testing a lost network
 
