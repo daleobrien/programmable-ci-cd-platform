@@ -34,8 +34,8 @@
           "os": "macos",
           "arch": "aarch64",
           "cpus": 3,
-          "memory_bytes": 7516192768,
-          "disk_bytes": 15032385536
+          "memory_bytes": 6442450944,
+          "disk_bytes": 12884901888
         },
         "capacity": "spot_preferred",
         "environment": {
@@ -115,12 +115,13 @@
           }
         },
         "timeout_seconds": 3600,
-        "cancel_grace_seconds": 30,
+        "cancel_grace_seconds": 10,
         "retry": {
           "infrastructure_loss": 2,
           "command_failure": 0,
           "backoff_seconds": 10
         },
+        "external_effects": false,
         "allow_failure": false,
         "checkpoint": null,
         "result_cache": false,
@@ -150,8 +151,8 @@
           "os": "linux",
           "arch": "x86_64",
           "cpus": 4,
-          "memory_bytes": 17179869184,
-          "disk_bytes": 42949672960
+          "memory_bytes": 8589934592,
+          "disk_bytes": 12884901888
         },
         "capacity": "spot_preferred",
         "environment": {
@@ -195,12 +196,13 @@
         ],
         "outputs": {},
         "timeout_seconds": 3600,
-        "cancel_grace_seconds": 30,
+        "cancel_grace_seconds": 10,
         "retry": {
           "infrastructure_loss": 2,
           "command_failure": 0,
           "backoff_seconds": 10
         },
+        "external_effects": false,
         "allow_failure": false,
         "checkpoint": null,
         "result_cache": false,
@@ -230,8 +232,8 @@
           "os": "linux",
           "arch": "aarch64",
           "cpus": 4,
-          "memory_bytes": 17179869184,
-          "disk_bytes": 42949672960
+          "memory_bytes": 8589934592,
+          "disk_bytes": 12884901888
         },
         "capacity": "spot_preferred",
         "environment": {
@@ -275,12 +277,13 @@
         ],
         "outputs": {},
         "timeout_seconds": 3600,
-        "cancel_grace_seconds": 30,
+        "cancel_grace_seconds": 10,
         "retry": {
           "infrastructure_loss": 2,
           "command_failure": 0,
           "backoff_seconds": 10
         },
+        "external_effects": false,
         "allow_failure": false,
         "checkpoint": null,
         "result_cache": false,
@@ -310,8 +313,8 @@
           "os": "linux",
           "arch": "x86_64",
           "cpus": 4,
-          "memory_bytes": 17179869184,
-          "disk_bytes": 42949672960
+          "memory_bytes": 8589934592,
+          "disk_bytes": 12884901888
         },
         "capacity": "spot_preferred",
         "environment": {
@@ -350,12 +353,13 @@
           }
         },
         "timeout_seconds": 3600,
-        "cancel_grace_seconds": 30,
+        "cancel_grace_seconds": 10,
         "retry": {
           "infrastructure_loss": 2,
           "command_failure": 0,
           "backoff_seconds": 10
         },
+        "external_effects": false,
         "allow_failure": false,
         "checkpoint": null,
         "result_cache": false,
@@ -385,8 +389,8 @@
           "os": "any",
           "arch": "any",
           "cpus": 4,
-          "memory_bytes": 17179869184,
-          "disk_bytes": 42949672960
+          "memory_bytes": 8589934592,
+          "disk_bytes": 12884901888
         },
         "capacity": "spot_preferred",
         "environment": {
@@ -420,12 +424,13 @@
         ],
         "outputs": {},
         "timeout_seconds": 3600,
-        "cancel_grace_seconds": 30,
+        "cancel_grace_seconds": 10,
         "retry": {
           "infrastructure_loss": 2,
           "command_failure": 0,
           "backoff_seconds": 10
         },
+        "external_effects": false,
         "allow_failure": false,
         "checkpoint": null,
         "result_cache": false,

@@ -183,6 +183,12 @@ impl Check<'_> {
                 self.say(at, format!("cache '{id}' needs a path and a key file"));
             }
         }
+        if job.external_effects && job.result_cache {
+            self.say(at, "has external effects, so its result can't be cached");
+        }
+        if job.run_on == RunOn::Failure && job.dependencies().next().is_none() {
+            self.say(at, "runs on failure, but depends on no job that could fail");
+        }
         self.extensions(at, &job.extensions);
     }
 
@@ -202,6 +208,12 @@ impl Check<'_> {
                         None => self.say(at, format!("unknown job '{from}'")),
                         Some(j) if !j.outputs.contains_key(output) => {
                             self.say(at, format!("job '{from}' has no output '{output}'"));
+                        }
+                        Some(j) if j.allow_failure => {
+                            self.say(
+                                at,
+                                format!("job '{from}' may fail, and leave no '{output}' to take"),
+                            );
                         }
                         Some(_) => {}
                     }

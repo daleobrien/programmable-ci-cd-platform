@@ -72,11 +72,11 @@ Existing tools cover large parts of this plan. The last column is what this proj
 
 | Alternative | Already provides | What this project must do better |
 |---|---|---|
-| Dagger | Programmable, containerised pipelines, local execution and caching, including a Rust SDK | Native provider output, whole-machine jobs, placement across Spot and architectures |
+| Dagger | Programmable, containerised pipelines, local execution and caching. Its Rust SDK is experimental, and it advises against ephemeral engines | Native provider output, whole-machine jobs, macOS through GitHub, placement across Spot and architectures |
 | CodeBuild-hosted or third-party GitHub runners on AWS | Ephemeral AWS runners for existing workflows | Portable pipelines that are not tied to GitHub |
 | AWS Batch | Queues, job dependencies, Spot and retries | Per-job machine isolation, pipeline semantics, CI-grade logs and artefacts |
 
-The project goes ahead without a comparison trial, so the last column is a set of claims, not findings. The decision points at the end of R1 and R2 (section 17) test them against eCad, the first real workload (section 20).
+The project goes ahead without a comparison trial, so the last column is a set of claims, not findings. The [design reviews](docs/design-reviews.md) support the Dagger row from its documentation. The decision points at the end of R1 and R2 (section 17) test them against eCad, the first real workload (section 20).
 
 ### 2.4 Success measures
 
@@ -312,8 +312,12 @@ These rules define what a pipeline means on every backend. A backend that cannot
 | Workspace | Actions in a job run in order and share one workspace. Jobs share nothing except declared inputs and outputs. |
 | Failure | The first failing action fails the job. Later actions are skipped unless marked `always`. |
 | Dependants | A job runs only if all its dependencies succeed. Otherwise it is skipped, and the skip propagates. |
-| Failure handling | A job may opt into `on_failure` or `always`, for cleanup and notifications. |
-| Run result | A run fails if any job fails, unless that job is marked `allow_failure`. |
+| Failure handling | A `failure` job runs if anything it depends on failed, directly or not. An `always` job runs whatever happened, unless the run was cancelled. |
+| Allowed failure | A job marked `allow_failure` counts as successful to the run and its dependants, so none may take its outputs. |
+| Run result | A run fails if any other job fails. |
+| Outside effects | A job marked `external_effects` is never cached, and is left out of local runs unless asked for. |
+| Pull requests | The source is the merge result. The branch name is empty, so a fork's branch called `main` never passes for the real one. |
+| Overlapping runs | A waiting run keeps its place, unless the pipeline lets newer runs cancel older ones. |
 | Execution guarantee | Jobs run at least once, not exactly once. |
 | Command failure | Not retried unless the job declares a retry policy. |
 | Infrastructure loss | Retried by default within a limit. Jobs with side effects declare `OnInterruption::Fail`. |
@@ -500,9 +504,11 @@ The AWS backend should execute the IR directly rather than generate a GitHub wor
 
 It maps graph nodes to platform jobs, schedules eligible jobs, and uses the execution runtime described below.
 
-Source delivery is part of this contract. For a clean, pushed revision the control plane fetches the commit through the GitHub App and stores a source archive in S3. For local changes, `pipe submit` uploads an archive that honours `.gitignore`, and records the run as built from a dirty tree. Workers receive only the archive, never repository credentials. An archive has no `.git` folder, so commands get the commit through the run context; a source can set `keep_git` when a tool must read Git data, as eCad's eval does for its corpus.
+Source delivery is part of this contract. For a clean, pushed revision the control plane fetches the commit through the GitHub App and stores a source archive in S3. For local changes, `pipe submit` uploads an archive that honours `.gitignore`, and records the run as built from a dirty tree. Workers receive only the archive, never repository credentials. Unpacked files get the current time: with older times, Cargo could take a cached build of earlier code as up to date. An archive has no `.git` folder, so commands get the commit through the run context; a source can set `keep_git` when a tool must read Git data, as eCad's eval does for its corpus.
 
 ### 7.5 Capability model
+
+The first [capability matrix](docs/capability-matrix.md) covers GitHub and AWS, and sets the portability boundary. In short: a backend must refuse anything that would change a result, and may only warn about differences in speed, cost or retention.
 
 Each backend should publish a capability description.
 
@@ -561,7 +567,7 @@ Use CDK constructs to define reusable components. Keep infrastructure deployment
 3. The API authenticates the caller and validates the IR. It never evaluates pipeline source.
 4. The API creates run and job records in DynamoDB and sends a `run-changed` event to SQS.
 5. The scheduler loads the run, finds jobs whose dependencies are satisfied, and applies concurrency limits and priority.
-6. For each admitted job it conditionally moves the record from `pending` to `dispatched`, then starts one Step Functions execution named after the run and job ID.
+6. For each admitted job it conditionally moves the record from `pending` to `dispatched`, then starts one Step Functions execution, named with a hash of the run and job IDs because names are limited to 80 characters.
 7. The execution provisions a worker, waits for the result, and handles retries and cleanup.
 8. The execution writes the job's terminal state and sends another `run-changed` event.
 9. The scheduler repeats from step 5 until every job is terminal, then records the run result.
@@ -600,7 +606,7 @@ Every attempt passes through `TerminateWorker` before a retry or a final result,
 Design rules:
 
 - **One retry owner.** The job's execution owns every attempt. The scheduler and the agent never retry a job.
-- **Waiting.** Do not keep a Lambda invocation alive while a build runs. `Execute` uses a callback task token with a heartbeat timeout.
+- **Waiting.** Do not keep a Lambda invocation alive while a build runs. `Execute` uses a callback task token with a heartbeat timeout. Heartbeats do not extend the task's total timeout, so set that to the job's timeout plus an allowance for uploads.
 - **Tokens stay in the control plane.** The worker reports to the platform API, which looks up the token and calls Step Functions. Job code can therefore never obtain it.
 - **Cancellation.** Record the request in DynamoDB, then fail the callback with a `Cancelled` error so that the normal cleanup path runs. Do not use `StopExecution`, which skips the remaining states.
 - **Payloads.** State data is limited to 256 KiB. Pass S3 references, not IR, logs or results.
@@ -669,7 +675,7 @@ Job code may gain root on its machine, for example through Docker. Assume it can
 1. The instance launches without an instance profile.
 2. Before any job code runs, the agent sends its signed EC2 instance identity document to the API. The API checks it against the instance ID recorded at launch and returns a token for that one attempt. The exchange works once.
 3. The token allows only this attempt's calls: heartbeat, logs, input download, output upload and result.
-4. The API issues short-lived STS credentials restricted by session policy to the attempt's S3 prefix and log stream, and refreshes them on request. This avoids creating an IAM role per job.
+4. The API issues short-lived STS credentials restricted by session policy to the attempt's S3 prefix and log stream, and refreshes them on request. Sessions made this way last at most an hour. This avoids creating an IAM role per job.
 5. Declared secrets are fetched just before the action that needs them, passed by environment or file, and masked in logs. Masking is best effort, not a security control.
 6. The token is revoked when the attempt ends.
 
@@ -704,7 +710,7 @@ Implement:
 - Retry on alternate Spot capacity or On-Demand according to policy.
 - Idempotent handling of duplicate events.
 
-AWS normally gives two minutes' notice, and sometimes none, so correctness must rest on the heartbeat timeout rather than the notice.
+AWS normally gives two minutes' notice, and sometimes none, so correctness must rest on the heartbeat timeout rather than the notice. A rebalance recommendation can arrive earlier: use it to take a checkpoint, not to stop.
 
 Do not assume an interrupted job can resume exactly where it stopped. Initially, retry the job from its declared inputs, unless it declares `OnInterruption::Fail`. Jobs that must not be interrupted should also require On-Demand capacity.
 
@@ -793,7 +799,7 @@ Undeclared dependencies make cache correctness unreliable.
 
 **Granularity.** Actions in a job share a mutable workspace, so an earlier step can affect a later one without declaring it. The first cache therefore works on whole jobs: the key covers the job's full action list, and a hit skips the worker entirely. Caching individual actions waits until actions can run in isolated workspaces with enforced inputs.
 
-Dependency caches, such as the Cargo registry and `target/`, are a separate and simpler feature. They speed up a job but never replace its result, and they are likely to help eCad sooner.
+Dependency caches, such as the Cargo registry and `target/`, are a separate and simpler feature. They speed up a job but never replace its result, and a job must give the same result without them. They will help eCad first: none of its jobs is hermetic enough for result caching, since they use tools from the machine image and write into their sources.
 
 ### 11.2 Action cache key
 
@@ -804,11 +810,15 @@ action_key = hash(
     action_definition,
     input_content_digests,
     toolchain_digest,
+    timeout,
+    operator_salt,
     execution_environment_digest,
     declared_environment,
     relevant_platform_properties
 )
 ```
+
+The timeout is included so that a result from a long limit cannot hide that a shorter one is too short. Changing the salt abandons every existing entry, for use if the cache is ever poisoned.
 
 Do not include irrelevant machine details if they cannot affect the result. Conversely, include architecture, OS, toolchain and other properties that can affect output.
 
@@ -1070,7 +1080,12 @@ R3 and R4 both depend on R2 but not on each other. **Do R4 first unless another 
 
 **Progress**
 
-See the [findings](docs/phase-0-findings.md). Done: IR draft and versioning rules, representative pipelines, CI and eval baselines, and Linux tests on ARM64. Left: a web build baseline, a run on real x86-64 hardware, the capability matrix and the reviews above.
+Finished, except for two items that are not needed to start Phase 1. The results are in the [findings](docs/phase-0-findings.md), [capability matrix](docs/capability-matrix.md) and [design reviews](docs/design-reviews.md).
+
+- **Web build baseline.** It comes from the first run of eCad's `web` job on GitHub.
+- **Targets in section 2.4.** They need the owner's agreement.
+
+No separate x86-64 hardware test is planned. The generated workflow will run eCad on real x86-64 machines in Phase 3.
 
 **Exit criteria**
 
@@ -1119,6 +1134,7 @@ See the [findings](docs/phase-0-findings.md). Done: IR draft and versioning rule
 
 - Run eCad's macOS and platform-neutral jobs locally on a Mac.
 - Run jobs the host can satisfy in parallel, and report other jobs as skipped with a reason, such as Linux jobs on a Mac.
+- Leave out jobs with external effects unless asked for.
 - Fail when a job reads a file from another job that it did not declare as an input.
 - Correctly report success, failure and cancellation.
 
@@ -1190,6 +1206,7 @@ See the [findings](docs/phase-0-findings.md). Done: IR draft and versioning rule
 - Demonstrate cleanup after the agent is killed, the network is cut, and the state machine is stopped by hand.
 - Show that job code cannot read another job's data or reach control-plane credentials.
 - Measure startup time and cost against section 2.4.
+- Measure a cold eCad build. If it dominates job time, bring dependency caches forward from Phase 8.
 
 ### Phase 6 — Pipeline scheduler and orchestration
 
@@ -1355,6 +1372,8 @@ Potential later work:
 | Rust authoring feels slow or heavy | Measure evaluation time in Phase 1; cache the built pipeline binary |
 | Interrupted jobs repeat side effects | `OnInterruption::Fail` and On-Demand for publishing and deployment |
 | Untrusted run poisons the cache | Write access by trust level and digest verification |
+| Cold machines make Rust builds slow | Measure in Phase 5; dependency caches first in Phase 8, or earlier |
+| A cached build of old code is reused | Give unpacked sources the current time; test with caches empty and full |
 | Runaway cost | Timeouts, quotas, budget alert and three termination layers |
 | Infrastructure complexity grows too early | Validate compiler and local executor before full AWS deployment |
 | Provider differences undermine portability | Explicit capability negotiation and provider-specific escape hatches |
@@ -1401,7 +1420,7 @@ No single backend runs everything. GitHub runs `ecad-ci`, including macOS. Only 
 - **Comparable results.** Timings are only comparable on the same instance type, and floating-point differences between platforms can slightly change routed copper. Pin the eval's instance type, disable substitution, and record the type with the results.
 - **Quota.** eCad's docs give a 128-vCPU Spot quota in both Melbourne and Sydney. One 96-vCPU eval nearly fills a region, so comparisons need two regions, a larger quota or sequential runs.
 - **Long jobs.** The script allows 30 hours by default. Job timeouts, the instance lifetime timer and credential refresh must support that.
-- **Resume needs a fix first.** `ecad-eval --resume` stops with an error if the last line of its results was cut off, which a checkpoint taken during a write can cause. It should drop an incomplete last line.
+- **Resume survives a cut-off write.** `ecad-eval --resume` now removes an incomplete last line, so a checkpoint taken during a write is safe.
 - **Tools beyond Rust.** The web jobs need Python, Node and `wasm-bindgen`. The IR can name toolchain files but not these, so for now the machine image must have them.
 - **Proven behaviour to keep.** Carry over the script's price estimate and confirmation, shutdown timer, periodic result pulls and resume.
 

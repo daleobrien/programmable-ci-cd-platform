@@ -144,6 +144,7 @@
     },
     "Concurrency": {
       "additionalProperties": false,
+      "description": "Runs that mustn't overlap. One that has to wait keeps its place, unless\n`cancel_in_progress` lets a newer run replace it.",
       "properties": {
         "cancel_in_progress": {
           "type": "boolean"
@@ -228,21 +229,37 @@
       ]
     },
     "ConditionContext": {
-      "enum": [
-        "event",
-        "branch"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "event"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "branch",
+          "description": "As [`ContextValue::Branch`]: a pull request from a branch called\n`main` doesn't pass for `main`.",
+          "type": "string"
+        }
+      ]
     },
     "ContextValue": {
-      "enum": [
-        "run_id",
-        "job_id",
-        "attempt",
-        "commit",
-        "branch"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "run_id",
+            "job_id",
+            "attempt",
+            "commit"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "branch",
+          "description": "Empty for pull requests, tags and anything else that isn't a branch.",
+          "type": "string"
+        }
+      ]
     },
     "DependencyCache": {
       "additionalProperties": false,
@@ -345,7 +362,7 @@
           "type": "array"
         },
         "allow_failure": {
-          "description": "Whether the run can succeed if this job fails.",
+          "description": "Whether the run, and jobs that wait for this one, carry on as if it\nhad succeeded when it fails.",
           "type": "boolean"
         },
         "cancel_grace_seconds": {
@@ -390,6 +407,10 @@
             }
           },
           "type": "object"
+        },
+        "external_effects": {
+          "description": "Whether the job changes something outside the run, such as a website.\nLocal runs leave these jobs out unless asked.",
+          "type": "boolean"
         },
         "inputs": {
           "items": {
@@ -458,6 +479,7 @@
         "timeout_seconds",
         "cancel_grace_seconds",
         "retry",
+        "external_effects",
         "allow_failure",
         "checkpoint",
         "result_cache",
@@ -763,12 +785,23 @@
       "type": "object"
     },
     "RunOn": {
-      "enum": [
-        "success",
-        "failure",
-        "always"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "const": "success",
+          "description": "Everything before it succeeded.",
+          "type": "string"
+        },
+        {
+          "const": "failure",
+          "description": "Something before it failed. For a job that's any job it depends on,\ndirectly or not.",
+          "type": "string"
+        },
+        {
+          "const": "always",
+          "description": "Whatever happened before it, unless the run was cancelled.",
+          "type": "string"
+        }
+      ]
     },
     "Scalar": {
       "anyOf": [
@@ -802,7 +835,7 @@
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "The revision that started the run.",
+          "description": "The revision that started the run. For a pull request, that's its\nchanges merged into the branch it targets.",
           "properties": {
             "keep_git": {
               "description": "Whether jobs get the `.git` folder as well.",

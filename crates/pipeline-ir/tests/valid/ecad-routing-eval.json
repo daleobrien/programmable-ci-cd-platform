@@ -128,12 +128,13 @@
         }
       },
       "timeout_seconds": 108000,
-      "cancel_grace_seconds": 30,
+      "cancel_grace_seconds": 10,
       "retry": {
         "infrastructure_loss": 5,
         "command_failure": 0,
         "backoff_seconds": 30
       },
+      "external_effects": false,
       "allow_failure": false,
       "checkpoint": {
         "path": "ecad/evals/run",

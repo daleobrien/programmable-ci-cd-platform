@@ -79,7 +79,8 @@ pub enum Trigger {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Source {
-    /// The revision that started the run.
+    /// The revision that started the run. For a pull request, that's its
+    /// changes merged into the branch it targets.
     Triggering {
         /// Whether jobs get the `.git` folder as well.
         keep_git: bool,
@@ -99,6 +100,8 @@ pub struct Secret {
     pub description: String,
 }
 
+/// Runs that mustn't overlap. One that has to wait keeps its place, unless
+/// `cancel_in_progress` lets a newer run replace it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Concurrency {
@@ -134,7 +137,11 @@ pub struct Job {
     pub timeout_seconds: u64,
     pub cancel_grace_seconds: u64,
     pub retry: Retry,
-    /// Whether the run can succeed if this job fails.
+    /// Whether the job changes something outside the run, such as a website.
+    /// Local runs leave these jobs out unless asked.
+    pub external_effects: bool,
+    /// Whether the run, and jobs that wait for this one, carry on as if it
+    /// had succeeded when it fails.
     pub allow_failure: bool,
     #[serde(deserialize_with = "present")]
     pub checkpoint: Option<Checkpoint>,
@@ -189,8 +196,12 @@ pub enum Capacity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RunOn {
+    /// Everything before it succeeded.
     Success,
+    /// Something before it failed. For a job that's any job it depends on,
+    /// directly or not.
     Failure,
+    /// Whatever happened before it, unless the run was cancelled.
     Always,
 }
 
@@ -286,6 +297,7 @@ pub enum ContextValue {
     JobId,
     Attempt,
     Commit,
+    /// Empty for pull requests, tags and anything else that isn't a branch.
     Branch,
 }
 
@@ -319,6 +331,8 @@ pub enum Scalar {
 #[serde(rename_all = "snake_case")]
 pub enum ConditionContext {
     Event,
+    /// As [`ContextValue::Branch`]: a pull request from a branch called
+    /// `main` doesn't pass for `main`.
     Branch,
 }
 

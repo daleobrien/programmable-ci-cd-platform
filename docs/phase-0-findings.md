@@ -51,12 +51,14 @@ Five `core` runs saved in eCad's `evals/` folder, all on `c8g.24xlarge` (96 vCPU
 | In parallel, 5 runs | All passed | 8 to 10 of 15 failed each time |
 | One at a time, 3 runs | All passed | All passed |
 
-Rosetta is not real x86-64 hardware, so x86-64 is not confirmed until the tests run on an actual machine.
+With the second fix below, the `http` tests passed five times out of five in parallel under Rosetta. No separate test on x86-64 hardware is planned.
 
-## Changes eCad needs
+## Fixes made in eCad
 
-1. **`ecad-eval --resume` should drop an incomplete last line.** Confirmed: with the last line of `results.jsonl` cut short, it stops with "EOF while parsing a string". A checkpoint taken during a write can cause this. Resuming with no earlier results works, so a job can always pass `--resume`.
-2. **`read_response` should retry when a read is interrupted.** A small fix to the test helper.
+Both are in eCad commit `e176e21`. eCad's full `make check` was not run on it.
+
+1. **`ecad-eval --resume` removes an incomplete last line.** Before, it stopped with "EOF while parsing a string". A checkpoint taken during a write could cause that. Resuming with no earlier results already worked, so a job can always pass `--resume`.
+2. **`read_response` tries again when a read is interrupted.**
 
 ## The IR draft
 
@@ -68,14 +70,14 @@ Writing them changed the design:
 - **Sources can keep `.git`.** The eval reads its corpus's commit from Git.
 - **No substitution into scripts.** Values arrive through the environment only.
 
+The [capability matrix](capability-matrix.md) and [design reviews](design-reviews.md) then changed it again, mostly by defining what failure, cancellation and branch names mean.
+
 Known gap: a job cannot say it needs Node or Python. The publish job needs both.
 
-## Still to do in Phase 0
+## Left from Phase 0
 
-- Run the x86-64 tests on real hardware.
-- Get a baseline for the web build.
-- Write the GitHub and AWS capability matrix.
-- Finish the design reviews listed in the plan.
+- The web build baseline, from the first run of eCad's `web` job on GitHub.
+- Agreement on the targets in section 2.4 of the plan.
 
 ## Commands
 
