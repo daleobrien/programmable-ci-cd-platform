@@ -2,13 +2,16 @@
 
 use std::collections::BTreeMap;
 
-use pipeline_ir::Id;
+use aws_sdk_cloudwatchlogs::operation::get_log_events::GetLogEventsError;
+use pipeline_ir::{Id, Origin, Source};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
+use crate::files::{output_key, source_key};
 use crate::store::now;
-use crate::{Job, Platform, Result, Run, RunStatus, check, hash};
+use crate::worker::stream;
+use crate::{Job, JobStatus, Platform, Result, Run, RunStatus, aws, check, hash};
 
 /// More than this wouldn't fit beside the rest of a run.
 const MOST_PARAMETER_BYTES: usize = 100_000;
@@ -19,6 +22,8 @@ struct Request {
     route_key: String,
     #[serde(default)]
     path_parameters: BTreeMap<String, String>,
+    #[serde(default)]
+    query_string_parameters: BTreeMap<String, String>,
     #[serde(default)]
     body: String,
     #[serde(default)]
@@ -44,6 +49,12 @@ struct Caller {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Upload {
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Submission {
     /// The same key from the same caller is the same run, so that a request
     /// can safely be sent again.
@@ -54,6 +65,8 @@ struct Submission {
     commit: String,
     #[serde(default)]
     branch: String,
+    /// The SHA-256 of the triggering source's archive, already uploaded.
+    source: Option<String>,
     #[serde(default)]
     parameters: BTreeMap<String, String>,
 }
@@ -69,6 +82,16 @@ pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
                 None => (404, errors(["no such run"])),
             }
         }
+        "POST /sources" => match serde_json::from_str::<Upload>(&request.body) {
+            Ok(Upload { sha256 }) if is_hash(&sha256) => {
+                let key = source_key(&sha256);
+                (200, platform.link_to_write(key, Some(&sha256)).await?)
+            }
+            Ok(_) => (400, errors(["sha256: must be 64 digits"])),
+            Err(e) => (400, errors([e.to_string()])),
+        },
+        "GET /runs/{run}/jobs/{job}/logs" => logs(platform, &request).await?,
+        "GET /runs/{run}/jobs/{job}/outputs/{output}" => output(platform, &request).await?,
         "POST /pause" => {
             platform.pause(true).await?;
             println!("paused by {}", caller(&request));
@@ -90,6 +113,81 @@ pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
 
 fn caller(request: &Request) -> &str {
     &request.request_context.authorizer.iam.user_arn
+}
+
+fn is_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The run and job that an address names, if there are such.
+async fn named(platform: &Platform, request: &Request) -> Result<Option<(Run, Id, Job)>> {
+    let part = |name: &str| request.path_parameters.get(name).cloned();
+    let (run, job) = (
+        part("run").unwrap_or_default(),
+        part("job").unwrap_or_default(),
+    );
+    let found = platform.run(&run).await?;
+    let id = Id::try_from(job).ok();
+    Ok(found.zip(id).and_then(|((run, mut jobs), id)| {
+        let job = jobs.remove(&id)?;
+        Some((run, id, job))
+    }))
+}
+
+/// Some of what a job printed, and where to go on from. At the end, going on
+/// gives nothing until there is more.
+async fn logs(platform: &Platform, request: &Request) -> Result<(u16, Value)> {
+    let Some((run, id, job)) = named(platform, request).await? else {
+        return Ok((404, errors(["no such job"])));
+    };
+    let nothing = json!({ "lines": [], "next": null, "status": job.status });
+    if job.started.is_none() {
+        return Ok((200, nothing));
+    }
+    let get = platform.logs.get_log_events().start_from_head(true);
+    let got = get
+        .log_group_name(&platform.settings.job_logs)
+        .log_stream_name(stream(&run.id, &id))
+        .set_next_token(request.query_string_parameters.get("after").cloned())
+        .send()
+        .await;
+    let got = match got {
+        Ok(got) => got,
+        Err(e) => match e.as_service_error() {
+            Some(GetLogEventsError::ResourceNotFoundException(_)) => return Ok((200, nothing)),
+            Some(GetLogEventsError::InvalidParameterException(_)) => {
+                return Ok((400, errors(["after: isn't from an earlier answer"])));
+            }
+            _ => return Err(aws(e)),
+        },
+    };
+    let lines = got
+        .events()
+        .iter()
+        .map(|line| json!({ "time": line.timestamp(), "text": line.message() }));
+    let lines: Vec<Value> = lines.collect();
+    let next = got.next_forward_token();
+    Ok((
+        200,
+        json!({ "lines": lines, "next": next, "status": job.status }),
+    ))
+}
+
+async fn output(platform: &Platform, request: &Request) -> Result<(u16, Value)> {
+    let found = named(platform, request).await?;
+    let Some((run, id, _)) = found.filter(|(_, _, j)| j.status == JobStatus::Succeeded) else {
+        return Ok((404, errors(["no such job, or it hasn't succeeded"])));
+    };
+    let pipeline = platform.load_pipeline(&run.digest).await?;
+    let mut outputs = pipeline.jobs[&id].outputs.iter();
+    let name = request.path_parameters.get("output");
+    match outputs.find(|(id, _)| name.is_some_and(|n| n == id.as_str())) {
+        Some((name, output)) => {
+            let key = output_key(&run.id, &id, name, output)?;
+            Ok((200, platform.link_to_read(key).await?))
+        }
+        None => Ok((404, errors(["no such output"]))),
+    }
 }
 
 fn errors<T: Into<Value>>(all: impl IntoIterator<Item = T>) -> Value {
@@ -124,6 +222,19 @@ async fn submit(platform: &Platform, request: &Request) -> Result<(u16, Value)> 
     if given.map(|(k, v)| k.len() + v.len()).sum::<usize>() > MOST_PARAMETER_BYTES {
         wrong.push("parameters: are too long".into());
     }
+    let mut inputs = pipeline.jobs.values().flat_map(|job| &job.inputs);
+    let needs_source = inputs.any(|input| match &input.from {
+        Origin::Source(id) => matches!(pipeline.sources[id], Source::Triggering { .. }),
+        Origin::JobOutput(_) => false,
+    });
+    match &submission.source {
+        Some(hash) if !is_hash(hash) => wrong.push("source: must be 64 digits".into()),
+        Some(hash) if !platform.is_there(source_key(hash)).await? => {
+            wrong.push("source: hasn't been uploaded".into());
+        }
+        None if needs_source => wrong.push("source: is needed by this pipeline".into()),
+        _ => {}
+    }
     let problems = check(&pipeline, &platform.settings.limits);
     wrong.extend(problems.iter().map(|p| p.to_string()));
     let parameters = match pipeline.values(&submission.parameters) {
@@ -139,6 +250,7 @@ async fn submit(platform: &Platform, request: &Request) -> Result<(u16, Value)> 
 
     let caller = caller(request);
     let digest = pipeline_ir::digest(&pipeline);
+    let source = submission.source.unwrap_or_default();
     let run = Run {
         id: hash(&[caller, &submission.idempotency_key])[..32].into(),
         status: RunStatus::Active,
@@ -147,11 +259,13 @@ async fn submit(platform: &Platform, request: &Request) -> Result<(u16, Value)> 
             &digest,
             &submission.commit,
             &submission.branch,
+            &source,
             &serde_json::to_string(&parameters)?,
         ]),
         digest,
         commit: submission.commit,
         branch: submission.branch,
+        source,
         parameters,
         submitted_by: caller.into(),
         created: now(),
@@ -179,6 +293,11 @@ fn view(run: &Run, jobs: &BTreeMap<Id, Job>) -> Value {
         let job = json!({
             "status": job.status,
             "reason": job.reason.as_deref().filter(|why| !why.is_empty()),
+            "instance": job.instance,
+            "machine": job.machine,
+            "market": job.market,
+            "image": job.image,
+            "attempt": job.attempt,
             "dispatched": job.dispatched,
             "started": job.started,
             "ended": job.ended,

@@ -1,9 +1,13 @@
 //! What this platform can't do, found before a run is taken.
 
-use pipeline_ir::{Os, Pipeline, Problem};
+use pipeline_ir::{Environment, Os, Pipeline, Problem, Value};
 
-use crate::Limits;
+use crate::files::{KEPT_DAYS, kept_days};
 use crate::store::MOST_JOBS;
+use crate::{Limits, machines};
+
+/// Of each kind. Every one can cost as much as the first try.
+pub const MOST_RETRIES: u64 = 5;
 
 /// Everything that stops a checked pipeline from running here.
 pub fn check(pipeline: &Pipeline, limits: &Limits) -> Vec<Problem> {
@@ -27,9 +31,35 @@ pub fn check(pipeline: &Pipeline, limits: &Limits) -> Vec<Problem> {
             let why = "AWS runs only Linux jobs; run this one on a Mac or on GitHub";
             refuse(at(), why.into());
         }
-        if job.requires.cpus > limits.cpus {
-            let (needs, most) = (job.requires.cpus, limits.cpus);
-            refuse(at(), format!("needs {needs} CPUs; the limit is {most}"));
+        match machines::cpus(&job.requires) {
+            None => refuse(at(), "needs more than any machine here has".into()),
+            Some(cpus) if cpus > limits.cpus => {
+                let most = limits.cpus;
+                refuse(
+                    at(),
+                    format!("needs a machine with {cpus} CPUs; the limit is {most}"),
+                );
+            }
+            Some(_) => {}
+        }
+        if matches!(job.environment, Environment::Container { .. }) {
+            refuse(at(), "containers are not supported on AWS yet".into());
+        }
+        if job.retry.infrastructure_loss.max(job.retry.command_failure) > MOST_RETRIES {
+            let why = format!("may be retried at most {MOST_RETRIES} times for each reason");
+            refuse(at(), why);
+        }
+        let mut values = job.actions.iter().flat_map(|a| a.env.values());
+        if values.any(|v| matches!(v, Value::Secret(_))) {
+            refuse(at(), "secrets are not supported on AWS yet".into());
+        }
+        if job
+            .outputs
+            .values()
+            .any(|o| kept_days(o.retention_days).is_none())
+        {
+            let most = KEPT_DAYS[KEPT_DAYS.len() - 1];
+            refuse(at(), format!("AWS keeps outputs for at most {most} days"));
         }
         if job.timeout_seconds > limits.job_hours * 3600 {
             let minutes = job.timeout_seconds.div_ceil(60);

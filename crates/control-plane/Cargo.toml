@@ -7,10 +7,14 @@ publish.workspace = true
 
 [dependencies]
 aws-config = "1"
+aws-sdk-cloudwatchlogs = "1"
 aws-sdk-dynamodb = "1"
+aws-sdk-ec2 = "1"
 aws-sdk-s3 = "1"
 aws-sdk-sfn = "1"
 aws-sdk-sqs = "1"
+aws-smithy-types = "1"
+getrandom = "0.3"
 lambda_runtime = "1"
 pipeline-ir = { path = "../pipeline-ir" }
 serde = { version = "1", features = ["derive"] }

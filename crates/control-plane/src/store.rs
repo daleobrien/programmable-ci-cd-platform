@@ -6,7 +6,7 @@
 //! ```text
 //! pk          sk          
 //! RUN#<run>   RUN         status, what was asked for, jobs it has in use
-//! RUN#<run>   JOB#<job>   status, times, why
+//! RUN#<run>   JOB#<job>   status, times, why, its machine and secrets
 //! PLATFORM    PLATFORM    jobs and CPUs in use, paused
 //! ```
 //!
@@ -23,7 +23,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use pipeline_ir::{Ended, Id, Pipeline, Scalar};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Platform, Result, aws};
+use crate::{Error, Platform, Result, aws, machines};
 
 /// DynamoDB changes at most 100 items at once, and the run is one.
 pub const MOST_JOBS: usize = 99;
@@ -71,6 +71,8 @@ pub struct Run {
     pub request: String,
     pub commit: String,
     pub branch: String,
+    /// The SHA-256 of the archive of the triggering source, or nothing.
+    pub source: String,
     pub parameters: BTreeMap<Id, Scalar>,
     pub submitted_by: String,
     pub created: String,
@@ -80,7 +82,22 @@ pub struct Run {
 #[derive(Clone, Debug)]
 pub struct Job {
     pub status: JobStatus,
+    /// Those of the machine it gets, which may be more than it asked for.
     pub cpus: u64,
+    /// The instance, its type, and how it was bought.
+    pub instance: Option<String>,
+    pub machine: Option<String>,
+    pub market: Option<String>,
+    /// The AMI it was started from.
+    pub image: Option<String>,
+    /// From 1. The last, if there has been more than one.
+    pub attempt: Option<u64>,
+    /// Lets one machine take the job.
+    pub(crate) launch_secret: Option<String>,
+    /// How to tell its state machine that it's alive, or done.
+    pub(crate) task_token: Option<String>,
+    /// The hash of the token that its worker shows.
+    pub(crate) worker: Option<String>,
     /// Why it failed or was skipped.
     pub reason: Option<String>,
     /// Times, by what happened then.
@@ -147,6 +164,8 @@ fn read_run(id: &str, item: &Item) -> Result<Run> {
         request: need(item, "request")?,
         commit: need(item, "commit")?,
         branch: need(item, "branch")?,
+        // Runs from before there were sources don't have it.
+        source: get(item, "source").unwrap_or_default(),
         parameters: serde_json::from_str(&need(item, "parameters")?)?,
         submitted_by: need(item, "submitted_by")?,
         created: need(item, "created")?,
@@ -158,6 +177,14 @@ fn read_job(item: &Item) -> Result<Job> {
     Ok(Job {
         status: read_status(item)?,
         cpus: need(item, "cpus")?.parse()?,
+        instance: get(item, "instance"),
+        machine: get(item, "machine"),
+        market: get(item, "market"),
+        image: get(item, "image"),
+        attempt: get(item, "attempt").map(|n| n.parse()).transpose()?,
+        launch_secret: get(item, "launch_secret"),
+        task_token: get(item, "task_token"),
+        worker: get(item, "worker"),
         reason: get(item, "reason"),
         dispatched: get(item, "dispatched"),
         started: get(item, "started"),
@@ -238,6 +265,7 @@ impl Platform {
             ("request".into(), text(&run.request)),
             ("commit".into(), text(&run.commit)),
             ("branch".into(), text(&run.branch)),
+            ("source".into(), text(&run.source)),
             (
                 "parameters".into(),
                 text(serde_json::to_string(&run.parameters)?),
@@ -246,11 +274,12 @@ impl Platform {
             ("created".into(), text(&run.created)),
         ])];
         items.extend(pipeline.jobs.iter().map(|(id, job)| {
+            let cpus = machines::cpus(&job.requires).unwrap_or(job.requires.cpus);
             HashMap::from([
                 ("pk".to_string(), text(run_key(&run.id))),
                 ("sk".into(), text(job_key(id))),
                 ("status".into(), status(JobStatus::Pending)),
-                ("cpus".into(), number(job.requires.cpus)),
+                ("cpus".into(), number(cpus)),
             ])
         }));
         let mut writes = Vec::new();
@@ -387,16 +416,97 @@ impl Platform {
         Ok(self.change([change]).await?.is_empty())
     }
 
-    /// False if the job wasn't dispatched, or has started already.
-    pub(crate) async fn start(&self, run: &str, job: &Id) -> Result<bool> {
+    pub(crate) async fn job(&self, run: &str, job: &Id) -> Result<Option<Job>> {
+        let get = self.db.get_item().table_name(&self.settings.table);
+        let get = get
+            .key("pk", text(run_key(run)))
+            .key("sk", text(job_key(job)));
+        let got = get.consistent_read(true).send().await.map_err(aws)?;
+        got.item.as_ref().map(read_job).transpose()
+    }
+
+    /// Notes which state machine step is waiting for an attempt at a job.
+    /// Gives the attempt's launch secret, which lets one machine take the
+    /// job: the same one however often it's asked. Nothing if the job, or
+    /// that attempt, is over.
+    pub(crate) async fn await_worker(
+        &self,
+        run: &str,
+        job: &Id,
+        attempt: u64,
+        task_token: &str,
+        secret: &str,
+    ) -> Result<Option<Job>> {
+        let change = |update: &str, condition: &str| {
+            let condition = format!("#status IN (:dispatched, :running) AND {condition}");
+            Change::new(run_key(run), job_key(job), update, &condition)
+                .value(":dispatched", status(JobStatus::Dispatched))
+                .value(":running", status(JobStatus::Running))
+                .value(":attempt", number(attempt))
+                .value(":token", text(task_token))
+        };
+        // This puts an end to the last attempt's machine and token.
+        let new = change(
+            "SET #status = :dispatched, attempt = :attempt, task_token = :token, \
+             launch_secret = :secret REMOVE worker, instance, machine, market, image",
+            "(attribute_not_exists(attempt) OR attempt < :attempt)",
+        );
+        if !self
+            .change([new.value(":secret", text(secret))])
+            .await?
+            .is_empty()
+        {
+            let again = change("SET task_token = :token", "attempt = :attempt");
+            if !self.change([again]).await?.is_empty() {
+                return Ok(None);
+            }
+        }
+        self.job(run, job).await
+    }
+
+    pub(crate) async fn launched(
+        &self,
+        run: &str,
+        job: &Id,
+        instance: &str,
+        machine: &str,
+        market: &str,
+        image: &str,
+    ) -> Result<()> {
         let change = Change::new(
             run_key(run),
             job_key(job),
-            "SET #status = :running, started = :now",
-            "#status = :dispatched",
+            "SET instance = :instance, machine = :machine, market = :market, image = :image",
+            "attribute_exists(pk)",
+        )
+        .value(":instance", text(instance))
+        .value(":machine", text(machine))
+        .value(":market", text(market))
+        .value(":image", text(image));
+        self.change([change]).await.map(drop)
+    }
+
+    /// Gives a job to the worker that has its secret, and marks it as
+    /// running. The first worker to ask gets it for good, but may ask again
+    /// if it lost the answer.
+    pub(crate) async fn register(
+        &self,
+        run: &str,
+        job: &Id,
+        secret: &str,
+        worker: &str,
+    ) -> Result<bool> {
+        let change = Change::new(
+            run_key(run),
+            job_key(job),
+            "SET #status = :running, worker = :worker, started = if_not_exists(started, :now)",
+            "launch_secret = :secret AND ((#status = :dispatched AND attribute_not_exists(worker)) \
+             OR (#status = :running AND worker = :worker))",
         )
         .value(":dispatched", status(JobStatus::Dispatched))
         .value(":running", status(JobStatus::Running))
+        .value(":secret", text(secret))
+        .value(":worker", text(worker))
         .value(":now", text(now()));
         Ok(self.change([change]).await?.is_empty())
     }
@@ -415,7 +525,8 @@ impl Platform {
                 Change::new(
                     run_key(run),
                     job_key(job),
-                    "SET #status = :end, reason = :why, ended = :now",
+                    "SET #status = :end, reason = :why, ended = :now \
+                     REMOVE launch_secret, task_token, worker",
                     "#status IN (:dispatched, :running)",
                 )
                 .value(":dispatched", status(JobStatus::Dispatched))

@@ -1,27 +1,34 @@
 //! The AWS control plane.
 //!
-//! One program, deployed as four Lambda functions so that each has only the
-//! permissions it needs:
+//! One program, deployed as several Lambda functions so that each has only
+//! the permissions it needs:
 //!
 //! - **api** checks and stores runs, and says how they are going.
 //! - **scheduler** starts the jobs that are ready, when a message says that a
 //!   run has changed.
-//! - **recorder** writes down that a job started or ended. A job's state
-//!   machine calls it.
-//! - **waker** sends that message again for every active run, each minute, so
-//!   that a lost one delays a run rather than stopping it.
+//! - **launcher** starts a machine for a job, and terminates it afterwards.
+//! - **worker** is what the program on that machine talks to.
+//! - **recorder** writes down how a job ended. Its state machine calls it.
+//! - **waker** runs each minute. It sends the message again for every active
+//!   run, so that a lost one delays a run rather than stopping it, and
+//!   terminates machines whose jobs are over.
 //!
 //! DynamoDB holds the truth. Anything here may run twice, or stop half way
 //! and be run again, so every change states what must be true beforehand.
 
 mod api;
 mod check;
+mod files;
+mod launcher;
+mod machines;
 mod recorder;
 mod scheduler;
 mod store;
+mod worker;
 
 use aws_config::SdkConfig;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
+use aws_sdk_s3::config::RequestChecksumCalculation;
 use serde_json::{Value, json};
 
 pub use check::check;
@@ -51,6 +58,29 @@ pub struct Settings {
     /// The ARN of the state machine for a job. Only the scheduler has it.
     pub state_machine: String,
     pub limits: Limits,
+    /// The log group for what jobs print.
+    pub job_logs: String,
+    /// Only the launcher and the worker API have these.
+    pub machines: Option<Machines>,
+}
+
+/// What it takes to start a machine.
+#[derive(Clone, Debug)]
+pub struct Machines {
+    pub launch_template: String,
+    pub subnets: Vec<String>,
+    /// The API's address, for the machine to call.
+    pub url: String,
+    pub aarch64: Image,
+    pub x86_64: Image,
+}
+
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub ami: String,
+    /// Where the worker program is in the bucket. The name ends with its
+    /// SHA-256.
+    pub worker: String,
 }
 
 impl Settings {
@@ -60,7 +90,25 @@ impl Settings {
             let text = text(name)?;
             Ok(text.parse().map_err(|_| format!("{name} is '{text}'"))?)
         };
+        let image = |arch: &str| -> Result<Image> {
+            Ok(Image {
+                ami: text(&format!("PIPE_IMAGE_{arch}"))?,
+                worker: text(&format!("PIPE_WORKER_{arch}"))?,
+            })
+        };
+        let machines = match text("PIPE_LAUNCH_TEMPLATE") {
+            Err(_) => None,
+            Ok(launch_template) => Some(Machines {
+                launch_template,
+                subnets: text("PIPE_SUBNETS")?.split(',').map(String::from).collect(),
+                url: text("PIPE_URL")?,
+                aarch64: image("AARCH64")?,
+                x86_64: image("X86_64")?,
+            }),
+        };
         Ok(Self {
+            machines,
+            job_logs: text("PIPE_JOB_LOGS")?,
             table: text("PIPE_TABLE")?,
             bucket: text("PIPE_BUCKET")?,
             queue: text("PIPE_QUEUE")?,
@@ -78,6 +126,8 @@ impl Settings {
 pub struct Platform {
     settings: Settings,
     db: aws_sdk_dynamodb::Client,
+    ec2: aws_sdk_ec2::Client,
+    logs: aws_sdk_cloudwatchlogs::Client,
     s3: aws_sdk_s3::Client,
     sfn: aws_sdk_sfn::Client,
     sqs: aws_sdk_sqs::Client,
@@ -88,10 +138,15 @@ impl Platform {
         // A stand-in for AWS, in tests, has no host name for each bucket.
         let s3 = aws_sdk_s3::config::Builder::from(config)
             .force_path_style(config.endpoint_url().is_some())
+            // Otherwise a link to upload to would hold the checksum of
+            // nothing, and S3 would refuse the file.
+            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
             .build();
         Self {
             settings,
             db: aws_sdk_dynamodb::Client::new(config),
+            ec2: aws_sdk_ec2::Client::new(config),
+            logs: aws_sdk_cloudwatchlogs::Client::new(config),
             s3: aws_sdk_s3::Client::from_conf(s3),
             sfn: aws_sdk_sfn::Client::new(config),
             sqs: aws_sdk_sqs::Client::new(config),
@@ -103,6 +158,8 @@ impl Platform {
         match function {
             "api" => api::handle(self, event).await,
             "scheduler" => scheduler::handle(self, event).await,
+            "launcher" => launcher::handle(self, event).await,
+            "worker" => worker::handle(self, event).await,
             "recorder" => recorder::handle(self, event).await,
             "waker" => self.wake().await,
             _ => Err(format!("no function '{function}'").into()),
@@ -113,6 +170,7 @@ impl Platform {
         for run in self.active_runs().await? {
             self.run_changed(&run).await?;
         }
+        launcher::reap(self).await?;
         Ok(Value::Null)
     }
 
@@ -123,6 +181,19 @@ impl Platform {
         message.message_body(body).send().await.map_err(aws)?;
         Ok(())
     }
+}
+
+fn sha256(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(text);
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A new secret that nobody can guess.
+fn secret() -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// AWS's errors, on their own, say little more than "service error".

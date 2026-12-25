@@ -1,8 +1,8 @@
 //! Writes down what happened to a job.
 
 use pipeline_ir::Id;
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::{JobStatus, Platform, Result};
 
@@ -14,14 +14,30 @@ struct Subject {
 
 /// From a job's state machine.
 #[derive(Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-enum Event {
-    Started(Subject),
-    Finished {
-        #[serde(flatten)]
-        subject: Subject,
-        outcome: Outcome,
-    },
+struct Finished {
+    #[serde(flatten)]
+    subject: Subject,
+    outcome: Outcome,
+    tries: Tries,
+}
+
+/// How often a job has been tried. The state machine keeps it, and gives it
+/// back, so that asking twice about one attempt gets the same answer twice.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Tries {
+    /// The one that has just ended, from 1.
+    attempt: u64,
+    /// How many of them each allowance for retries has paid for.
+    lost: u64,
+    failed: u64,
+}
+
+impl Tries {
+    pub const FIRST: Self = Self {
+        attempt: 1,
+        lost: 0,
+        failed: 0,
+    };
 }
 
 #[derive(Deserialize)]
@@ -45,6 +61,8 @@ enum Outcome {
 enum End {
     Succeeded,
     Failed,
+    /// The machine is being taken away.
+    Lost,
 }
 
 /// From EventBridge, for a state machine that stopped without saying how its
@@ -63,41 +81,59 @@ pub async fn handle(platform: &Platform, mut event: Value) -> Result<Value> {
         finish(platform, subject, JobStatus::Failed, &why).await?;
         return Ok(Value::Null);
     }
-    match serde_json::from_value(event)? {
-        Event::Started(Subject { run, job }) => {
-            if !platform.start(&run, &job).await? {
-                // Step Functions tries again if an answer gets lost.
-                let status = status(platform, &run, &job).await?.0;
-                if status != JobStatus::Running {
-                    return Err(format!("job '{job}' can't start: it is {status:?}").into());
-                }
-            }
+    let Finished {
+        subject,
+        outcome,
+        mut tries,
+    } = serde_json::from_value(event)?;
+    let (end, why) = match outcome {
+        Outcome::Ended { status, reason } => (status, reason),
+        // It had its time, and would only take as long again.
+        Outcome::Broken { error, .. } if error == "States.Timeout" => {
+            let why = "it took too long, and didn't stop when it should have";
+            (End::Failed, why.into())
         }
-        Event::Finished { subject, outcome } => {
-            let (end, why) = match outcome {
-                Outcome::Ended { status, reason } => match status {
-                    End::Succeeded => (JobStatus::Succeeded, reason),
-                    End::Failed => (JobStatus::Failed, reason),
-                },
-                Outcome::Broken { error, cause } => {
-                    // Whole causes can be long, and are in the execution.
-                    let cause: String = cause.chars().take(500).collect();
-                    (
-                        JobStatus::Failed,
-                        format!("the platform failed: {error}: {cause}"),
-                    )
-                }
-            };
-            finish(platform, subject, end, &why).await?;
+        Outcome::Broken { error, cause } => (End::Lost, explain(&error, &cause)),
+    };
+    let Subject { run, job } = &subject;
+    let (found, jobs) = platform.run(run).await?.ok_or("no such run")?;
+    let over = jobs.get(job).is_none_or(|j| j.status.ended().is_some());
+    if !over && !matches!(end, End::Succeeded) {
+        let pipeline = platform.load_pipeline(&found.digest).await?;
+        let retry = &pipeline.jobs[job].retry;
+        let (used, allowed) = match end {
+            End::Lost => (&mut tries.lost, retry.infrastructure_loss),
+            _ => (&mut tries.failed, retry.command_failure),
+        };
+        if *used < allowed {
+            *used += 1;
+            tries.attempt += 1;
+            println!("{run} {job}: {why}; trying again");
+            return Ok(json!({ "again": true, "wait": retry.backoff_seconds, "tries": tries }));
         }
     }
-    Ok(Value::Null)
+    let end = match end {
+        End::Succeeded => JobStatus::Succeeded,
+        End::Failed | End::Lost => JobStatus::Failed,
+    };
+    finish(platform, subject, end, &why).await?;
+    Ok(json!({ "again": false }))
+}
+
+/// What went wrong with the platform, for whoever started the run.
+fn explain(error: &str, cause: &str) -> String {
+    match error {
+        "States.HeartbeatTimeout" => "its machine stopped answering, or never started".into(),
+        _ => {
+            // Whole causes can be long, and are in the execution.
+            let cause: String = cause.chars().take(500).collect();
+            format!("the platform failed: {error}: {cause}")
+        }
+    }
 }
 
 async fn status(platform: &Platform, run: &str, job: &Id) -> Result<(JobStatus, u64)> {
-    let found = platform.run(run).await?;
-    let job = found.as_ref().and_then(|(_, jobs)| jobs.get(job));
-    let job = job.ok_or("no such job")?;
+    let job = platform.job(run, job).await?.ok_or("no such job")?;
     Ok((job.status, job.cpus))
 }
 

@@ -7,6 +7,8 @@ use pipeline_ir::{Ended, Id, Next, Start};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::launcher::SPARE_SECONDS;
+use crate::recorder::Tries;
 use crate::store::Admission;
 use crate::{Job, JobStatus, Platform, Result, RunStatus, aws, hash};
 
@@ -94,7 +96,8 @@ async fn advance(platform: &Platform, id: &str) -> Result<()> {
         .iter()
         .filter(|(_, j)| j.status == JobStatus::Dispatched)
     {
-        execute(platform, id, name).await?;
+        let seconds = pipeline.jobs[name].timeout_seconds;
+        execute(platform, id, name, seconds).await?;
     }
 
     let ended = ended(&jobs);
@@ -114,12 +117,15 @@ async fn advance(platform: &Platform, id: &str) -> Result<()> {
 
 /// Starts a job's state machine, unless it has been already. Its name comes
 /// from the job, and Step Functions won't use one twice.
-async fn execute(platform: &Platform, run: &str, job: &Id) -> Result<()> {
+async fn execute(platform: &Platform, run: &str, job: &Id, seconds: u64) -> Result<()> {
+    // The job's own limit comes first, unless its machine is in trouble.
+    let timeout = seconds + SPARE_SECONDS;
+    let input = json!({ "run": run, "job": job, "timeout": timeout, "tries": Tries::FIRST });
     let start = platform.sfn.start_execution();
     let started = start
         .state_machine_arn(&platform.settings.state_machine)
         .name(hash(&[run, job.as_str()]))
-        .input(json!({ "run": run, "job": job }).to_string())
+        .input(input.to_string())
         .send()
         .await;
     match started {

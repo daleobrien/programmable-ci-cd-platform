@@ -17,7 +17,7 @@ use aws_sdk_dynamodb::types::{
     AttributeDefinition, BillingMode, GlobalSecondaryIndex, KeySchemaElement, KeyType, Projection,
     ProjectionType, ScalarAttributeType,
 };
-use control_plane::{Limits, Platform, Settings};
+use control_plane::{Image, Limits, Machines, Platform, Settings};
 use pipeline_api::*;
 use serde_json::{Value, json};
 
@@ -94,7 +94,39 @@ async fn aws(limits: Limits) -> Aws {
         .await
         .unwrap();
 
+    // A new network and image for each test, so that none sees another's
+    // machines.
+    let ec2 = aws_sdk_ec2::Client::new(&config);
+    let vpc = ec2.create_vpc().cidr_block("10.0.0.0/16").send().await;
+    let vpc = vpc.unwrap().vpc.unwrap().vpc_id.unwrap();
+    let subnet = ec2.create_subnet().vpc_id(vpc).cidr_block("10.0.0.0/20");
+    let subnet = subnet.send().await.unwrap().subnet.unwrap();
+    let data = aws_sdk_ec2::types::RequestLaunchTemplateData::builder();
+    let data = data.ebs_optimized(true).build();
+    let template = ec2.create_launch_template().launch_template_name(&name);
+    let template = template.launch_template_data(data).send().await.unwrap();
+    let ami = ec2.register_image().name(&name).send().await.unwrap();
+    let image = Image {
+        ami: ami.image_id.unwrap(),
+        worker: format!("workers/arm-{}", "a".repeat(64)),
+    };
+    let logs = aws_sdk_cloudwatchlogs::Client::new(&config);
+    let group = logs.create_log_group().log_group_name(&name);
+    group.send().await.unwrap();
+
     let settings = Settings {
+        job_logs: name.clone(),
+        machines: Some(Machines {
+            launch_template: template
+                .launch_template
+                .unwrap()
+                .launch_template_id
+                .unwrap(),
+            subnets: vec![subnet.subnet_id.unwrap()],
+            url: "https://api.test".into(),
+            x86_64: image.clone(),
+            aarch64: image,
+        }),
         table: name.clone(),
         bucket: name,
         queue: queue.queue_url.unwrap(),
@@ -148,8 +180,22 @@ impl Aws {
         self.platform.handle("scheduler", event).await.unwrap();
     }
 
-    async fn started(&self, run: &str, job: &str) -> Result<Value, control_plane::Error> {
-        let event = json!({ "event": "started", "run": run, "job": job });
+    async fn launch(&self, run: &str, job: &str, n: u64) -> Result<Value, control_plane::Error> {
+        let event = json!({
+            "event": "launch", "run": run, "job": job, "attempt": n, "task_token": "token",
+        });
+        self.platform.handle("launcher", event).await
+    }
+
+    /// Has a job's state machine say how an attempt ended.
+    async fn ended(
+        &self,
+        run: &str,
+        job: &str,
+        outcome: Value,
+        tries: Value,
+    ) -> Result<Value, control_plane::Error> {
+        let event = json!({ "run": run, "job": job, "outcome": outcome, "tries": tries });
         self.platform.handle("recorder", event).await
     }
 
@@ -160,8 +206,46 @@ impl Aws {
         status: &str,
     ) -> Result<Value, control_plane::Error> {
         let outcome = json!({ "status": status, "reason": "" });
-        let event = json!({ "event": "finished", "run": run, "job": job, "outcome": outcome });
-        self.platform.handle("recorder", event).await
+        self.ended(run, job, outcome, first()).await
+    }
+
+    async fn worker(&self, route: &str, pass: &str, body: Value) -> (u64, Value) {
+        let event = json!({
+            "routeKey": route,
+            "headers": { "authorization": format!("Bearer {pass}") },
+            "body": body.to_string(),
+        });
+        let answer = self.platform.handle("worker", event).await.unwrap();
+        let body = serde_json::from_str(answer["body"].as_str().unwrap()).unwrap();
+        (answer["statusCode"].as_u64().unwrap(), body)
+    }
+
+    fn ec2(&self) -> aws_sdk_ec2::Client {
+        aws_sdk_ec2::Client::new(&self.config)
+    }
+
+    /// Our machines that haven't been terminated, each with its script.
+    async fn machines(&self) -> Vec<(String, String)> {
+        let alive = aws_sdk_ec2::types::Filter::builder()
+            .name("instance-state-name")
+            .values("running");
+        let ours = aws_sdk_ec2::types::Filter::builder()
+            .name("image-id")
+            .values(&self.settings.machines.as_ref().unwrap().aarch64.ami);
+        let ec2 = self.ec2();
+        let describe = ec2.describe_instances();
+        let found = describe.filters(alive.build()).filters(ours.build());
+        let found = found.send().await.unwrap();
+        let mut machines = Vec::new();
+        for instance in found.reservations().iter().flat_map(|r| r.instances()) {
+            let id = instance.instance_id().unwrap();
+            let get = ec2.describe_instance_attribute().instance_id(id);
+            let get = get.attribute(aws_sdk_ec2::types::InstanceAttributeName::UserData);
+            let data = get.send().await.unwrap().user_data.unwrap().value.unwrap();
+            let script = aws_smithy_types::base64::decode(data).unwrap();
+            machines.push((id.to_string(), String::from_utf8(script).unwrap()));
+        }
+        machines
     }
 
     async fn run(&self, run: &str) -> Value {
@@ -227,6 +311,16 @@ impl Aws {
     }
 }
 
+fn first() -> Value {
+    json!({ "attempt": 1, "lost": 0, "failed": 0 })
+}
+
+/// What a machine's script would show to take its job.
+fn pass(script: &str) -> &str {
+    let start = script.split("Bearer ").nth(1).unwrap();
+    start.split('\'').next().unwrap()
+}
+
 fn request(key: &str, pipeline: &Value) -> String {
     let commit = "0123456789abcdef0123456789abcdef01234567";
     json!({
@@ -266,20 +360,16 @@ async fn a_run_goes_from_start_to_end() {
         "alarm=pending build=dispatched elsewhere=skipped lint=pending publish=pending test=pending"
     );
     assert_eq!(aws.executions().await, ["build"]);
-    aws.started(run, "build").await.unwrap();
     aws.finished(run, "build", "succeeded").await.unwrap();
     assert_eq!(aws.messages().await, BTreeSet::from([run.clone()]));
 
     aws.schedule(run).await;
     assert_eq!(aws.executions().await, ["build", "lint", "test"]);
-    aws.started(run, "test").await.unwrap();
     aws.finished(run, "test", "failed").await.unwrap();
-    aws.started(run, "lint").await.unwrap();
     aws.finished(run, "lint", "succeeded").await.unwrap();
 
     aws.schedule(run).await;
     assert_eq!(aws.run(run).await["status"], "active");
-    aws.started(run, "alarm").await.unwrap();
     aws.finished(run, "alarm", "succeeded").await.unwrap();
     aws.schedule(run).await;
     assert_eq!(
@@ -339,16 +429,13 @@ async fn doing_anything_twice_changes_nothing() {
     }
     assert_eq!(aws.executions().await, ["first"]);
     assert_eq!(aws.in_use().await.0, "1");
-    for _ in 0..2 {
-        aws.started(run, "first").await.unwrap();
-    }
     for _ in 0..3 {
         aws.finished(run, "first", "succeeded").await.unwrap();
     }
     assert_eq!(aws.in_use().await, ("0".into(), "0".into()));
     // The first account stands, and a job that ended can't start.
     aws.finished(run, "first", "failed").await.unwrap();
-    aws.started(run, "first").await.unwrap_err();
+    aws.launch(run, "first", 1).await.unwrap_err();
     // One that was never let in can't end.
     aws.finished(run, "second", "succeeded").await.unwrap_err();
     assert_eq!(aws.statuses(run).await, "first=succeeded second=pending");
@@ -441,11 +528,8 @@ async fn a_job_the_platform_loses_has_failed() {
         )
         .await;
     aws.schedule(run).await;
-    let broken = json!({
-        "event": "finished", "run": run, "job": "broken",
-        "outcome": { "Error": "States.Timeout", "Cause": "it took too long" },
-    });
-    aws.platform.handle("recorder", broken).await.unwrap();
+    let broken = json!({ "Error": "States.Timeout", "Cause": "" });
+    aws.ended(run, "broken", broken, first()).await.unwrap();
     let input = json!({ "run": run, "job": "stopped" }).to_string();
     let stopped = json!({
         "source": "aws.states",
@@ -458,7 +542,7 @@ async fn a_job_the_platform_loses_has_failed() {
     assert_eq!(ended["status"], "failed");
     assert_eq!(
         ended["jobs"]["broken"]["reason"],
-        "the platform failed: States.Timeout: it took too long"
+        "it took too long, and didn't stop when it should have"
     );
     assert_eq!(
         ended["jobs"]["stopped"]["reason"],
@@ -486,7 +570,7 @@ async fn a_bad_request_is_refused_with_every_reason() {
             "idempotency_key: must have 1 to 128 characters",
             "concurrency: not supported on AWS yet",
             "jobs.mac: AWS runs only Linux jobs; run this one on a Mac or on GitHub",
-            "jobs.mac: needs 20 CPUs; the limit is 16",
+            "jobs.mac: needs a machine with 48 CPUs; the limit is 16",
             "jobs.mac: may take 1860 minutes; the limit is 30 hours",
             "parameter 'who' has no default, so it must be given",
         ])
@@ -496,4 +580,222 @@ async fn a_bad_request_is_refused_with_every_reason() {
     }
     let missing = aws.call("GET /runs/{run}", "none", String::new()).await;
     assert_eq!(missing.0, 404);
+}
+
+#[tokio::test]
+#[ignore = "needs a stand-in for AWS"]
+async fn only_its_machine_can_take_a_job() {
+    let aws = aws(LIMITS).await;
+    let one = pipeline(|p| {
+        p.on_request();
+        let make = job(p, "make");
+        make.file("page", "page.txt").keep_days(20);
+        job(p, "take").input(&make.file("other", "other.txt"), "x");
+        job(p, "apart");
+    });
+    let run = &aws.submit("1", &one).await;
+    aws.schedule(run).await;
+    // However often it's asked for, there is one machine.
+    for _ in 0..2 {
+        aws.launch(run, "make", 1).await.unwrap();
+    }
+    aws.launch(run, "apart", 1).await.unwrap();
+    let machines = aws.machines().await;
+    assert_eq!(machines.len(), 2);
+    let make = format!("Bearer {run}.make.");
+    let (id, script) = machines.iter().find(|(_, s)| s.contains(&make)).unwrap();
+    assert_eq!(aws.run(run).await["jobs"]["make"]["instance"], **id);
+    let launch = pass(script);
+
+    // Its secret gets the program, and then the job, once.
+    let (status, link) = aws.worker("GET /worker/program", launch, json!({})).await;
+    assert_eq!(status, 307);
+    assert!(link["url"].as_str().unwrap().contains("/workers/arm-aaa"));
+    let taken = |token: &str| {
+        use sha2::Digest as _;
+        let hash = sha2::Sha256::digest(token);
+        let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        json!({ "worker": hash })
+    };
+    let register = "POST /worker/register";
+    let wrong = format!("{run}.make.{}", "0".repeat(64));
+    assert_eq!(aws.worker(register, &wrong, taken("mine")).await.0, 403);
+    let other = launch.replace(".make.", ".apart.");
+    assert_eq!(aws.worker(register, &other, taken("mine")).await.0, 403);
+    for _ in 0..2 {
+        let (status, body) = aws.worker(register, launch, taken("mine")).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["attempt"], 1);
+        assert_eq!(body["branch"], "main");
+    }
+    assert_eq!(aws.worker(register, launch, taken("theirs")).await.0, 403);
+    assert_eq!(
+        aws.worker("GET /worker/program", launch, json!({})).await.0,
+        403
+    );
+    let statuses = aws.statuses(run).await;
+    assert_eq!(statuses, "apart=dispatched make=running take=pending");
+
+    // What it made up is good for its own things only.
+    let mine = &format!("{run}.make.mine");
+    let link = "POST /worker/link";
+    assert_eq!(
+        aws.worker(link, launch, json!({ "write": "page" })).await.0,
+        403
+    );
+    let as_other = mine.replace(".make.", ".apart.");
+    assert_eq!(
+        aws.worker(link, &as_other, json!({ "write": "page" }))
+            .await
+            .0,
+        403
+    );
+    let (status, page) = aws.worker(link, mine, json!({ "write": "page" })).await;
+    assert_eq!(status, 200);
+    let url = page["url"].as_str().unwrap();
+    // Kept at least as long as it asked.
+    assert!(
+        url.contains(&format!("/outputs/30/{run}/make/page.tar.gz")),
+        "{url}"
+    );
+    for wrong in [
+        json!({ "write": "nothing" }),
+        json!({ "read": { "job_output": { "job": "make", "output": "page" } } }),
+        json!({ "read": { "source": "code" } }),
+    ] {
+        assert_eq!(aws.worker(link, mine, wrong).await.0, 403);
+    }
+
+    let lines =
+        json!({ "lines": [{ "time": now(), "text": "hello" }, { "time": now(), "text": "" }] });
+    assert_eq!(aws.worker("POST /worker/logs", mine, lines).await.0, 200);
+    let logs = |job: &str| {
+        json!({
+            "routeKey": "GET /runs/{run}/jobs/{job}/logs",
+            "pathParameters": { "run": run, "job": job },
+            "requestContext": { "authorizer": { "iam": { "userArn": "a" } } },
+        })
+    };
+    let answer = aws.platform.handle("api", logs("make")).await.unwrap();
+    let body: Value = serde_json::from_str(answer["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["lines"][0]["text"], "hello", "{body}");
+    let answer = aws.platform.handle("api", logs("apart")).await.unwrap();
+    assert!(answer["body"].as_str().unwrap().contains("\"lines\":[]"));
+
+    // And only until the job is over.
+    aws.finished(run, "make", "succeeded").await.unwrap();
+    assert_eq!(
+        aws.worker(link, mine, json!({ "write": "page" })).await.0,
+        403
+    );
+    assert_eq!(aws.worker(register, launch, taken("mine")).await.0, 403);
+    for wrong in ["", "a", "a.b.c", "..", "a.B c.d"] {
+        let (status, _) = aws.worker(link, wrong, json!({})).await;
+        assert!(status == 401 || status == 403);
+    }
+}
+
+fn now() -> u128 {
+    let since = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+    since.as_millis()
+}
+
+#[tokio::test]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_lost_machine_is_replaced_as_often_as_allowed() {
+    let aws = aws(LIMITS).await;
+    let one = pipeline(|p| {
+        p.on_request();
+        let job = job(p, "job");
+        job.retry_lost_machine(1).retry_failure(1);
+    });
+    let run = &aws.submit("1", &one).await;
+    aws.schedule(run).await;
+    aws.launch(run, "job", 1).await.unwrap();
+    let (_, old) = aws.machines().await.remove(0);
+    let lost = || json!({ "Error": "States.HeartbeatTimeout", "Cause": "" });
+    let terminate = || json!({ "event": "terminate", "run": run, "job": "job" });
+    aws.platform.handle("launcher", terminate()).await.unwrap();
+    assert!(aws.machines().await.is_empty());
+
+    // Asking twice doesn't use up two.
+    let next = aws.ended(run, "job", lost(), first()).await.unwrap();
+    assert_eq!(next, aws.ended(run, "job", lost(), first()).await.unwrap());
+    let tries = json!({ "attempt": 2, "lost": 1, "failed": 0 });
+    assert_eq!(next, json!({ "again": true, "wait": 10, "tries": tries }));
+    aws.launch(run, "job", 2).await.unwrap();
+    // The first attempt can't come back.
+    aws.launch(run, "job", 1).await.unwrap_err();
+    let (_, new) = aws.machines().await.remove(0);
+    let register = |script: &str| {
+        let pass = pass(script).to_string();
+        let aws = &aws;
+        async move {
+            let body = json!({ "worker": "x" });
+            aws.worker("POST /worker/register", &pass, body).await.0
+        }
+    };
+    assert_eq!(register(&old).await, 403);
+    assert_eq!(register(&new).await, 200);
+
+    // Failing has an allowance of its own.
+    let failed = json!({ "status": "failed", "reason": "'a' exited with 1" });
+    let next = aws.ended(run, "job", failed, tries).await.unwrap();
+    let tries = json!({ "attempt": 3, "lost": 1, "failed": 1 });
+    assert_eq!(next["tries"], tries);
+    assert_eq!(aws.in_use().await.0, "1");
+    let last = aws.ended(run, "job", lost(), tries).await.unwrap();
+    assert_eq!(last, json!({ "again": false }));
+    let ended = aws.run(run).await;
+    assert_eq!(ended["jobs"]["job"]["status"], "failed");
+    let why = "its machine stopped answering, or never started";
+    assert_eq!(ended["jobs"]["job"]["reason"], why);
+
+    // Nobody terminated the last machine, so the waker does.
+    assert_eq!(aws.machines().await.len(), 1);
+    aws.platform.handle("waker", json!({})).await.unwrap();
+    assert!(aws.machines().await.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_source_has_to_be_uploaded_first() {
+    let aws = aws(LIMITS).await;
+    let one = pipeline(|p| {
+        p.on_request();
+        let code = p.source("code");
+        job(p, "job").input(&code, "code");
+    });
+    let submit = |source: Option<&str>| {
+        let mut body: Value = serde_json::from_str(&request("1", &one)).unwrap();
+        body["source"] = json!(source);
+        aws.call("POST /runs", "", body.to_string())
+    };
+    let hash = "b".repeat(64);
+    let (status, body) = submit(None).await;
+    assert_eq!(
+        (status, &body["errors"][0]),
+        (400, &json!("source: is needed by this pipeline"))
+    );
+    let (status, body) = submit(Some(&hash)).await;
+    assert_eq!(
+        (status, &body["errors"][0]),
+        (400, &json!("source: hasn't been uploaded"))
+    );
+    assert_eq!(submit(Some("../x")).await.0, 400);
+
+    let upload = |hash: &str| aws.call("POST /sources", "", json!({ "sha256": hash }).to_string());
+    assert_eq!(upload("../x").await.0, 400);
+    let (status, link) = upload(&hash).await;
+    assert_eq!(status, 200);
+    // S3 checks that the file is the one that was named.
+    let sent = link.to_string().to_lowercase();
+    assert!(sent.contains("x-amz-checksum-sha256"), "{link}");
+    let s3 = aws_sdk_s3::config::Builder::from(&aws.config).force_path_style(true);
+    let put = aws_sdk_s3::Client::from_conf(s3.build()).put_object();
+    let put = put
+        .bucket(&aws.settings.bucket)
+        .key(format!("sources/{hash}.tar.gz"));
+    put.send().await.unwrap();
+    assert_eq!(submit(Some(&hash)).await.0, 201);
 }
