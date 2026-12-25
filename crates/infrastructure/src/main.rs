@@ -117,8 +117,7 @@ impl Settings {
         }
         let alert_email = text(&asked.alert_email, "alert_email")?;
         // AWS would refuse it too, but only once it had been saved.
-        let parts = alert_email.split_once('@');
-        if !parts.is_some_and(|(name, domain)| !name.is_empty() && domain.contains('.')) {
+        if !is_email(&alert_email) {
             return Err(format!(
                 "'{alert_email}' isn't an email address; give one with --alert-email"
             ));
@@ -144,6 +143,11 @@ impl Settings {
         })
         .to_string()
     }
+}
+
+fn is_email(text: &str) -> bool {
+    let parts = text.split_once('@');
+    parts.is_some_and(|(name, domain)| !name.is_empty() && domain.contains('.'))
 }
 
 fn number(asked: Option<u64>, saved: &Value, key: &str) -> Option<u64> {
@@ -275,10 +279,32 @@ fn saved(region: &str) -> Result<Value> {
     }
 }
 
+/// The email that alarms go to now, if there are any alarms yet.
+fn email_in_use(region: &str) -> Result<Option<String>> {
+    if !exists(region, "control")? {
+        return Ok(None);
+    }
+    let query = "Stacks[0].Parameters[?ParameterKey=='AlertEmail'].ParameterValue | [0]";
+    let name = stack("control");
+    let describe = ["cloudformation", "describe-stacks", "--stack-name", &name];
+    let email = aws(region, &[&describe[..], &["--query", query]].concat())?;
+    Ok(Some(email).filter(|e| is_email(e)))
+}
+
 fn install(place: &Place, asked: &SettingOptions) -> Result<()> {
     check_account(place)?;
     let region = &place.region;
-    let settings = Settings::new(asked, &saved(region)?)?;
+    let mut saved = saved(region)?;
+    // An early install could save a mistyped one. Saving the right one again
+    // mends that.
+    let mistyped = saved["alert_email"].as_str().is_some_and(|e| !is_email(e));
+    if asked.alert_email.is_none()
+        && mistyped
+        && let Some(email) = email_in_use(region)?
+    {
+        saved["alert_email"] = json!(email);
+    }
+    let settings = Settings::new(asked, &saved)?;
     let folder = target()?.join("pipe-aws");
     // Built first, so that nothing has been made if they don't build.
     build(&folder)?;

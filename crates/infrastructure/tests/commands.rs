@@ -303,6 +303,24 @@ fn installing_makes_the_deployer_first_and_keeps_other_settings() {
     assert_eq!(settings["alert_email"], "saved@example.com");
 }
 
+#[test]
+#[ignore = "builds the programs, which is slow the first time"]
+fn installing_again_mends_a_mistyped_email_from_the_stack_that_uses_it() {
+    let does = WORKING.replace("saved@example.com", "pipe").replace(
+        "    *OutputKey*Url*)",
+        "    *pipe-control*ParameterKey*AlertEmail*) echo used@example.com;;\n    *OutputKey*Url*)",
+    );
+    let (worked, error, log) = Fake::new("mend", &does).run(&["install"]);
+    assert!(worked, "{error}");
+    let given = |line: &&String| line.contains("AlertEmail=used@example.com");
+    assert_eq!(log.iter().filter(given).count(), 2, "{log:#?}");
+    let deployer = "cloudformation deploy --stack-name pipe-deployer";
+    let line = log.iter().find(|l| l.starts_with(deployer)).unwrap();
+    let file = line.split("--template-file ").nth(1).unwrap();
+    let template = fs::read_to_string(file.split(' ').next().unwrap()).unwrap();
+    assert!(template.contains("used@example.com"));
+}
+
 /// Runs install.sh with a stand-in for everything it uses. Gives whether it
 /// worked, what it said, and every command.
 fn install_script(name: &str, installed: bool, arguments: &[&str]) -> (bool, String, String) {
