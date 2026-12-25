@@ -82,7 +82,7 @@ Providers quote sizes loosely. A "16 GB" machine has less than 16 GiB available,
 |---|---|---|
 | `ecad-ci` | Compiles, with warnings for retries | Refused for `mac-app`; the other jobs can be selected |
 | `ecad-publish-web` | Compiles, with warnings for retries | Can run |
-| `ecad-routing-eval` | Refused: CPUs, memory, disk and timeout | Can run |
+| `ecad-routing-eval`, `ecad-routing-eval-small` | Refused: CPUs, memory, disk and timeout | Can run |
 
 The GitHub column is the compiler's own output, in [`examples/ecad/.github/workflows`](../examples/ecad/.github/workflows). The workflows have not run on GitHub yet. The AWS column is a reading of the matrix.
 

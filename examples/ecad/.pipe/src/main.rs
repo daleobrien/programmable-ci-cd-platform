@@ -11,7 +11,14 @@ fn main() -> ExitCode {
     Pipelines::new()
         .add("ecad-ci", ci)
         .add("ecad-publish-web", publish_web)
-        .add("ecad-routing-eval", routing_eval)
+        // Like the runs saved in `evals/`, so that times can be compared.
+        .add("ecad-routing-eval", |p| {
+            routing_eval(p, "c8g.24xlarge", 96, 64)
+        })
+        // Costs less, for a few more minutes.
+        .add("ecad-routing-eval-small", |p| {
+            routing_eval(p, "c8g.12xlarge", 48, 48)
+        })
         .write()
 }
 
@@ -78,8 +85,9 @@ fn publish_web(p: &Pipeline) {
     publish.run("check", "web/check_site.sh https://ecad.do.id.au");
 }
 
-/// Routes a corpus of real boards, on one very large machine.
-fn routing_eval(p: &Pipeline) {
+/// Routes a corpus of real boards, on one large machine. Each board has a
+/// thread, and they need under 1 GiB each.
+fn routing_eval(p: &Pipeline, kind: &str, cpus: u64, at_once: i64) {
     p.on_request();
     let split = p
         .text_parameter("split", "Which boards to route")
@@ -88,7 +96,7 @@ fn routing_eval(p: &Pipeline) {
     let jobs = p
         .integer_parameter("jobs", "Boards routed at once")
         .range(1..=192)
-        .default(64);
+        .default(at_once);
     let threads = p
         .integer_parameter("threads", "Threads for each board")
         .range(1..=192)
@@ -103,19 +111,22 @@ fn routing_eval(p: &Pipeline) {
         .keep_git(); // the eval records which commit it routed
 
     let machine = Machine::linux(Arch::Aarch64)
-        .cpus(96)
-        .memory_gib(180)
+        .cpus(cpus)
+        .memory_gib(64)
         .disk_gib(40);
     let eval = p.job("eval", machine);
     eval.description("Route the corpus boards and judge them");
     rust(&eval, &ecad);
     eval.input(&corpus, "pcb-corpus");
-    eval.timeout(hours(30))
-        .retry_lost_machine(5)
+    // `core` takes about half an hour, and `all` should take under two. If AWS
+    // has no Spot machine it gives one at eight times the price, so this is
+    // what limits the cost.
+    eval.timeout(hours(3))
+        .retry_lost_machine(2)
         .retry_after(seconds(30))
         .checkpoint("ecad/evals/run", minutes(5));
     // Times can only be compared on the same kind of machine.
-    eval.extension("aws", json!({ "instance_types": ["c8g.24xlarge"] }));
+    eval.extension("aws", json!({ "instance_types": [kind] }));
 
     eval.run("build", "cargo build --locked --release -p ecad-eval");
     eval.run(
@@ -126,7 +137,8 @@ fn routing_eval(p: &Pipeline) {
     .env("JOBS", &jobs)
     .env("THREADS", &threads)
     .env("ECAD_EVAL_COMMIT", Context::Commit)
-    .env("ECAD_EVAL_DIRTY", "0");
+    .env("ECAD_EVAL_DIRTY", "0")
+    .env("ECAD_EVAL_MACHINE", kind);
     eval.directory("results", "ecad/evals/run").keep_days(90);
 }
 

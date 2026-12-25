@@ -77,3 +77,29 @@ pub fn check(pipeline: &Pipeline, limits: &Limits) -> Vec<Problem> {
     }
     problems
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ecads_routing_evals_can_run() {
+        // The limits that a deployment has unless told otherwise.
+        let limits = Limits {
+            jobs: 8,
+            jobs_per_run: 4,
+            cpus: 128,
+            job_hours: 30,
+        };
+        let large = include_str!("../../pipeline-ir/tests/valid/ecad-routing-eval.json");
+        let small = include_str!("../../pipeline-ir/tests/valid/ecad-routing-eval-small.json");
+        for (text, kind) in [(large, "c8g.24xlarge"), (small, "c8g.12xlarge")] {
+            let pipeline = pipeline_ir::parse(text).unwrap();
+            assert_eq!(check(&pipeline, &limits), [], "{kind}");
+            for job in pipeline.jobs.values() {
+                let kinds: Vec<_> = machines::choose(job).into_iter().map(|m| m.kind).collect();
+                assert_eq!(kinds, [kind]);
+            }
+        }
+    }
+}

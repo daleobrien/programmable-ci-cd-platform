@@ -57,7 +57,12 @@ fn project(name: &str, main: &str) -> PathBuf {
 #[test]
 fn ecads_pipelines_come_to_the_ir_written_by_hand() {
     let ecad = repository().join("examples/ecad");
-    for name in ["ecad-ci", "ecad-publish-web", "ecad-routing-eval"] {
+    for name in [
+        "ecad-ci",
+        "ecad-publish-web",
+        "ecad-routing-eval",
+        "ecad-routing-eval-small",
+    ] {
         let ran = pipe(&ecad, &["ir", name, "--locked"]);
         assert!(ran.ok, "{}", ran.err);
         let by_hand = repository().join(format!("crates/pipeline-ir/tests/valid/{name}.json"));
@@ -71,9 +76,9 @@ fn check_prints_each_digest_and_works_from_below_the_project() {
     let ran = pipe(&repository().join("examples/ecad/.pipe/src"), &["check"]);
     assert!(ran.ok, "{}", ran.err);
     let digest = include_str!("../../pipeline-ir/tests/ecad-publish-web.digest");
-    let line = format!("ecad-publish-web   3 jobs  {digest}");
+    let line = format!("ecad-publish-web         3 jobs  {digest}");
     assert!(ran.out.contains(&line), "{}", ran.out);
-    assert_eq!(ran.out.lines().count(), 3);
+    assert_eq!(ran.out.lines().count(), 4);
 }
 
 #[test]
@@ -104,7 +109,7 @@ ecad-publish-web  (on request)
 #[test]
 fn a_pipeline_is_chosen_by_name() {
     let ecad = repository().join("examples/ecad");
-    let names = "ecad-ci, ecad-publish-web, ecad-routing-eval";
+    let names = "ecad-ci, ecad-publish-web, ecad-routing-eval, ecad-routing-eval-small";
     let ran = pipe(&ecad, &["ir"]);
     assert!(!ran.ok && ran.err.contains(&format!("say which pipeline: {names}")));
     let ran = pipe(&ecad, &["ir", "ecad"]);

@@ -55,7 +55,7 @@
         "os": "linux",
         "arch": "aarch64",
         "cpus": 96,
-        "memory_bytes": 193273528320,
+        "memory_bytes": 68719476736,
         "disk_bytes": 42949672960
       },
       "capacity": "spot_preferred",
@@ -115,6 +115,9 @@
             },
             "ECAD_EVAL_DIRTY": {
               "literal": "0"
+            },
+            "ECAD_EVAL_MACHINE": {
+              "literal": "c8g.24xlarge"
             }
           },
           "run_on": "success"
@@ -127,10 +130,10 @@
           "retention_days": 90
         }
       },
-      "timeout_seconds": 108000,
+      "timeout_seconds": 10800,
       "cancel_grace_seconds": 10,
       "retry": {
-        "infrastructure_loss": 5,
+        "infrastructure_loss": 2,
         "command_failure": 0,
         "backoff_seconds": 30
       },
