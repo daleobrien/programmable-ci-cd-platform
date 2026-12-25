@@ -63,7 +63,7 @@ It is version 0.1, and still being built.
 | GitHub Actions | Compiles eCad's CI and publish pipelines |
 | AWS | Has run jobs on real ARM and x86 machines. `pipe run --aws` has run eCad's core tests on both |
 
-On AWS, secrets, containers, caches, checkpoints and cancelling by hand are
+On AWS, secrets, containers, caches and checkpoints are
 [not there yet](docs/aws.md#not-there-yet). In the first trial there, a small
 job reached its first command 24 to 26 seconds after it was dispatched.
 

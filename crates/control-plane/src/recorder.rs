@@ -4,7 +4,7 @@ use pipeline_ir::Id;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::scheduler::replaced;
+use crate::scheduler;
 use crate::{JobStatus, Platform, Result};
 
 #[derive(Deserialize)]
@@ -97,7 +97,7 @@ pub async fn handle(platform: &Platform, mut event: Value) -> Result<Value> {
     if let Some(by) = &found.cancelled_by
         && !matches!(end, End::Succeeded)
     {
-        finish(platform, subject, JobStatus::Cancelled, &replaced(by)).await?;
+        finish(platform, subject, JobStatus::Cancelled, &scheduler::why(by)).await?;
         return Ok(json!({ "again": false }));
     }
     if !over && !matches!(end, End::Succeeded) {

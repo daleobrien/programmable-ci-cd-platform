@@ -11,7 +11,7 @@ use aws_sdk_ec2::types::{
 };
 use pipeline_ir::{Arch, Capacity, Id, Job};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::machines::{Machine, choose};
 use crate::{Image, JobStatus, Machines, Platform, Result, aws, hash, secret};
@@ -92,6 +92,13 @@ async fn launch(
     };
     // An earlier try may have worked after all, but not got to say so.
     if waiting.status == JobStatus::Running || waiting.instance.is_some() {
+        return Ok(());
+    }
+    // Its run was cancelled, so it needs no machine. The recorder knows why.
+    if waiting.stopping {
+        let outcome = json!({ "status": "failed", "reason": "it was stopped" });
+        let send = platform.sfn.send_task_success().task_token(task_token);
+        send.output(outcome.to_string()).send().await.map_err(aws)?;
         return Ok(());
     }
     let number = attempt.to_string();

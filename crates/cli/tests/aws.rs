@@ -9,10 +9,10 @@ mod world;
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use world::{World, world};
 
 const PIPELINE: &str = r#"
@@ -146,4 +146,50 @@ async fn a_run_goes_there_and_back() {
     assert_eq!(out.matches("== say").count(), 1);
     let page = fs::read_to_string(outputs.join("make/page/out/page"));
     assert_eq!(page.unwrap(), "for you\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_run_can_be_stopped_from_anywhere() {
+    let world = world("cancel").await;
+    let pipeline = stand_in::pipeline(|p| {
+        use pipeline_api::*;
+        p.on_request();
+        let job = p.job("job", Machine::linux(Arch::Any));
+        job.run("a", "true");
+    });
+    // So that its job doesn't start, as nothing here would end it.
+    world.api("POST /pause", json!({}), json!({})).await;
+    let run = world.submit(pipeline, &[]).await;
+    let cancel = |run: &str| {
+        let mut pipe = Command::new(env!("CARGO_BIN_EXE_pipe"));
+        pipe.args(["cancel", run, "--aws", &world.url])
+            .current_dir(&world.folder)
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .env_remove("AWS_SESSION_TOKEN")
+            .env_remove("AWS_PROFILE")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        pipe.spawn().unwrap()
+    };
+    let mut asked = cancel(&run);
+    let limit = Instant::now() + Duration::from_secs(60);
+    while asked.try_wait().unwrap().is_none() {
+        if Instant::now() > limit {
+            asked.kill().unwrap();
+        }
+        world.wake().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let ran = asked.wait_with_output().unwrap();
+    let out = String::from_utf8(ran.stdout).unwrap();
+    assert!(ran.status.success(), "{out}");
+    assert!(out.contains("job | cancelled: stopped by "), "{out}");
+    assert!(out.ends_with("\ntest cancelled\n"), "{out}");
+
+    let ran = cancel("../pause").wait_with_output().unwrap();
+    assert!(!ran.status.success());
+    let error = String::from_utf8(ran.stderr).unwrap();
+    assert!(error.contains("isn't a run"), "{error}");
 }

@@ -147,7 +147,17 @@ fn functions() -> [(&'static str, Vec<Value>); 6] {
         ("Recorder", vec![change(), load(), send()]),
         (
             "Launcher",
-            vec![change(), load(), find(), terminate(), start, with, tag],
+            vec![
+                change(),
+                load(),
+                find(),
+                terminate(),
+                start,
+                with,
+                tag,
+                // For a job that is cancelled before it has a machine.
+                allow(&["states:SendTaskSuccess"], json!("*")),
+            ],
         ),
         (
             "Worker",
@@ -581,6 +591,7 @@ pub fn control(limits: &Limits) -> Value {
         ("SourceRoute", "POST /sources"),
         ("SubmitRoute", "POST /runs"),
         ("StatusRoute", "GET /runs/{run}"),
+        ("CancelRoute", "POST /runs/{run}/cancel"),
         ("LogsRoute", "GET /runs/{run}/jobs/{job}/logs"),
         ("OutputRoute", "GET /runs/{run}/jobs/{job}/outputs/{output}"),
         ("PauseRoute", "POST /pause"),
@@ -636,6 +647,7 @@ pub fn control(limits: &Limits) -> Value {
                     json!([
                         calls("$default/POST/sources"),
                         calls("$default/POST/runs"),
+                        calls("$default/POST/runs/*/cancel"),
                         calls("$default/GET/runs/*"),
                     ]),
                 )]},

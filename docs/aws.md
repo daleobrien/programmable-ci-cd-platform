@@ -41,10 +41,23 @@ Three things can end a machine, and any one is enough:
 Runs in the same [`concurrency` group](writing-pipelines.md#starting-a-run) take turns, in the order they were submitted. Both waiting and cancelling have [worked on AWS](#runs-in-a-group).
 
 - **A run that is waiting starts no jobs.** `GET /runs/<run>` gives the run it waits for as `waiting_for`, and `pipe run --aws` says so.
-- **With `cancel_in_progress`, a new run cancels every one before it in the group.** Their waiting jobs end at once. A running job is told at its next report, within 30 seconds, and has its `cancel_grace` to stop. A job whose machine is still starting is stopped once that is up.
+- **With `cancel_in_progress`, a new run cancels every one before it in the group.** Their waiting jobs end at once. A running job is told at its next report, within 30 seconds, and has its `cancel_grace` to stop. A job whose machine is still starting is stopped once that is up, and one with no machine yet is not given one.
 - **The new run still waits for the old ones to end**, so the two never overlap.
 - **A cancelled job is not tried again**, and no more jobs of its run start, `always` included. The run ends as `cancelled`, unless every job had already ended.
 - **Groups are shared by everything on the platform.** Two projects that both call a group `ci` wait for each other, or cancel each other. Runs with no branch count as one branch.
+
+### Stopping a run
+
+```bash
+pipe cancel <run> --aws <url>
+```
+
+`pipe run --aws` prints this command, with the run filled in. It works from any folder, and waits until the run has stopped. **This has only been tested against Moto.**
+
+- It stops jobs in the same way as a newer run does, above. A job that has no machine yet is not given one.
+- The jobs' reason says who stopped the run.
+- It works while the platform is paused. Pausing only stops new jobs, so to stop all spending, pause and then cancel the runs that are going.
+- Anyone who can submit runs can stop any run, not only their own.
 
 ### What a job's code can reach
 
@@ -64,7 +77,6 @@ A job can still use the internet, on ports 80 and 443.
 | Secrets and containers | Refused when the run is submitted |
 | Checkpoints | Ignored: a job that is tried again starts from nothing |
 | Dependency caches | Ignored: every job starts cold |
-| Cancelling a run by hand | Not possible. Pausing stops new jobs, not running ones |
 | Outputs over 5 GB, or kept over 365 days | The job fails, or is refused |
 | Logs over 50 MB | The rest is dropped, and the log says so |
 
@@ -80,7 +92,7 @@ A job can still use the internet, on ports 80 and 443.
 | Logs, sources and stored pipelines | Deleted after 30, 30 and 90 days |
 | Outputs | Deleted after 7, 14, 30, 90 or 365 days: the shortest that is at least what the job asked |
 
-A budget only sends emails, and can be hours behind. Use the pause switch to stop spending. It does not stop jobs that have already started. The budget covers the whole account, not just this platform.
+A budget only sends emails, and can be hours behind. Use the pause switch to stop spending. It does not stop jobs that have already started; [`pipe cancel`](#stopping-a-run) does. The budget covers the whole account, not just this platform.
 
 With nothing running, expect one or two dollars a month: nine alarms at about $0.10 each, and storage for two images. That is an estimate from US prices, not a bill. Machines are nearly all of the cost of anything more.
 
@@ -149,7 +161,7 @@ pipe run <pipeline> --aws <url> --outputs <folder>
 pipe run ecad-ci --aws <url> --jobs core-x86,core-arm
 ```
 
-This sends the project's working files, less those that Git ignores, then shows the logs until the run ends. The run goes on if the command stops. It uses the credentials of the `aws` command, which need the `Submitter` policy in `pipe-control`. That allows starting and reading runs, but not pausing.
+This sends the project's working files, less those that Git ignores, then shows the logs until the run ends. The run goes on if the command stops. It uses the credentials of the `aws` command, which need the `Submitter` policy in `pipe-control`. That allows starting, reading and stopping runs, but not pausing.
 
 The API behind it, where every request must be signed:
 
@@ -158,6 +170,7 @@ The API behind it, where every request must be signed:
 | `POST /sources` | Gives a link to upload the source to. The body has its `sha256` |
 | `POST /runs` | Starts a run. The body has `idempotency_key`, `pipeline` (from `pipe ir`), `commit`, and optionally `branch`, `source` (its SHA-256) and `parameters` |
 | `GET /runs/<run>` | Shows a run and its jobs, and what it is waiting for or was cancelled by |
+| `POST /runs/<run>/cancel` | Asks for a run to stop. It has stopped when its status is no longer `active` |
 | `GET /runs/<run>/jobs/<job>/logs` | Shows what a job printed, from `after` if given |
 | `GET /runs/<run>/jobs/<job>/outputs/<output>` | Gives a link to an output |
 | `POST /pause`, `POST /resume` | Stops and restarts the starting of jobs |

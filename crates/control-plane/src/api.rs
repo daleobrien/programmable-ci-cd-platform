@@ -82,6 +82,7 @@ pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
                 None => (404, errors(["no such run"])),
             }
         }
+        "POST /runs/{run}/cancel" => cancel(platform, &request).await?,
         "POST /sources" => match serde_json::from_str::<Upload>(&request.body) {
             Ok(Upload { sha256 }) if is_hash(&sha256) => {
                 let key = source_key(&sha256);
@@ -109,6 +110,24 @@ pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
         "headers": { "content-type": "application/json" },
         "body": body.to_string(),
     }))
+}
+
+/// Asks for a run to be stopped. The scheduler does it, as nothing here may
+/// change a run.
+async fn cancel(platform: &Platform, request: &Request) -> Result<(u16, Value)> {
+    let id = request.path_parameters.get("run");
+    let Some((run, _)) = platform.run(id.map_or("", |id| id)).await? else {
+        return Ok((404, errors(["no such run"])));
+    };
+    // Asked again, it may have been stopped by now.
+    if matches!(run.status, RunStatus::Succeeded | RunStatus::Failed) {
+        return Ok((409, errors(["the run is already over"])));
+    }
+    if run.status == RunStatus::Active && run.cancelled_by.is_none() {
+        let message = json!({ "run": run.id, "cancel": caller(request) });
+        platform.tell_scheduler(message).await?;
+    }
+    Ok((202, json!({ "run": run.id })))
 }
 
 fn caller(request: &Request) -> &str {

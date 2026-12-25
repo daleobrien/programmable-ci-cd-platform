@@ -15,6 +15,7 @@ cargo install --path crates/cli   # put pipe on your PATH
 | `pipe compile --target github [PIPELINE]` | Write GitHub Actions workflows |
 | `pipe run --local [PIPELINE]` | Run a pipeline's jobs on this machine |
 | `pipe run --aws <URL> [PIPELINE]` | Run them on [the AWS platform](aws.md) |
+| `pipe cancel <RUN> --aws <URL>` | Stop a run there |
 | `pipe ir [PIPELINE]` | Print a pipeline's IR |
 
 These go with any command:

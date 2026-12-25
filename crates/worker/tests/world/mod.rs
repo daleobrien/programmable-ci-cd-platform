@@ -103,6 +103,7 @@ fn route_to(route: &str, shown: Option<String>, body: String) -> (&'static str, 
     let after = query.strip_prefix("after=").map(|t| t.replace("%2F", "/"));
     let parts: Vec<&str> = route.split('/').collect();
     let (key, path) = match parts[..] {
+        ["POST ", "runs", run, "cancel"] => ("POST /runs/{run}/cancel", json!({ "run": run })),
         ["GET ", "runs", run] => ("GET /runs/{run}", json!({ "run": run })),
         ["GET ", "runs", run, "jobs", job, "logs"] => (
             "GET /runs/{run}/jobs/{job}/logs",
@@ -183,8 +184,9 @@ impl World {
         let queue = &self.aws.settings.queue;
         let batch = sqs.receive_message().queue_url(queue).send().await.unwrap();
         for message in batch.messages() {
-            let body: Value = serde_json::from_str(message.body().unwrap()).unwrap();
-            self.schedule(body["run"].as_str().unwrap()).await;
+            let changed = json!({ "Records": [{ "body": message.body().unwrap() }] });
+            let platform = &self.aws.platform;
+            platform.handle("scheduler", changed).await.unwrap();
             let delete = sqs.delete_message().queue_url(queue);
             let delete = delete.receipt_handle(message.receipt_handle().unwrap());
             delete.send().await.unwrap();

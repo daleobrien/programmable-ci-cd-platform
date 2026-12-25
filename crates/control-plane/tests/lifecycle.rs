@@ -169,6 +169,20 @@ impl Aws {
         }
     }
 
+    /// Has the scheduler do what the queue says.
+    async fn deliver(&self) {
+        let sqs = aws_sdk_sqs::Client::new(&self.config);
+        let receive = sqs.receive_message().queue_url(&self.settings.queue);
+        let batch = receive.max_number_of_messages(10).send().await.unwrap();
+        for message in batch.messages() {
+            let event = json!({ "Records": [{ "body": message.body().unwrap() }] });
+            self.platform.handle("scheduler", event).await.unwrap();
+            let delete = sqs.delete_message().queue_url(&self.settings.queue);
+            let delete = delete.receipt_handle(message.receipt_handle().unwrap());
+            delete.send().await.unwrap();
+        }
+    }
+
     /// Jobs and CPUs counted against the platform's limits.
     async fn in_use(&self) -> (String, String) {
         let get = aws_sdk_dynamodb::Client::new(&self.config).get_item();
@@ -504,6 +518,55 @@ async fn a_newer_run_can_take_the_place_of_others() {
     assert_eq!(ended["jobs"]["first"]["reason"], why);
     assert_eq!(aws.statuses(three).await, STARTED);
     assert_eq!(aws.in_use().await.0, "1");
+}
+
+#[tokio::test]
+#[ignore = "needs a stand-in for AWS"]
+async fn someone_can_stop_a_run() {
+    let aws = aws(LIMITS).await;
+    let grouped = grouped(Concurrency::group("one"));
+    let one = &aws.submit("1", &grouped).await;
+    let two = &aws.submit("2", &grouped).await;
+    aws.deliver().await;
+    assert_eq!(aws.statuses(one).await, STARTED);
+    let cancel = async |run: &str| {
+        let route = "POST /runs/{run}/cancel";
+        aws.call(route, run, String::new()).await.0
+    };
+    // Even while nothing new may start, and however often it's asked.
+    aws.call("POST /pause", "", String::new()).await;
+    assert_eq!(cancel(one).await, 202);
+    assert_eq!(cancel(one).await, 202);
+    aws.deliver().await;
+    assert_eq!(cancel(one).await, 202);
+    let left = "first=dispatched second=cancelled tidy=cancelled";
+    assert_eq!(aws.statuses(one).await, left);
+
+    // It has no machine yet, and isn't given one.
+    aws.launch(one, "first", 1).await.unwrap();
+    assert!(aws.machines().await.is_empty());
+    let failed = json!({ "status": "failed", "reason": "it was stopped" });
+    aws.ended(one, "first", failed, first()).await.unwrap();
+    aws.call("POST /resume", "", String::new()).await;
+    aws.deliver().await;
+    let ended = aws.run(one).await;
+    assert_eq!(ended["status"], "cancelled");
+    let why = "stopped by arn:aws:iam::1:user/a";
+    assert_eq!(ended["jobs"]["first"]["reason"], why);
+    assert_eq!(ended["jobs"]["second"]["reason"], why);
+    // The next in its group goes on.
+    assert_eq!(aws.statuses(two).await, STARTED);
+    assert_eq!(aws.in_use().await.0, "1");
+
+    // It's over, which is what was asked for. One that ended by itself isn't.
+    assert_eq!(cancel(one).await, 202);
+    aws.finished(two, "first", "failed").await.unwrap();
+    aws.deliver().await;
+    aws.finished(two, "tidy", "succeeded").await.unwrap();
+    aws.deliver().await;
+    assert_eq!(aws.run(two).await["status"], "failed");
+    assert_eq!(cancel(two).await, 409);
+    assert_eq!(cancel("none").await, 404);
 }
 
 #[tokio::test]

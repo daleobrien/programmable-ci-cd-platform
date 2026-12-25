@@ -86,7 +86,7 @@ pub struct Run {
     pub created: String,
     /// The key of the group it mustn't overlap others in.
     pub group: Option<String>,
-    /// The newer run that is taking its place.
+    /// The newer run that is taking its place, or the ARN of who stopped it.
     pub cancelled_by: Option<String>,
     pub ended: Option<String>,
 }
@@ -379,8 +379,8 @@ impl Platform {
         Ok(runs.collect())
     }
 
-    /// Marks a run as replaced by a newer one, after which none of its jobs is
-    /// let in. False if it's over, or was marked already.
+    /// Marks a run as cancelled by a newer one, or by someone, after which none
+    /// of its jobs is let in. False if it's over, or was marked already.
     pub(crate) async fn cancel(&self, run: &str, by: &str) -> Result<bool> {
         let change = Change::new(
             run_key(run),

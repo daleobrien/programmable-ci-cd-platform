@@ -179,9 +179,15 @@ impl Platform {
 
     /// Has the scheduler look at a run.
     async fn run_changed(&self, run: &str) -> Result<()> {
-        let message = self.sqs.send_message().queue_url(&self.settings.queue);
-        let body = json!({ "run": run }).to_string();
-        message.message_body(body).send().await.map_err(aws)?;
+        self.tell_scheduler(json!({ "run": run })).await
+    }
+
+    async fn tell_scheduler(&self, message: Value) -> Result<()> {
+        let send = self.sqs.send_message().queue_url(&self.settings.queue);
+        send.message_body(message.to_string())
+            .send()
+            .await
+            .map_err(aws)?;
         Ok(())
     }
 }

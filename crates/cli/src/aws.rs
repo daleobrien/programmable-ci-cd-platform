@@ -1,4 +1,5 @@
-//! `pipe run --aws`: sends a run to the platform, and follows it.
+//! `pipe run --aws` sends a run to the platform, and follows it. `pipe cancel`
+//! stops one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -33,6 +34,34 @@ pub fn run(
     options: &Options,
 ) -> Result<ExitCode, String> {
     follow(url, root, pipeline, options).map_err(|e| format!("error: {e}"))
+}
+
+/// Stops a run, and waits until it has: jobs get time to tidy up.
+pub fn cancel(url: &str, run: &str) -> Result<ExitCode, String> {
+    stop(url, run).map_err(|e| format!("error: {e}"))
+}
+
+fn stop(url: &str, run: &str) -> Result<ExitCode, String> {
+    // It goes in an address.
+    if run.len() != 32 || !run.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("'{run}' isn't a run: those have 32 digits"));
+    }
+    let api = Api::new(url)?;
+    api.call("POST", &format!("/runs/{run}/cancel"), None)?;
+    println!("asked run {run} to stop");
+    let ended = loop {
+        let found = api.call("GET", &format!("/runs/{run}"), None)?;
+        if found["status"] != "active" {
+            break found;
+        }
+        thread::sleep(EVERY);
+    };
+    for (id, job) in ended["jobs"].as_object().into_iter().flatten() {
+        println!("{id} | {}", describe(job));
+    }
+    let text = |name: &str| ended[name].as_str().unwrap_or_default();
+    println!("\n{} {}", text("pipeline"), text("status"));
+    Ok(ExitCode::SUCCESS)
 }
 
 fn follow(
@@ -74,7 +103,8 @@ fn follow(
     });
     let answer = api.call("POST", "/runs", Some(&submission))?;
     let run = answer["run"].as_str().ok_or("the platform gave no run")?;
-    println!("run {run}\nIt goes on if this command stops.\n");
+    println!("run {run}\nIt goes on if this command stops. To stop it:");
+    println!("  pipe cancel {run} --aws {url}\n");
 
     let width = pipeline.jobs.keys().map(|id| id.as_str().len()).max();
     let mut jobs = Jobs {

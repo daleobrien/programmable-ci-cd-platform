@@ -26,12 +26,20 @@ struct Record {
 #[derive(Deserialize)]
 struct Message {
     run: String,
+    /// Who wants it cancelled, if someone does.
+    #[serde(default)]
+    cancel: Option<String>,
 }
 
 pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
     let event: Event = serde_json::from_value(event)?;
     for record in event.records {
         let message: Message = serde_json::from_str(&record.body)?;
+        if let Some(by) = &message.cancel
+            && platform.cancel(&message.run, by).await?
+        {
+            println!("{} is cancelled by {by}", message.run);
+        }
         // One run's end can let another go. If this stops part way, the waker
         // sees to the rest.
         let mut next = VecDeque::from([message.run]);
@@ -169,7 +177,7 @@ async fn stop(
 ) -> Result<BTreeMap<Id, Job>> {
     for (id, job) in jobs {
         if job.status.ended().is_none() && !job.stopping {
-            platform.cancel_job(run, id, &replaced(by)).await?;
+            platform.cancel_job(run, id, &why(by)).await?;
         }
     }
     // One read as waiting may have been let in just before the run was
@@ -178,9 +186,14 @@ async fn stop(
     Ok(jobs)
 }
 
-/// Why a job was cancelled.
-pub fn replaced(by: &str) -> String {
-    format!("run {by} took its place")
+/// Why a job was cancelled: by a newer run, or by someone.
+pub fn why(by: &str) -> String {
+    // What a run's ID looks like, and an ARN never does.
+    let run = by.len() == 32 && by.bytes().all(|b| b.is_ascii_hexdigit());
+    match run {
+        true => format!("run {by} took its place"),
+        false => format!("stopped by {by}"),
+    }
 }
 
 /// Starts a job's state machine, unless it has been already. Its name comes

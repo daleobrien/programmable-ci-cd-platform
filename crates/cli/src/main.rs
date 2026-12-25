@@ -43,6 +43,14 @@ enum Command {
     Compile(compile::Options),
     /// Run a pipeline's jobs
     Run(run::Options),
+    /// Stop a run on the AWS platform, and wait until it has
+    Cancel {
+        /// The run, as `pipe run --aws` gave it
+        run: String,
+        /// The platform's address
+        #[arg(long, value_name = "URL")]
+        aws: String,
+    },
     /// Print a pipeline's IR
     Ir {
         /// Which pipeline, if there are several
@@ -68,6 +76,10 @@ fn main() -> ExitCode {
 
 /// An error is what to tell the user.
 fn run(args: Args) -> Result<ExitCode, String> {
+    // It may be a run of any project, or of none that is here.
+    if let Command::Cancel { run, aws } = &args.command {
+        return aws::cancel(aws, run);
+    }
     let project = Project::find(args.project.as_deref())?;
     let program = project.build(args.locked)?;
     let pipelines = project.evaluate(&program)?;
@@ -82,6 +94,7 @@ fn run(args: Args) -> Result<ExitCode, String> {
                 None => run::local(&project.root, pipeline, &options),
             };
         }
+        Command::Cancel { .. } => unreachable!("it needs no project"),
         Command::Check => {
             if let Some(path) = difference(&pipelines, &project.evaluate(&program)?) {
                 return Err(format!(
