@@ -189,8 +189,8 @@ async fn a_job_goes_through_what_the_templates_make() {
 
     let message = json!({ "Records": [{ "body": json!({ "run": run }).to_string() }] });
     platform.handle("scheduler", message.clone()).await.unwrap();
-    // Moto doesn't keep a definition that isn't text, so this is ours.
-    let definition = &control["Resources"]["Job"]["Properties"]["Definition"];
+    let definition = control["Resources"]["Job"]["Properties"]["DefinitionString"].as_str();
+    let definition = &serde_json::from_str(definition.unwrap()).unwrap();
     execute(&platform, definition, json!({ "run": run, "job": "job" })).await;
     platform.handle("scheduler", message).await.unwrap();
 

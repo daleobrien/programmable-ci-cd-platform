@@ -35,6 +35,27 @@ fn of_type<'a>(template: &'a Value, kind: &str) -> Vec<(&'a String, &'a Value)> 
     found
 }
 
+/// The state machine for a job.
+fn definition(template: &Value) -> Value {
+    let text = &template["Resources"]["Job"]["Properties"]["DefinitionString"];
+    serde_json::from_str(text.as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn cloudformation_takes_no_nulls() {
+    fn has_null(value: &Value) -> bool {
+        match value {
+            Value::Null => true,
+            Value::Array(all) => all.iter().any(has_null),
+            Value::Object(map) => map.values().any(has_null),
+            _ => false,
+        }
+    }
+    for template in [budget(), storage(), control(&LIMITS)] {
+        assert!(!has_null(&template));
+    }
+}
+
 #[test]
 fn control_imports_only_what_storage_exports() {
     let mut exported = BTreeSet::new();
@@ -85,10 +106,8 @@ fn nothing_is_kept_or_runs_for_ever() {
     for (name, log) in of_type(&template, "AWS::Logs::LogGroup") {
         assert!(log["Properties"]["RetentionInDays"].is_u64(), "{name}");
     }
-    for (_, job) in of_type(&template, "AWS::StepFunctions::StateMachine") {
-        // Longer than a job may take, so that the job's own limit comes first.
-        assert_eq!(job["Properties"]["Definition"]["TimeoutSeconds"], 31 * 3600);
-    }
+    // Longer than a job may take, so that the job's own limit comes first.
+    assert_eq!(definition(&template)["TimeoutSeconds"], 31 * 3600);
     for (_, bucket) in of_type(&storage(), "AWS::S3::Bucket") {
         assert!(bucket["Properties"]["LifecycleConfiguration"].is_object());
     }
@@ -112,8 +131,7 @@ fn everything_that_can_fail_has_an_alarm() {
 
 #[test]
 fn every_step_of_a_job_leads_to_another() {
-    let template = control(&LIMITS);
-    let job = &template["Resources"]["Job"]["Properties"]["Definition"];
+    let job = definition(&control(&LIMITS));
     let steps = job["States"].as_object().unwrap();
     let mut named = BTreeSet::from([job["StartAt"].as_str().unwrap()]);
     each(&job["States"], "Next", &mut |next| {

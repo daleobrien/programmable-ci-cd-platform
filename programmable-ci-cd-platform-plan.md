@@ -1216,14 +1216,14 @@ Differences from eCad's workflows to settle before replacing them:
 
 **Progress**
 
-Written and tested against an imitation of AWS, but **not deployed**, so no exit criterion is met yet. [The AWS guide](docs/aws.md) says what exists, how to deploy it, and what only a real deployment can check.
+**Done.** Deployed to Melbourne, tested, deleted, deployed again and tested again on 25 December 2026, meeting every exit criterion. That alarm and budget emails arrive has not been checked. [The AWS guide](docs/aws.md) has the details.
 
-- **A run's whole life works** in tests: skips, failures, limits, pausing, and messages that are lost or repeated.
+- **A run's whole life works**: skips, failures, limits, pausing, and messages that are lost or repeated.
 - **Local and AWS runs share one set of rules** for which job is next, now in `pipeline-ir`.
 - **Brought forward from Phase 6:** ready-job detection, limits on concurrent jobs, and waking stalled runs. The guardrails and the test job needed them.
 - **Refused for now:** pipelines with a `concurrency` group, until Phase 6. That includes `ecad-ci` and `ecad-publish-web`.
 
-Before deploying: choose the account and the monthly budget. Quota increases for Spot and On-Demand CPUs also have to be requested by hand.
+Before Phase 5: request quota increases for Spot and On-Demand CPUs, and for Lambda, which is limited to 10 functions at once in this account.
 
 ### Phase 5 — Ephemeral EC2 execution
 
@@ -1493,7 +1493,7 @@ Do not make the first proof of concept depend on a complete distributed cache or
 
 ### R2: AWS runtime
 
-- [ ] The platform deploys and destroys cleanly.
+- [x] The platform deploys and destroys cleanly.
 - [ ] eCad's Linux jobs run on x86-64 and ARM64 Spot workers from the same definition.
 - [ ] A `core` routing eval matches `eval_ec2.sh` in results, and meets the cost and time targets.
 - [ ] A routing eval resumes by itself after a Spot interruption.
@@ -1538,9 +1538,9 @@ Some decisions are expensive to change later. Resolve these early:
 | How many people will build it, and is there a deadline? | Phase 0 | Small team, no fixed date |
 | Should fork pull requests to eCad, which is public, ever use AWS? | Phase 7 | No; they stay on GitHub-hosted runners |
 | Should Linux jobs run locally on a Mac, through containers? | Undecided | Phase 2 leaves them out; add containers if that slows development |
-| Which AWS region and account will host the platform? | Phase 4 | Melbourne (`ap-southeast-4`), as eCad's script prefers, where every service in section 8.1 is available, except budgets, which go in `us-east-1`. The account is still to be chosen; a dedicated one is best |
+| Which AWS region and account will host the platform? | Phase 4 | Melbourne (`ap-southeast-4`), as eCad's script prefers, where every service in section 8.1 is available, except budgets, which go in `us-east-1`. The trial uses an existing account; move to a dedicated one before others use it |
 | How should a job ask for tools such as Node or Python? | Phase 3 | The machine image supplies them |
-| What is the monthly AWS budget? | Phase 4 | Must be set before deployment |
+| What is the monthly AWS budget? | Phase 5 | $20 for the trial; set it again when there are workers |
 
 ---
 

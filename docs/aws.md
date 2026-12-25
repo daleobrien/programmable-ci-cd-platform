@@ -1,6 +1,6 @@
 # The AWS platform
 
-What Phase 4 built, and how to deploy it. **It has never been deployed.** It has been tested against [Moto](https://docs.getmoto.org), which imitates AWS, and its templates pass `cfn-lint` for Melbourne.
+What Phase 4 built, and how to deploy it. It is tested against [Moto](https://docs.getmoto.org), which imitates AWS, and has been [deployed and tested for real](#what-the-first-deployment-showed).
 
 It takes runs, works out which jobs are ready, and records what happens to them. It cannot run commands until Phase 5, so for now every job fails with "this platform can't run commands yet".
 
@@ -26,7 +26,7 @@ The functions are one Rust program, [`crates/control-plane`](../crates/control-p
 | Stop starting jobs | `POST /pause`, until `POST /resume` |
 | Logs and stored pipelines | Deleted after 30 and 90 days |
 
-A budget only sends emails, and can be hours behind. Use the pause switch to stop spending. It does not stop jobs that have already started.
+A budget only sends emails, and can be hours behind. Use the pause switch to stop spending. It does not stop jobs that have already started. The budget covers the whole account, not just this platform.
 
 With nothing running, expect about a dollar a month or less, mostly for seven alarms at about $0.10 each. That is an estimate from US prices, not a bill. Workers, from Phase 5, will be nearly all of the cost.
 
@@ -72,10 +72,19 @@ Sending the same request twice gives the same run. Using a key again for somethi
 PIPE_TEST_AWS=http://127.0.0.1:5555 cargo test -p control-plane -p infrastructure -- --include-ignored
 ```
 
-Moto cannot check these, so the first deployment has to:
+Moto is not AWS. It accepted a template with a `null` in it, which CloudFormation refuses, and it has no HTTP APIs.
 
-- whether each role's permissions are enough
-- signed requests through the HTTP API
-- Step Functions, the queue and the two event rules calling the functions
-- alarms and budget emails
-- two schedulers changing the same run at the same moment
+## What the first deployment showed
+
+On 25 December 2026 the platform was deployed, tested, deleted, deployed again and tested again. Both rounds passed:
+
+- Unsigned requests are refused, and signed ones reach the API.
+- A run goes from start to end. Sending it again gives the same run.
+- Pausing stops new jobs. After resuming, the waker restarts the run within a minute.
+- A job whose state machine is stopped by hand is recorded as failed.
+- Six runs with 36 jobs all ended with 60 extra messages sent at once. No job started twice, and nothing was left counted as in use.
+- No function logged an error, so each role's permissions are enough for what was tried.
+
+Deploying took about 5 minutes and deleting about 6. Deleting left nothing behind.
+
+Not checked: that alarm and budget emails arrive.

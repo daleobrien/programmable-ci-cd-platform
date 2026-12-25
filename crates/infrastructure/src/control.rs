@@ -311,7 +311,8 @@ pub fn control(limits: &Limits) -> Value {
             "Properties": {
                 "StateMachineType": "STANDARD",
                 "RoleArn": arn("JobRole"),
-                "Definition": job(limits),
+                // As text, since a template can't have the null that is in it.
+                "DefinitionString": job(limits).to_string(),
                 "DefinitionSubstitutions": { "Recorder": arn("Recorder") },
             },
         }),
