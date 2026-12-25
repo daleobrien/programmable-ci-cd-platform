@@ -1,0 +1,11 @@
+[package]
+name = "ecad-pipelines"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Not part of any workspace around it.
+[workspace]
+
+[dependencies]
+pipeline-api = { path = "../../../crates/pipeline-api" }

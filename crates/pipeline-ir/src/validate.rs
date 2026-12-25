@@ -1,6 +1,6 @@
 //! Rules a document's shape can't express.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::model::*;
@@ -347,64 +347,10 @@ impl Check<'_> {
     }
 
     fn cycles(&mut self) {
-        let mut waiting: BTreeMap<&Id, BTreeSet<&Id>> = self
-            .pipeline
-            .jobs
-            .iter()
-            .map(|(id, job)| {
-                (
-                    id,
-                    job.dependencies()
-                        .filter(|d| self.pipeline.jobs.contains_key(d))
-                        .collect(),
-                )
-            })
-            .collect();
-        loop {
-            let ready: BTreeSet<&Id> = waiting
-                .iter()
-                .filter(|(_, d)| d.is_empty())
-                .map(|(id, _)| *id)
-                .collect();
-            if ready.is_empty() {
-                break;
-            }
-            waiting.retain(|id, _| !ready.contains(id));
-            for dependencies in waiting.values_mut() {
-                dependencies.retain(|d| !ready.contains(d));
-            }
+        if let Err(cycle) = self.pipeline.order() {
+            let names: Vec<&str> = cycle.iter().map(|id| id.as_str()).collect();
+            self.say("jobs", format!("dependency cycle: {}", names.join(" -> ")));
         }
-        // What's left waits on itself, or on something that does: walking
-        // from any of it comes round.
-        let Some(mut at) = waiting.keys().next().copied() else {
-            return;
-        };
-        let mut path = Vec::new();
-        while !path.contains(&at) {
-            path.push(at);
-            at = waiting[at].first().expect("only jobs that wait are left");
-        }
-        let start = path
-            .iter()
-            .position(|id| *id == at)
-            .expect("just found in the path");
-        let names: Vec<&str> = path[start..]
-            .iter()
-            .chain([&at])
-            .map(|id| id.as_str())
-            .collect();
-        self.say("jobs", format!("dependency cycle: {}", names.join(" -> ")));
-    }
-}
-
-impl Job {
-    /// The jobs this one waits for; one may come up more than once.
-    pub fn dependencies(&self) -> impl Iterator<Item = &Id> {
-        let from_inputs = self.inputs.iter().filter_map(|input| match &input.from {
-            Origin::JobOutput(from) => Some(&from.job),
-            Origin::Source(_) => None,
-        });
-        self.needs.iter().chain(from_inputs)
     }
 }
 

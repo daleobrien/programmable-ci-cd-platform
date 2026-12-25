@@ -1,0 +1,16 @@
+[package]
+name = "pipe-cli"
+description = "The pipe command."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "pipe"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+pipeline-api = { path = "../pipeline-api" }
+pipeline-ir = { path = "../pipeline-ir" }
+serde_json = "1"

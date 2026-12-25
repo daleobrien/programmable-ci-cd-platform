@@ -8,6 +8,7 @@
 //! through [`Value`]s in its environment.
 
 mod digest;
+mod graph;
 mod model;
 mod names;
 mod validate;

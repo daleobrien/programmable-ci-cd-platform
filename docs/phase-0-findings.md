@@ -88,3 +88,7 @@ cargo test
 ```bash
 cargo run -p pipeline-ir --example schema
 ```
+
+```bash
+cargo run -p pipe-cli -- check -C examples/ecad
+```

@@ -1,0 +1,234 @@
+//! What descriptions come to, and how mistakes in them are reported.
+
+use pipeline_api::*;
+use serde_json::Value;
+
+fn machine() -> Machine {
+    Machine::linux(Arch::Any)
+}
+
+/// The one pipeline `define` describes, which must be fine.
+fn ir(define: impl FnOnce(&Pipeline)) -> Value {
+    let mut evaluation = Pipelines::new().add("test", define).evaluate();
+    let pipeline = evaluation.pipelines.remove(0);
+    assert_eq!(pipeline.mistakes, []);
+    pipeline.document.unwrap()
+}
+
+/// Checks that `define` makes just this mistake, `lines` below its start.
+#[track_caller]
+fn mistake(expect: &str, lines: u32, define: impl FnOnce(&Pipeline)) {
+    let start = std::panic::Location::caller().line();
+    let mut evaluation = Pipelines::new().add("test", define).evaluate();
+    let pipeline = evaluation.pipelines.remove(0);
+    assert!(pipeline.document.is_none());
+    let [mistake] = &pipeline.mistakes[..] else {
+        panic!("expected one mistake: {:#?}", pipeline.mistakes);
+    };
+    let text = format!("{}: {}", mistake.at, mistake.message);
+    assert!(text.contains(expect), "expected {expect:?}, got: {text}");
+    let place = mistake.place.as_ref().unwrap();
+    assert_eq!(place.line, start + lines, "{text}");
+    assert!(place.file.ends_with("describing.rs"));
+}
+
+#[test]
+fn outside_effects_make_a_job_cautious_unless_told_otherwise() {
+    let ir = ir(|p| {
+        p.on_request();
+        p.job("plain", machine()).run("a", "true");
+        let publish = p.job("publish", machine());
+        publish.external_effects().run("a", "true");
+        let bold = p.job("bold", machine());
+        bold.spot().retry_lost_machine(1).external_effects();
+        bold.run("a", "true");
+    });
+    let settled = |job: &str| {
+        let job = &ir["jobs"][job];
+        let retry = &job["retry"];
+        json!([
+            job["capacity"],
+            retry["infrastructure_loss"],
+            retry["backoff_seconds"]
+        ])
+    };
+    assert_eq!(settled("plain"), json!(["spot_preferred", 2, 10]));
+    assert_eq!(settled("publish"), json!(["on_demand", 0, 0]));
+    assert_eq!(settled("bold"), json!(["spot_preferred", 1, 10]));
+}
+
+#[test]
+fn a_working_directory_applies_to_earlier_commands_too_but_not_over_their_own() {
+    let ir = ir(|p| {
+        p.on_request();
+        let job = p.job("job", machine());
+        job.run("before", "true");
+        job.run("own", "true").working_directory("b");
+        job.working_directory("a");
+    });
+    let actions = &ir["jobs"]["job"]["actions"];
+    assert_eq!(actions[0]["working_directory"], "a");
+    assert_eq!(actions[1]["working_directory"], "b");
+}
+
+#[test]
+fn conditions_come_out_as_written() {
+    let ir = ir(|p| {
+        p.on_request();
+        let count = p.integer_parameter("count", "").default(1);
+        let dry = p.boolean_parameter("dry", "").default(false);
+        let job = p.job("job", machine());
+        job.run("a", "true");
+        job.when(
+            branch()
+                .equals("main")
+                .and(event().equals(Event::Request))
+                .and(!dry.equals(true)),
+        );
+        job.when(count.equals(4).or(count.equals(5)));
+    });
+    let count = |n| json!({"equal": [{"param": "count"}, {"literal": n}]});
+    assert_eq!(
+        ir["jobs"]["job"]["when"],
+        json!({"all": [
+            {"all": [
+                {"equal": [{"context": "branch"}, {"literal": "main"}]},
+                {"equal": [{"context": "event"}, {"literal": "manual"}]},
+                {"not": {"equal": [{"param": "dry"}, {"literal": true}]}},
+            ]},
+            {"any": [count(4), count(5)]},
+        ]})
+    );
+}
+
+#[test]
+fn names_are_checked_where_they_are_given() {
+    mistake("\"Web\" is not a name", 3, |p| {
+        p.on_request();
+        // Using the job afterwards isn't a second mistake.
+        let job = p.job("Web", machine());
+        job.run("a", "true");
+        let page = job.directory("page", "page");
+        let next = p.job("next", machine());
+        next.input(&page, "page").needs(&job).run("a", "true");
+    });
+    mistake("\"../up\" is not a relative path", 4, |p| {
+        p.on_request();
+        let job = p.job("job", machine());
+        job.run("a", "true");
+        job.directory("page", "../up");
+    });
+    mistake("\"A-B\" is not an environment variable name", 3, |p| {
+        p.on_request();
+        let job = p.job("job", machine());
+        job.run("a", "true").env("A-B", "1");
+    });
+}
+
+#[test]
+fn the_same_name_twice_is_a_mistake() {
+    mistake("jobs: 'job' is already declared at ", 3, |p| {
+        p.on_request();
+        p.job("job", machine()).run("a", "true");
+        p.job("job", machine()).run("a", "true");
+    });
+    mistake("action 'a' sets X twice", 3, |p| {
+        p.on_request();
+        let job = p.job("job", machine());
+        job.run("a", "true").env("X", "1").env("X", "2");
+    });
+    let evaluation = Pipelines::new()
+        .add("test", |p| {
+            p.on_request().job("a", machine()).run("a", "true");
+        })
+        .add("test", |p| {
+            p.on_request().job("a", machine()).run("a", "true");
+        })
+        .evaluate();
+    assert!(evaluation.pipelines[0].mistakes.is_empty());
+    let second = &evaluation.pipelines[1].mistakes;
+    assert!(second[0].message.contains("already declared"), "{second:?}");
+}
+
+#[test]
+fn handles_belong_to_their_pipeline() {
+    let mut taken = None;
+    let first = Pipelines::new().add("first", |p| {
+        let job = p.job("build", machine());
+        taken = Some((
+            p.source("code"),
+            job.file("page", "page"),
+            job,
+            p.secret("token", ""),
+            p.boolean_parameter("dry", ""),
+        ));
+    });
+    let (code, page, build, token, dry) = taken.unwrap();
+    let mut evaluation = first
+        .add("second", |p| {
+            p.on_request();
+            let job = p.job("job", machine());
+            job.input(&code, "code").input(&page, "page").needs(&build);
+            job.when(dry.equals(true));
+            job.run("a", "true").env("TOKEN", &token);
+        })
+        .evaluate();
+    let mistakes = evaluation.pipelines.remove(1).mistakes;
+    let messages: Vec<&str> = mistakes.iter().map(|m| m.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "uses source 'code' of another pipeline, 'first'",
+            "uses output 'page' of another pipeline, 'first'",
+            "uses job 'build' of another pipeline, 'first'",
+            "uses a parameter of another pipeline, 'first'",
+            "uses secret 'token' of another pipeline, 'first'",
+        ]
+    );
+}
+
+#[test]
+fn what_only_the_whole_shows_is_reported_where_the_job_is() {
+    mistake("dependency cycle: a -> b -> a", 0, |p| {
+        p.on_request();
+        let a = p.job("a", machine());
+        let b = p.job("b", machine());
+        a.needs(&b).run("a", "true");
+        b.needs(&a).run("a", "true");
+    });
+    mistake("jobs.job: at least one action is needed", 2, |p| {
+        p.on_request();
+        p.job("job", machine());
+    });
+    mistake("triggers: at least one is needed", 0, |p| {
+        p.job("job", machine()).run("a", "true");
+    });
+    mistake("the default is out of range", 2, |p| {
+        p.on_request();
+        p.integer_parameter("n", "").range(1..=4).default(5);
+        p.job("job", machine()).run("a", "true");
+    });
+}
+
+#[test]
+fn values_the_ir_cannot_hold_are_mistakes() {
+    mistake("1.5s is not a whole number of seconds", 4, |p| {
+        p.on_request();
+        let job = p.job("job", machine());
+        job.run("a", "true");
+        job.timeout(std::time::Duration::from_millis(1500));
+    });
+    mistake("the settings for 'aws' must be an object", 4, |p| {
+        p.on_request();
+        let job = p.job("job", machine());
+        job.run("a", "true");
+        job.extension("aws", json!(["c8g.24xlarge"]));
+    });
+    mistake("a container brings its own toolchain", 5, |p| {
+        p.on_request();
+        let job = p.job("job", machine());
+        job.run("a", "true");
+        job.container(&format!("rust@sha256:{}", "a".repeat(64)));
+        job.toolchain_file("rust-toolchain.toml");
+    });
+}

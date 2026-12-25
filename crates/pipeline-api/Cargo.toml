@@ -1,0 +1,11 @@
+[package]
+name = "pipeline-api"
+description = "Write pipelines in Rust. Every pipeline crate compiles this, so it stays light."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+pipeline-ir = { path = "../pipeline-ir" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

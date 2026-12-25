@@ -84,7 +84,7 @@ These are proposed starting targets. Confirm them in Phase 0 and replace them wi
 
 | Measure | Proposed target |
 |---|---|
-| Evaluate, validate and graph the eCad pipeline, with a warm Cargo cache | Under 5 seconds |
+| Evaluate, validate and graph the eCad pipeline, with a warm Cargo cache | Under 5 seconds. Measured: 0.1 s unchanged, 0.5 s after an edit, 6.2 s with nothing built |
 | Job dispatched to first command running, p95 | Under 120 seconds |
 | Worker still running after its job reaches a terminal state | Under 5 minutes, including after control-plane failure |
 | Jobs lost or stuck without a terminal state | Zero |
@@ -227,38 +227,40 @@ A pipeline is a small Cargo binary crate, by default in `.pipe/`, that depends o
 - **One crate defines several pipelines.** Each becomes its own IR document with its own triggers. eCad needs three (section 20), because no single backend can run all its jobs.
 - **It is its own workspace.** `.pipe/Cargo.toml` has an empty `[workspace]` table, so it can sit inside a repository such as eCad without joining that project's workspace.
 - **Evaluation runs arbitrary code.** It happens on the developer's machine or inside an isolated worker, never in the API or scheduler. The submission API accepts only serialized IR and validates it again.
-- **Evaluation must be deterministic.** Commit the lockfile, pass parameters explicitly, and do not read the clock, network or undeclared environment variables. `pipe check` evaluates twice and compares the results.
-- **Rust compile time is a product risk.** Keep `pipeline-api` light on dependencies and measure cold and warm evaluation in Phase 1. If the section 2.4 target is missed, cache the built pipeline binary by the digest of its sources, so that only edits to the pipeline pay for a build.
+- **Evaluation must be deterministic.** Commit the lockfile, pass parameters explicitly, and do not read the clock, network or undeclared environment variables. `pipe` runs the crate with an empty environment, and `pipe check` evaluates twice and compares the results. `--locked` refuses a stale lockfile, for use in CI.
+- **Rust compile time is a product risk.** Keep `pipeline-api` light on dependencies and measure cold and warm evaluation in Phase 1. The section 2.4 target is met, so the built binary is not cached separately. Cargo's own cache is enough.
 
-### 5.2 Illustrative pipeline API
+### 5.2 Pipeline API
 
-The following is conceptual Rust-like pseudocode, not a proposed final API:
+This is a shortened version of eCad's publish pipeline. All three are in [`examples/ecad`](examples/ecad/.pipe/src/main.rs).
 
 ```rust
-pipeline("ecad-publish-web", |p| {
-    p.trigger(Trigger::Manual);
-    let source = p.source("ecad", Revision::Triggering);
-    let token = p.secret("cloudflare-api-token");
+fn publish_web(p: &Pipeline) {
+    p.on_request();
+    let ecad = p.source("ecad");
+    let token = p.secret("cloudflare-api-token", "Workers Scripts: Edit");
 
-    let core = core_tests(p, &source, Arch::X86_64); // functions are shared between pipelines
-    let web = web_build(p, &source);
+    let core = core_tests(p, &ecad, "core-x86", Arch::X86_64); // shared between pipelines
+    let page = web_page(p, &ecad);
 
-    p.job("publish", |j| {
-        j.requires(Resources::linux(Arch::Any).cpus(2).memory(GiB(4)));
-        j.when(branch().equals("main"));
-        j.input(&source, "ecad");
-        j.input(&web.page, "ecad/build/web"); // a typed output: also a dependency
-        j.needs(&core);                       // ordering only
-        j.on_interruption(OnInterruption::Fail);
-        j.working_directory("ecad");
-        j.run("python3 web/fingerprint.py build/web build/site");
-        j.run("npx --yes wrangler@4 deploy --config web/wrangler.jsonc")
-            .env("CLOUDFLARE_API_TOKEN", &token);
-    });
-});
+    let publish = p.job("publish", Machine::linux(Arch::Any).cpus(2).memory_gib(4));
+    publish.external_effects().when(branch().equals("main"));
+    publish.input(&ecad, "ecad").input(&page, "ecad/build/web"); // an output: also a dependency
+    publish.needs(&core); // ordering only
+    publish.working_directory("ecad");
+    publish.run("fingerprint", "python3 web/fingerprint.py build/web build/site");
+    publish
+        .run("deploy", "npx --yes wrangler@4 deploy --config web/wrangler.jsonc")
+        .env("CLOUDFLARE_API_TOKEN", &token);
+}
 ```
 
-Dependencies come from typed output references, or from an explicit `depends_on` when there is ordering without data. Source order never implies a dependency, and independent jobs run in parallel without being declared parallel.
+Dependencies come from typed output handles, or from `needs` when there is ordering without data. Source order never implies a dependency, and independent jobs run in parallel without being declared parallel.
+
+- **Declaring something returns a handle.** Shared functions pass handles around, and using one in another pipeline is an error.
+- **The compiler catches some mistakes.** Using a secret in a condition, or comparing a number with text, does not compile.
+- **Other mistakes are collected.** `pipe` reports them all at once, each with its line.
+- **`external_effects` makes a job cautious.** It uses On-Demand capacity and is not repeated after losing its machine, unless the job says otherwise.
 
 ### 5.3 Core language concepts
 
@@ -301,7 +303,7 @@ The compiler should resolve loops, function calls, conditions that can be evalua
 
 The scheduler should not need to execute arbitrary pipeline-language code to understand job dependencies.
 
-Rust's own `if` and `for` run at evaluation time. Runtime conditions use a small typed expression set, such as `when(x86.succeeded())`, limited to parameters, trigger data and upstream job status or outputs. Pointing users to the right one is a job for the API and its diagnostics.
+Rust's own `if` and `for` run at evaluation time. Runtime conditions use a small typed expression set, such as `when(branch().equals("main"))`, limited to parameters, the branch and the event. Upstream status is covered by `on_failure` and `always`. Pointing users to the right one is a job for the API and its diagnostics.
 
 ### 5.5 Core execution semantics
 
@@ -320,7 +322,7 @@ These rules define what a pipeline means on every backend. A backend that cannot
 | Overlapping runs | A waiting run keeps its place, unless the pipeline lets newer runs cancel older ones. |
 | Execution guarantee | Jobs run at least once, not exactly once. |
 | Command failure | Not retried unless the job declares a retry policy. |
-| Infrastructure loss | Retried by default within a limit. Jobs with side effects declare `OnInterruption::Fail`. |
+| Infrastructure loss | Retried by default within a limit. Jobs with external effects are not, unless they ask. |
 | Cancellation | Running actions receive a termination signal, then are killed after a grace period. Cancelled is distinct from failed. |
 
 ---
@@ -712,7 +714,7 @@ Implement:
 
 AWS normally gives two minutes' notice, and sometimes none, so correctness must rest on the heartbeat timeout rather than the notice. A rebalance recommendation can arrive earlier: use it to take a checkpoint, not to stop.
 
-Do not assume an interrupted job can resume exactly where it stopped. Initially, retry the job from its declared inputs, unless it declares `OnInterruption::Fail`. Jobs that must not be interrupted should also require On-Demand capacity.
+Do not assume an interrupted job can resume exactly where it stopped. Initially, retry the job from its declared inputs, unless it sets `retry_lost_machine(0)`, as `external_effects` does by default. Jobs that must not be interrupted should also require On-Demand capacity.
 
 A job that can resume its own work may opt in to checkpointing. It declares a checkpoint path, which the agent uploads at an interval and on an interruption notice. The next attempt restores that path before the job starts, and the job continues from it. The platform moves the files; the job must be able to read a checkpoint that is slightly out of date, or that was copied part way through a write. eCad's routing eval justifies this: runs can last hours, results are written one line per board, and `ecad-eval run --resume` already exists.
 
@@ -1045,7 +1047,7 @@ programmable-ci/
 └── Cargo.toml
 ```
 
-This is the eventual shape. `pipeline-ir`, which includes validation and graph logic, exists. Phase 1 adds `pipeline-api` and `cli`. Add others when a phase needs them.
+This is the eventual shape. `pipeline-ir`, which includes validation and graph logic, exists. So do `pipeline-api`, `cli` and `examples/ecad`. Add others when a phase needs them.
 
 ---
 
@@ -1108,6 +1110,10 @@ No separate x86-64 hardware test is planned. The generated workflow will run eCa
 - Cycle detection and validation.
 - Text and Mermaid graph output.
 - Pipeline crate evaluation through the CLI (section 5.1).
+
+**Progress**
+
+Finished. eCad's three pipelines, written in Rust, give exactly the IR that was written by hand in Phase 0. `pipe check`, `pipe graph` and `pipe ir` work. Rejecting what a backend does not support comes with each backend, from Phase 3.
 
 **Exit criteria**
 
@@ -1370,7 +1376,7 @@ Potential later work:
 | Existing tools already solve the problem | Decision points after R1 and R2, judged against eCad's current YAML and `eval_ec2.sh` |
 | eCad alone does not justify the AWS runtime | R1 is useful without it; the routing eval must show a gain at the end of R2 |
 | Rust authoring feels slow or heavy | Measure evaluation time in Phase 1; cache the built pipeline binary |
-| Interrupted jobs repeat side effects | `OnInterruption::Fail` and On-Demand for publishing and deployment |
+| Interrupted jobs repeat side effects | `external_effects` for publishing and deployment |
 | Untrusted run poisons the cache | Write access by trust level and digest verification |
 | Cold machines make Rust builds slow | Measure in Phase 5; dependency caches first in Phase 8, or earlier |
 | A cached build of old code is reused | Give unpacked sources the current time; test with caches empty and full |
@@ -1408,7 +1414,7 @@ Three pipelines, matching how the work is started:
 | `web` | Linux x86-64 | GitHub, AWS | `make web`; produces `build/web` |
 | `routing-cases` | Any platform | Anywhere | `ecad-eval cases`; takes seconds and needs no corpus |
 | `routing-eval` | Linux ARM64, up to 96 vCPUs | AWS | Started by hand; takes the split and arguments as parameters; checkpoints its results |
-| `publish-web` | Linux, Cloudflare token | GitHub first, AWS later | Started by hand from `main`; consumes the `web` output; `OnInterruption::Fail` |
+| `publish-web` | Linux, Cloudflare token | GitHub first, AWS later | Started by hand from `main`; consumes the `web` output; `external_effects` |
 
 No single backend runs everything. GitHub runs `ecad-ci`, including macOS. Only AWS can run `ecad-routing-eval`. Submitting all of `ecad-ci` to AWS must fail with a clear message about `mac-app`; `--jobs` selects a subset, and the run is marked partial.
 
@@ -1439,10 +1445,10 @@ Do not make the first proof of concept depend on a complete distributed cache or
 
 ### R1: Compiler
 
-- [ ] A pipeline can be authored using a Rust API.
-- [ ] The compiler creates a versioned, serializable IR, and repeated evaluation gives the same digest.
+- [x] A pipeline can be authored using a Rust API.
+- [x] The compiler creates a versioned, serializable IR, and repeated evaluation gives the same digest.
 - [ ] Invalid graphs and unsupported features are rejected with a useful message.
-- [ ] The graph can be visualised.
+- [x] The graph can be visualised.
 - [ ] eCad's macOS and platform-neutral jobs run locally on a Mac, concurrently where independent.
 - [ ] The same pipeline compiles to GitHub Actions YAML that performs every check in eCad's current `build.yml`.
 
@@ -1455,7 +1461,7 @@ Do not make the first proof of concept depend on a complete distributed cache or
 - [ ] Submitting the macOS job to AWS fails with a clear message.
 - [ ] Logs and artefacts can be retrieved through the CLI.
 - [ ] Success, failure, timeout, cancellation and interruption all end in the correct state with no worker left running.
-- [ ] A job marked `OnInterruption::Fail` is never repeated after an interruption.
+- [ ] A job marked `external_effects` is never repeated after an interruption.
 - [ ] Job code cannot access another job's data or control-plane credentials.
 - [ ] Startup time and cost are measured against section 2.4.
 
