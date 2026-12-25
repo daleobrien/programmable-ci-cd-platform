@@ -3,6 +3,7 @@ name = "worker"
 description = "Runs one job on a machine made for it, and reports to the AWS control plane."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [[bin]]

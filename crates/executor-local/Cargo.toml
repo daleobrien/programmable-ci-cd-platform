@@ -3,6 +3,7 @@ name = "executor-local"
 description = "Runs a pipeline's jobs on this machine."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

@@ -3,6 +3,7 @@ name = "links"
 description = "Moves files over the links that the AWS control plane gives."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

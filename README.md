@@ -77,6 +77,10 @@ takes another's output or says it needs it. The local runner and AWS share the
 rules for which job runs next, and the GitHub compiler writes those rules into
 the workflow. [How it works](docs/how-it-works.md) has the details.
 
+## Licence
+
+MIT: see [LICENSE](LICENSE).
+
 ---
 
 <p align="center"><sub>Part of <a href="https://daleobrien.github.io/#servers">Servers &amp; Systems</a> &nbsp;·&nbsp; more at <a href="https://daleobrien.github.io">daleobrien.github.io</a></sub></p>

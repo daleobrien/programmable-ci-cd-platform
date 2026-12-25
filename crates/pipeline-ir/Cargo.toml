@@ -3,6 +3,7 @@ name = "pipeline-ir"
 description = "The versioned, provider-independent pipeline IR: types, parsing, validation and digest."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

@@ -3,6 +3,7 @@ name = "backend-github"
 description = "Compiles a pipeline to a GitHub Actions workflow."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]
