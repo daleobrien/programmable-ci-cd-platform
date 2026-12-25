@@ -1919,6 +1919,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "links"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2216,13 +2224,30 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 name = "pipe-cli"
 version = "0.1.0"
 dependencies = [
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-cloudwatchlogs",
+ "aws-sdk-dynamodb",
+ "aws-sdk-ec2",
+ "aws-sdk-s3",
+ "aws-sdk-sfn",
+ "aws-sdk-sqs",
+ "aws-sigv4",
+ "aws-smithy-types",
  "backend-github",
  "clap",
+ "control-plane",
  "ctrlc",
  "executor-local",
+ "getrandom 0.3.4",
+ "links",
  "pipeline-api",
  "pipeline-ir",
  "serde_json",
+ "tiny_http",
+ "tokio",
+ "ureq",
+ "worker",
 ]
 
 [[package]]
@@ -3448,6 +3473,7 @@ dependencies = [
  "control-plane",
  "executor-local",
  "getrandom 0.3.4",
+ "links",
  "pipeline-api",
  "pipeline-ir",
  "serde",

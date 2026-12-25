@@ -1,5 +1,6 @@
 //! `pipe`: checks a project's pipelines, and shows what they come to.
 
+mod aws;
 mod compile;
 mod graph;
 mod project;
@@ -76,7 +77,10 @@ fn run(args: Args) -> Result<ExitCode, String> {
         }
         Command::Run(options) => {
             let pipeline = choose(&pipelines, options.pipeline.as_deref())?;
-            return run::local(&project.root, pipeline, &options);
+            return match &options.aws {
+                Some(url) => aws::run(url, &project.root, pipeline, &options),
+                None => run::local(&project.root, pipeline, &options),
+            };
         }
         Command::Check => {
             if let Some(path) = difference(&pipelines, &project.evaluate(&program)?) {

@@ -1026,7 +1026,7 @@ programmable-ci/
 │   ├── executor-local/         # Local execution
 │   ├── control-plane/          # API, scheduler and recorder, as Lambda functions
 │   ├── infrastructure/         # CloudFormation templates and deployment
-│   ├── worker-agent/           # Machine-side agent
+│   ├── worker/                 # Runs a job on its own machine
 │   ├── cache/                  # Action cache and CAS interfaces
 │   └── cli/                    # User-facing CLI
 ├── images/
@@ -1040,7 +1040,7 @@ programmable-ci/
 └── Cargo.toml
 ```
 
-This is the eventual shape. `pipeline-ir`, which includes validation and graph logic, exists. So do `pipeline-api`, `executor-local`, `backend-github`, `control-plane`, `infrastructure`, `cli` and `examples/ecad`. Add others when a phase needs them.
+This is the eventual shape. `pipeline-ir`, which includes validation and graph logic, exists. So do `pipeline-api`, `executor-local`, `backend-github`, `control-plane`, `infrastructure`, `worker`, `links`, `cli` and `examples/ecad`. Add others when a phase needs them.
 
 ---
 
@@ -1223,7 +1223,7 @@ Differences from eCad's workflows to settle before replacing them:
 - **Brought forward from Phase 6:** ready-job detection, limits on concurrent jobs, and waking stalled runs. The guardrails and the test job needed them.
 - **Refused for now:** pipelines with a `concurrency` group, until Phase 6. That includes `ecad-ci` and `ecad-publish-web`.
 
-Before Phase 5: request quota increases for Spot and On-Demand CPUs, and for Lambda, which is limited to 10 functions at once in this account.
+CPU quotas in Melbourne are 128 for Spot and 256 for On-Demand, enough for one routing eval at a time. Lambda is limited to 10 functions at once in this account, which should be raised before many jobs run together.
 
 ### Phase 5 — Ephemeral EC2 execution
 
@@ -1252,6 +1252,22 @@ Before Phase 5: request quota increases for Spot and On-Demand CPUs, and for Lam
 - Show that job code cannot read another job's data or reach control-plane credentials.
 - Measure startup time and cost against section 2.4.
 - Measure a cold eCad build. If it dominates job time, bring dependency caches forward from Phase 8.
+
+**Progress**
+
+**Written, but not yet run on AWS.** Every deliverable exists and is tested against Moto on a Mac. No exit criterion is met until it is deployed, which starts real machines. [The AWS guide](docs/aws.md) says how it works and what is missing.
+
+Changes from the design:
+
+| Section | Planned | Built | Why |
+|---|---|---|---|
+| 9.1 | EC2 Fleet | One `RunInstances` request for each type and zone in turn | Each can be repeated safely, and the result is the same |
+| 9.2 | The machine shows its signed identity document | Its start-up script holds a secret that works once | It proves the same thing with less to check |
+| 9.2 | Short-lived STS credentials | A link for each file | No AWS credentials reach the machine at all |
+
+- **Brought forward from Phase 6:** retries, backoff, terminating orphans, and giving up a machine on a Spot notice. Jobs are retried by default, so the state machine needed them.
+- **Left for later:** secrets, containers and checkpoints. Dependency caches wait for the cold build to be measured.
+- **Also added:** `pipe run --aws`, to send a run and follow it.
 
 ### Phase 6 — Pipeline scheduler and orchestration
 

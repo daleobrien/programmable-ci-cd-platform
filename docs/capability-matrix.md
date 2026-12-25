@@ -1,6 +1,6 @@
 # Capability matrix: GitHub Actions and AWS
 
-What each backend can do with the [pipeline IR](../crates/pipeline-ir), checked against the providers' documentation on 25 December 2026. The GitHub column covers standard hosted runners, and is what `pipe compile --target github` does. The AWS column is this project's design: the platform limits are real, but only the [control plane](aws.md) is built, and it cannot run jobs yet.
+What each backend can do with the [pipeline IR](../crates/pipeline-ir), checked against the providers' documentation on 25 December 2026. The GitHub column covers standard hosted runners, and is what `pipe compile --target github` does. The AWS column is this project's design. [The AWS guide](aws.md#not-there-yet) lists the parts that are not built yet.
 
 | Level | Meaning | What the compiler does |
 |---|---|---|
@@ -72,7 +72,7 @@ Providers quote sizes loosely. A "16 GB" machine has less than 16 GiB available,
 | IR feature | GitHub | AWS |
 |---|---|---|
 | `push`, `pull_request` | **Full** | **No** until the GitHub App in Phase 7 |
-| `manual` with parameters | **Limited.** At most 25; the workflow must be on the default branch | **Full.** `pipe submit` |
+| `manual` with parameters | **Limited.** At most 25; the workflow must be on the default branch | **Full.** `pipe run --aws` |
 | `schedule` | **Limited.** Default branch only, every 5 minutes at most, may be late or dropped | **Full.** EventBridge |
 | Secrets for fork pull requests | Not provided | Fork runs are refused |
 

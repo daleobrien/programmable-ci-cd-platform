@@ -29,5 +29,5 @@ runuser -u pipe -- env -i HOME=/home/pipe PATH=/usr/local/bin:/usr/bin:/bin \
   RUSTUP_HOME=/opt/rustup bash -euxc '
     cargo --version; cargo clippy --version; cargo fmt --version
     git --version; cc --version; python3 --version; node --version; npm --version
-    ! sudo -n true
+    if sudo -n true; then exit 1; fi
   '

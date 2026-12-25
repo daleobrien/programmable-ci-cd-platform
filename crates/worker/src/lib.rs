@@ -13,12 +13,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use executor_local::{Outcome, Single, Stop, archive, sources};
+use links::Refused;
 use pipeline_ir::{Id, Origin, Scalar, Source, Start};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::api::{Api, Refused};
+use crate::api::Api;
 use crate::logs::Logs;
 
 pub struct Settings {
@@ -169,7 +170,7 @@ fn bring_inputs(api: &Api, single: &Single, stop: &Stop) -> Result<(), String> {
             Origin::Source(id) => match &single.pipeline.sources[id] {
                 source @ Source::Git { .. } => sources::take(source, None, &to)?,
                 Source::Triggering { keep_git } => {
-                    api.download(&link()?, &archive)?;
+                    links::download(&link()?, &archive)?;
                     archive::unpack(&archive, &to, true)?;
                     // One archive serves every source, with Git's folder if
                     // any of them wants it.
@@ -180,7 +181,7 @@ fn bring_inputs(api: &Api, single: &Single, stop: &Stop) -> Result<(), String> {
                 }
             },
             Origin::JobOutput(_) => {
-                api.download(&link()?, &archive)?;
+                links::download(&link()?, &archive)?;
                 let folder = to.parent().expect("it's in the state folder");
                 archive::unpack(&archive, folder, false)?;
             }
@@ -205,7 +206,7 @@ fn send_outputs(api: &Api, outputs: &[(Id, PathBuf)], state: &Path) -> Result<()
             });
         }
         let link = api.post("link", &json!({ "write": id }));
-        link.and_then(|link| api.upload(&link, &archive))
+        link.and_then(|link| links::upload(&link, &archive))
             .map_err(failed)?;
         let _ = std::fs::remove_file(&archive);
     }

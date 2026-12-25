@@ -17,18 +17,25 @@ const CANCELLED: u8 = 130;
 pub struct Options {
     /// Which pipeline, if there are several
     pub pipeline: Option<String>,
-    /// Run on this machine; there is nowhere else yet
-    #[arg(long, required = true)]
+    /// Run on this machine
+    #[arg(long, required_unless_present = "aws")]
     local: bool,
+    /// Run on the AWS platform at this address, with the credentials that the
+    /// `aws` command uses
+    #[arg(long, value_name = "URL", conflicts_with_all = ["local", "jobs", "external_effects", "no_cache"])]
+    pub aws: Option<String>,
+    /// Bring the outputs of a run on AWS to this folder
+    #[arg(long, value_name = "FOLDER", requires = "aws")]
+    pub outputs: Option<PathBuf>,
     /// Only these jobs, and those they wait for
     #[arg(long, value_delimiter = ',', value_name = "JOB,...")]
     jobs: Vec<String>,
     /// Give a parameter a value
     #[arg(long = "param", value_name = "NAME=VALUE", value_parser = pair)]
-    parameters: Vec<(String, String)>,
+    pub parameters: Vec<(String, String)>,
     /// Take a source from a folder on this machine
     #[arg(long = "source", value_name = "NAME=FOLDER", value_parser = pair)]
-    sources: Vec<(String, String)>,
+    pub sources: Vec<(String, String)>,
     /// Also run jobs that change something outside the run, such as a website
     #[arg(long)]
     external_effects: bool,

@@ -13,6 +13,7 @@ path = "src/main.rs"
 clap = { version = "4", features = ["derive"] }
 executor-local = { path = "../executor-local" }
 getrandom = "0.3"
+links = { path = "../links" }
 pipeline-ir = { path = "../pipeline-ir" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
