@@ -6,9 +6,11 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+flate2 = "1"
 pipeline-ir = { path = "../pipeline-ir" }
 rustix = { version = "1", features = ["fs", "process"] }
 sha2 = "0.10"
+tar = "0.4"
 
 [dev-dependencies]
 pipeline-api = { path = "../pipeline-api" }

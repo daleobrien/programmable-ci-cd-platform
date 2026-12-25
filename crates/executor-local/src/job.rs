@@ -50,43 +50,60 @@ impl From<String> for Trouble {
     }
 }
 
+/// Runs a job, trying again as often as it allows.
 pub fn run(shared: &Shared, id: &Id, stop: &Stop) -> Outcome {
-    let folder = shared.job_folder(id);
-    let log = match files::at(&folder, fs::create_dir_all(&folder))
-        .and_then(|()| files::at(&folder, File::create(folder.join("log"))))
-    {
-        Ok(log) => Mutex::new(log),
-        Err(why) => return Outcome::Failed(why),
-    };
-    let (listener, secrets, name) = (shared.listener.clone(), shared.secrets.clone(), id.clone());
-    let say: Sink = Arc::new(move |line: &str| {
-        let mut line = line.to_string();
-        for secret in secrets.values() {
-            for part in secret.lines().filter(|part| !part.trim().is_empty()) {
-                line = line.replace(part, "***");
-            }
-        }
-        // Held while telling the listener too, so both have the same order.
-        let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = writeln!(log, "{line}");
-        listener(Event::Line {
-            job: &name,
-            line: &line,
-        });
-    });
-    let job = &shared.pipeline.jobs[id];
-    let running = Running {
-        shared,
-        id,
-        job,
-        stop,
-        folder,
-        say,
-    };
-    running.attempts()
+    match Running::new(shared, id, stop) {
+        Ok(running) => running.attempts(),
+        Err(why) => Outcome::Failed(why),
+    }
 }
 
-impl Running<'_> {
+/// Runs one attempt at a job. Whether to try again is someone else's affair.
+pub fn run_once(shared: &Shared, id: &Id, stop: &Stop, attempt: u64) -> Outcome {
+    let running = match Running::new(shared, id, stop) {
+        Ok(running) => running,
+        Err(why) => return Outcome::Failed(why),
+    };
+    match running.attempt(attempt) {
+        Ok(()) => Outcome::Succeeded,
+        Err(Trouble::Stopped) => Outcome::Cancelled,
+        Err(Trouble::Failed(why) | Trouble::Broken(why)) => Outcome::Failed(why),
+    }
+}
+
+impl<'a> Running<'a> {
+    fn new(shared: &'a Shared, id: &'a Id, stop: &'a Stop) -> Result<Self, String> {
+        let folder = shared.job_folder(id);
+        files::at(&folder, fs::create_dir_all(&folder))?;
+        let log = Mutex::new(files::at(&folder, File::create(folder.join("log")))?);
+        let (listener, secrets, name) =
+            (shared.listener.clone(), shared.secrets.clone(), id.clone());
+        let say: Sink = Arc::new(move |line: &str| {
+            let mut line = line.to_string();
+            for secret in secrets.values() {
+                for part in secret.lines().filter(|part| !part.trim().is_empty()) {
+                    line = line.replace(part, "***");
+                }
+            }
+            // Held while telling the listener too, so both have the same order.
+            let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = writeln!(log, "{line}");
+            listener(Event::Line {
+                job: &name,
+                line: &line,
+            });
+        });
+        let job = &shared.pipeline.jobs[id];
+        Ok(Self {
+            shared,
+            id,
+            job,
+            stop,
+            folder,
+            say,
+        })
+    }
+
     fn attempts(&self) -> Outcome {
         let last = self.job.retry.command_failure + 1;
         for attempt in 1.. {

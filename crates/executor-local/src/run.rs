@@ -243,6 +243,59 @@ pub fn run(
     Ok(Schedule::new(shared, settings.host, chosen, left_out).run(stop))
 }
 
+/// One job of a run that something else schedules, such as the AWS platform.
+/// What it takes from sources and other jobs must already be in `state`.
+pub struct Single {
+    pub pipeline: Pipeline,
+    pub job: Id,
+    pub state: PathBuf,
+    pub start: Start,
+    pub secrets: BTreeMap<Id, String>,
+    pub run_id: String,
+    pub commit: String,
+    /// From 1.
+    pub attempt: u64,
+}
+
+impl Single {
+    /// Where the files of one of the job's inputs have to be.
+    pub fn input_path(&self, from: &Origin) -> PathBuf {
+        match from {
+            Origin::Source(id) => self.state.join("sources").join(id.as_str()),
+            Origin::JobOutput(from) => {
+                let folder = self.state.join("jobs").join(from.job.as_str());
+                output_path(&folder, &self.pipeline.jobs[&from.job], &from.output)
+            }
+        }
+    }
+
+    /// Where an output is, once the job has succeeded.
+    pub fn output_path(&self, output: &Id) -> PathBuf {
+        let folder = self.state.join("jobs").join(self.job.as_str());
+        output_path(&folder, &self.pipeline.jobs[&self.job], output)
+    }
+
+    /// Runs one attempt. Each line that the job prints goes to `listener`,
+    /// without any secret in it.
+    pub fn run(self, stop: &Stop, listener: impl Fn(&str) + Send + Sync + 'static) -> Outcome {
+        let shared = Shared {
+            pipeline: self.pipeline,
+            state: self.state,
+            use_caches: true,
+            listener: Arc::new(move |event| {
+                if let Event::Line { line, .. } = event {
+                    listener(line);
+                }
+            }),
+            start: self.start,
+            secrets: Arc::new(self.secrets),
+            run_id: self.run_id,
+            commit: self.commit,
+        };
+        job::run_once(&shared, &self.job, stop, self.attempt)
+    }
+}
+
 /// Closing the file isn't enough: a command being started on another thread
 /// has it open too for a moment.
 struct Lock(File);

@@ -18,13 +18,14 @@
 //! A job's folders are in the same place every time, because Cargo and other
 //! tools build again when paths change.
 
+pub mod archive;
 mod files;
 mod host;
 mod job;
 mod process;
 mod run;
-mod sources;
+pub mod sources;
 
 pub use host::Host;
 pub use process::Stop;
-pub use run::{Event, Finished, Outcome, Report, Settings, output_path, run, state_folder};
+pub use run::{Event, Finished, Outcome, Report, Settings, Single, output_path, run, state_folder};
