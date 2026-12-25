@@ -52,7 +52,7 @@ Runs in the same [`concurrency` group](writing-pipelines.md#starting-a-run) take
 pipe cancel <run> --aws <url>
 ```
 
-`pipe run --aws` prints this command, with the run filled in. It works from any folder, and waits until the run has stopped. **This has only been tested against Moto.**
+`pipe run --aws` prints this command, with the run filled in. It works from any folder, and waits until the run has stopped. It has [worked on AWS](#stopping-one-by-hand).
 
 - It stops jobs in the same way as a newer run does, above. A job that has no machine yet is not given one.
 - The jobs' reason says who stopped the run.
@@ -252,6 +252,10 @@ Also on 26 December 2026, five short runs in two groups, on `c8g.large` Spot mac
 | The newest | Started its job within a second of the last one ending, and succeeded |
 
 Nothing was left running or counted as in use. Not tried on AWS: cancelling a job whose machine is still starting.
+
+### Stopping one by hand
+
+The same day, `pipe cancel` stopped a run whose job was working, on a `c8g.large` Spot machine. The job was told 14 seconds later and had 2 seconds to tidy up. The command came back after 19 seconds, with the run cancelled and its `always` job not run. The machine was terminated, and nothing was counted as in use. Cancelling it again changed nothing.
 
 ### Testing a lost network
 

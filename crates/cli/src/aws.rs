@@ -48,7 +48,9 @@ fn stop(url: &str, run: &str) -> Result<ExitCode, String> {
     }
     let api = Api::new(url)?;
     api.call("POST", &format!("/runs/{run}/cancel"), None)?;
-    println!("asked run {run} to stop");
+    // If nobody is reading, the run still stops.
+    let say = |line: String| drop(writeln!(io::stdout(), "{line}"));
+    say(format!("asked run {run} to stop"));
     let ended = loop {
         let found = api.call("GET", &format!("/runs/{run}"), None)?;
         if found["status"] != "active" {
@@ -57,10 +59,10 @@ fn stop(url: &str, run: &str) -> Result<ExitCode, String> {
         thread::sleep(EVERY);
     };
     for (id, job) in ended["jobs"].as_object().into_iter().flatten() {
-        println!("{id} | {}", describe(job));
+        say(format!("{id} | {}", describe(job)));
     }
     let text = |name: &str| ended[name].as_str().unwrap_or_default();
-    println!("\n{} {}", text("pipeline"), text("status"));
+    say(format!("\n{} {}", text("pipeline"), text("status")));
     Ok(ExitCode::SUCCESS)
 }
 

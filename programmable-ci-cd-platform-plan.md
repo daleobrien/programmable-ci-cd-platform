@@ -1299,7 +1299,7 @@ Started:
 
 - **`concurrency` groups**, with `cancel_in_progress`. [The AWS guide](docs/aws.md#runs-that-mustnt-overlap) says how they behave. Waiting and cancelling [worked on AWS](docs/aws.md#runs-in-a-group) on 26 December 2026.
 - **`pipe run --aws --jobs`**, so that eCad's Linux jobs can run without its Mac one. Its core tests [passed on both architectures](docs/aws.md#ecads-core-tests-on-both-processors) on 26 December 2026.
-- **`pipe cancel`**, to stop a run by hand. Only tested against Moto.
+- **`pipe cancel`**, to stop a run by hand. It [worked on AWS](docs/aws.md#stopping-one-by-hand) on 26 December 2026.
 
 Still to do: queue priorities, checkpoints, and the same test pipelines run locally and on AWS.
 
