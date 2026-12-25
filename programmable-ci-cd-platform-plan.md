@@ -22,7 +22,7 @@ The system should not be designed as merely a GitHub Actions runner autoscaler. 
 The architecture combines useful ideas from:
 
 - **Dagger:** programmable pipelines, composability, typed operations and developer experience.
-- **Earthly:** explicit inputs and outputs, reproducibility, build targets and dependency graphs.
+- **Earthly** (no longer actively maintained; a design reference, not a dependency): explicit inputs and outputs, reproducibility, build targets and dependency graphs.
 - **Bazel:** action graphs, hermetic execution, content-addressable caching, incremental work and remote execution concepts.
 - **AWS Step Functions:** durable orchestration, retries, timeouts, state visibility and cleanup.
 - **AWS EC2 Spot:** inexpensive, elastic, short-lived compute with On-Demand fallback.
@@ -63,7 +63,35 @@ The platform should preserve portability where practical, while exposing provide
 - Guaranteeing bit-for-bit reproducibility for arbitrary shell commands.
 - Running untrusted multi-tenant workloads in shared containers without a stronger isolation boundary.
 - Reimplementing all provider-specific features in a lowest-common-denominator abstraction.
+- Running macOS jobs on AWS. EC2 Mac needs a dedicated host with a 24-hour minimum and has no Spot; macOS jobs run locally or on GitHub-hosted runners.
 - Building a large web UI before the compiler and runtime are proven.
+
+### 2.3 Why build this
+
+Existing tools cover large parts of this plan. The last column is what this project must do better to be worth building:
+
+| Alternative | Already provides | What this project must do better |
+|---|---|---|
+| Dagger | Programmable, containerised pipelines, local execution and caching, including a Rust SDK | Native provider output, whole-machine jobs, placement across Spot and architectures |
+| CodeBuild-hosted or third-party GitHub runners on AWS | Ephemeral AWS runners for existing workflows | Portable pipelines that are not tied to GitHub |
+| AWS Batch | Queues, job dependencies, Spot and retries | Per-job machine isolation, pipeline semantics, CI-grade logs and artefacts |
+
+The project goes ahead without a comparison trial, so the last column is a set of claims, not findings. The decision points at the end of R1 and R2 (section 17) test them against eCad, the first real workload (section 20).
+
+### 2.4 Success measures
+
+These are proposed starting targets. Confirm them in Phase 0 and replace them with measured baselines.
+
+| Measure | Proposed target |
+|---|---|
+| Evaluate, validate and graph the eCad pipeline, with a warm Cargo cache | Under 5 seconds |
+| Job dispatched to first command running, p95 | Under 120 seconds |
+| Worker still running after its job reaches a terminal state | Under 5 minutes, including after control-plane failure |
+| Jobs lost or stuck without a terminal state | Zero |
+| eCad routing eval: cost and elapsed time | Within 10% of the existing `eval_ec2.sh` script on the same instance type |
+| eCad routing eval: manual steps after a Spot interruption | None (today the user reruns with `--resume`) |
+
+eCad's repository is public, so standard GitHub-hosted runners cost it nothing. Lower cost than GitHub is therefore not a target for its ordinary CI jobs.
 
 ---
 
@@ -80,19 +108,20 @@ Examples:
 ```bash
 pipe compile --target github
 pipe compile --target gitlab
-pipe compile --target aws
+pipe compile --target github --check   # fail if committed output is stale
 ```
 
-The GitHub target produces workflow YAML and any required helper files. The GitLab target produces its native pipeline configuration. The AWS target can produce a deployment package or platform-specific execution plan.
+The GitHub target produces workflow YAML and any required helper files. The GitLab target produces its native pipeline configuration. AWS is not a compile target: it executes the IR directly (section 7.4). Use `pipe plan --target aws` to preview placement.
 
-Generated output should be deterministic and suitable for committing to source control.
+Generated output must be deterministic and is committed to source control, because GitHub reads workflows from the repository. Each file carries a "generated, do not edit" header with the IR and compiler versions, and CI runs `--check` to catch drift.
 
 ### 3.2 Execute directly
 
 A developer or automation system submits a pipeline to the platform:
 
 ```bash
-pipe submit pipeline.rs
+pipe submit
+pipe submit --jobs routing-eval        # selected jobs and their dependencies
 pipe status <run-id>
 pipe logs <run-id>
 pipe cancel <run-id>
@@ -106,10 +135,10 @@ The platform schedules the graph and executes its jobs using the configured back
 The same pipeline should be inspectable and, where possible, executable locally:
 
 ```bash
-pipe check pipeline.rs
-pipe graph pipeline.rs
-pipe plan pipeline.rs
-pipe run pipeline.rs --local
+pipe check
+pipe graph
+pipe plan
+pipe run --local
 ```
 
 Local execution is important for rapid feedback and for testing pipeline logic without provisioning cloud resources.
@@ -131,10 +160,12 @@ flowchart TD
     E --> J["Local execution backend"]
 
     I --> K["Submission API"]
-    K --> L["Job metadata store"]
-    K --> M["SQS queues"]
-    M --> N["Scheduler and dispatcher"]
-    N --> O["AWS Step Functions"]
+    K --> L["Run and job state<br/>DynamoDB"]
+    K --> M["SQS run events"]
+    M --> N["Scheduler"]
+    N <--> L
+    N --> O["Step Functions<br/>one execution per job"]
+    O -->|"job finished"| M
     O --> P["Compute provider"]
     P --> Q["EC2 Spot"]
     P --> R["EC2 On-Demand"]
@@ -188,41 +219,54 @@ Avoid designing a complex custom language before the semantics are understood. S
 
 A TypeScript frontend could be added later if JavaScript/TypeScript authoring is valuable. All frontends must compile to the same IR.
 
+#### How a pipeline is evaluated
+
+A pipeline is a small Cargo binary crate, by default in `.pipe/`, that depends on `pipeline-api` and writes IR to a file chosen by the CLI. `pipe` builds and runs it, then reads the IR.
+
+- **It is its own workspace.** `.pipe/Cargo.toml` has an empty `[workspace]` table, so it can sit inside a repository such as eCad without joining that project's workspace.
+- **Evaluation runs arbitrary code.** It happens on the developer's machine or inside an isolated worker, never in the API or scheduler. The submission API accepts only serialized IR and validates it again.
+- **Evaluation must be deterministic.** Commit the lockfile, pass parameters explicitly, and do not read the clock, network or undeclared environment variables. `pipe check` evaluates twice and compares the results.
+- **Rust compile time is a product risk.** Keep `pipeline-api` light on dependencies and measure cold and warm evaluation in Phase 1. If the section 2.4 target is missed, bring the TypeScript frontend forward.
+
 ### 5.2 Illustrative pipeline API
 
 The following is conceptual Rust-like pseudocode, not a proposed final API:
 
 ```rust
-pipeline("mars-release", |p| {
-    let source = p.checkout("main");
+pipeline("ecad", |p| {
+    let source = p.checkout(Revision::Triggering);
 
-    let linux = p.job("linux-build", |j| {
-        j.architecture(Architecture::X86_64);
-        j.cpu(8);
-        j.memory("16Gi");
+    let core = |name: &str, arch: Architecture| {
+        p.job(name, |j| {
+            j.requires(Resources::linux(arch).cpu(8).memory(GiB(16)));
+            j.workspace(&source);
+            j.run("cargo test --locked -p ecad-core -p ecad-api -p ecad-server -p ecad-eval");
+        })
+    };
+    let x86 = core("core-x86", Architecture::X86_64);
+    let arm = core("core-arm", Architecture::Aarch64);
 
-        j.run("cargo build --release");
-        j.run("cargo test --release");
-        j.artifact("target/release/mars");
+    let web = p.job("web", |j| {
+        j.requires(Resources::linux(Architecture::X86_64).cpu(8).memory(GiB(16)));
+        j.workspace(&source);
+        j.run("make web");
+        j.output("page", "build/web") // returns a typed output
     });
 
-    let arm = p.job("arm-build", |j| {
-        j.architecture(Architecture::Aarch64);
-        j.cpu(8);
-        j.run("cargo build --release");
-        j.artifact("target/release/mars");
-    });
-
-    p.parallel([linux, arm]);
-
-    p.job("release", |j| {
-        j.depends_on([linux, arm]);
-        j.run("./publish-release.sh");
+    p.job("publish-web", |j| {
+        j.when(p.param("publish").is_true());
+        j.workspace(&source);
+        j.input(&web, "build/web");     // data dependency
+        j.depends_on([&x86, &arm]);     // ordering only
+        j.secret("CLOUDFLARE_API_TOKEN");
+        j.interruption(OnInterruption::Fail); // not safe to repeat blindly
+        j.run("python3 web/fingerprint.py build/web build/site");
+        j.run("npx --yes wrangler@4 deploy --config web/wrangler.jsonc");
     });
 });
 ```
 
-The final API should make dependencies explicit or infer them from typed output references. Avoid relying on source-code order to imply dependencies unless the semantics are unambiguous.
+Dependencies come from typed output references, or from an explicit `depends_on` when there is ordering without data. Source order never implies a dependency, and independent jobs run in parallel without being declared parallel.
 
 ### 5.3 Core language concepts
 
@@ -264,6 +308,24 @@ This distinction is essential.
 The compiler should resolve loops, function calls, conditions that can be evaluated at compile time, and dynamic declarations into a graph with explicit nodes and edges. Runtime conditions remain explicit IR expressions.
 
 The scheduler should not need to execute arbitrary pipeline-language code to understand job dependencies.
+
+Rust's own `if` and `for` run at evaluation time. Runtime conditions use a small typed expression set, such as `when(x86.succeeded())`, limited to parameters, trigger data and upstream job status or outputs. Pointing users to the right one is a job for the API and its diagnostics.
+
+### 5.5 Core execution semantics
+
+These rules define what a pipeline means on every backend. A backend that cannot honour one must report it through the capability model.
+
+| Topic | Rule |
+|---|---|
+| Workspace | Actions in a job run in order and share one workspace. Jobs share nothing except declared inputs and outputs. |
+| Failure | The first failing action fails the job. Later actions are skipped unless marked `always`. |
+| Dependants | A job runs only if all its dependencies succeed. Otherwise it is skipped, and the skip propagates. |
+| Failure handling | A job may opt into `on_failure` or `always`, for cleanup and notifications. |
+| Run result | A run fails if any job fails, unless that job is marked `allow_failure`. |
+| Execution guarantee | Jobs run at least once, not exactly once. |
+| Command failure | Not retried unless the job declares a retry policy. |
+| Infrastructure loss | Retried by default within a limit. Jobs with side effects declare `OnInterruption::Fail`. |
+| Cancellation | Running actions receive a termination signal, then are killed after a grace period. Cancelled is distinct from failed. |
 
 ---
 
@@ -324,6 +386,8 @@ Distinguish:
 - **Preferences:** Optimisation hints, such as Spot preferred over On-Demand.
 - **Provider constraints:** Capabilities that only exist on a particular backend.
 
+Use one canonical name per concept in the IR: `aarch64` and `x86_64` for architecture, and integer bytes for memory. Backends translate to provider spellings such as `arm64`.
+
 ### 6.3 IR validation
 
 Before execution or code generation, validate:
@@ -347,6 +411,13 @@ Validation should report actionable source locations where possible.
 Version the IR from the beginning.
 
 Generated provider files, cached action metadata and persisted runs may outlive a compiler release. Define compatibility and migration rules rather than assuming all components always run the same version.
+
+Initial rules:
+
+- Serialize as canonical JSON with a published schema and a `major.minor` version. The IR digest is the SHA-256 of that form.
+- Reject unknown major versions. Reject unknown fields as well, so an older component never silently ignores new semantics.
+- A run is pinned to the IR it was submitted with. The control plane supports the current and previous major versions.
+- Job IDs come from user-assigned names, not position, so unrelated edits do not change them.
 
 ---
 
@@ -404,7 +475,7 @@ jobs:
   build:
     runs-on: [self-hosted, ephemeral-aws, rust, arm64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4   # generated output pins a full commit SHA
       - run: cargo build --release
 ```
 
@@ -431,6 +502,8 @@ The AWS backend should execute the IR directly rather than generate a GitHub wor
 
 It maps graph nodes to platform jobs, schedules eligible jobs, and uses the execution runtime described below.
 
+Source delivery is part of this contract. For a clean, pushed revision the control plane fetches the commit through the GitHub App and stores a source archive in S3. For local changes, `pipe submit` uploads an archive that honours `.gitignore`, and records the run as built from a dirty tree. Workers receive only the archive, never repository credentials.
+
 ### 7.5 Capability model
 
 Each backend should publish a capability description.
@@ -439,6 +512,7 @@ Example capabilities:
 
 ```text
 BackendCapabilities:
+  operating_systems: [linux]
   architectures: [x86_64, arm64]
   containers: true
   machine_isolation: true
@@ -469,13 +543,13 @@ Fail compilation for unsupported required semantics rather than silently generat
 |---|---|
 | Infrastructure as code | AWS CDK v2, TypeScript |
 | API | API Gateway + Lambda |
-| Job queue | SQS |
+| Run events | SQS with a dead-letter queue |
 | Job/run metadata | DynamoDB |
 | Durable orchestration | Step Functions Standard Workflows |
 | Compute | EC2 Spot and On-Demand |
 | Machine configuration | EC2 Launch Templates |
 | Container images | ECR |
-| Artefacts and cache objects | S3 |
+| IR, source, artefacts and cache objects | S3 |
 | Secrets | AWS Secrets Manager |
 | Logs and metrics | CloudWatch |
 | Notifications | EventBridge and/or SQS |
@@ -484,18 +558,19 @@ Use CDK constructs to define reusable components. Keep infrastructure deployment
 
 ### 8.2 Submission flow
 
-1. A user submits a pipeline or a provider adapter receives a request.
-2. The API authenticates and validates the request.
-3. The compiler resolves the pipeline to a versioned IR.
-4. The system creates a run record and job records in DynamoDB.
-5. Eligible jobs are placed on SQS.
-6. The scheduler selects an execution backend and capacity profile.
-7. Step Functions starts an execution for the appropriate lifecycle unit.
-8. The worker executes the assigned work.
-9. Logs, results and artefacts are persisted.
-10. The job and pipeline run statuses are updated.
-11. Dependants become eligible when their prerequisites succeed.
-12. The run completes, fails, or is cancelled.
+1. The CLI, or an isolated evaluation job, evaluates the pipeline to IR.
+2. The client uploads the IR and source archive to S3 and calls the API with an idempotency key.
+3. The API authenticates the caller and validates the IR. It never evaluates pipeline source.
+4. The API creates run and job records in DynamoDB and sends a `run-changed` event to SQS.
+5. The scheduler loads the run, finds jobs whose dependencies are satisfied, and applies concurrency limits and priority.
+6. For each admitted job it conditionally moves the record from `pending` to `dispatched`, then starts one Step Functions execution named after the run and job ID.
+7. The execution provisions a worker, waits for the result, and handles retries and cleanup.
+8. The execution writes the job's terminal state and sends another `run-changed` event.
+9. The scheduler repeats from step 5 until every job is terminal, then records the run result.
+
+A crash between the state change and the Step Functions call in step 6 is recovered by redelivery: the scheduler also starts `dispatched` jobs that have no execution, and the deterministic name prevents duplicates. If the name has already been used, treat the job as dispatched.
+
+**State ownership.** DynamoDB is the source of truth for runs and jobs. SQS messages are only wake-up signals, so losing, duplicating or reordering them cannot corrupt a run. The periodic reconciler re-sends the event for any active run that has not progressed, so a lost message delays a run rather than stalling it. Queue priority lives in DynamoDB because SQS has no message priorities.
 
 ### 8.3 Step Functions responsibilities
 
@@ -505,45 +580,33 @@ A representative job lifecycle:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Validate
-    Validate --> ResolveInputs
+    [*] --> ResolveInputs
     ResolveInputs --> CheckCache
-    CheckCache --> CompleteFromCache: Cache hit
-    CheckCache --> SelectCapacity: Cache miss
-    SelectCapacity --> LaunchWorker
+    ResolveInputs --> RecordResult: Input error
+    CheckCache --> RecordResult: Hit
+    CheckCache --> LaunchWorker: Miss or not cacheable
+    LaunchWorker --> LaunchWorker: No capacity, try next option
+    LaunchWorker --> RecordResult: Options exhausted
     LaunchWorker --> WaitForRegistration
     WaitForRegistration --> Execute
-    Execute --> CollectResults
-    CollectResults --> Complete
-    Execute --> RetryDecision: Retryable failure
-    RetryDecision --> SelectCapacity: Retry allowed
-    RetryDecision --> Failed: Retry exhausted
-    LaunchWorker --> CapacityFallback: Spot unavailable
-    CapacityFallback --> LaunchWorker
-    Execute --> Interrupted: Spot interruption
-    Interrupted --> RetryDecision
-    CompleteFromCache --> [*]
-    Complete --> [*]
-    Failed --> Cleanup
-    Complete --> Cleanup
-    Cleanup --> [*]
+    WaitForRegistration --> TerminateWorker: Registration timeout
+    Execute --> TerminateWorker: Finished, timed out, interrupted, cancelled or lost
+    TerminateWorker --> Decide
+    Decide --> LaunchWorker: Retry allowed
+    Decide --> RecordResult: Final outcome
+    RecordResult --> [*]
 ```
 
-The exact state machine should be refined during implementation.
+Every attempt passes through `TerminateWorker` before a retry or a final result, so no path leaves a worker behind. `CheckCache` always misses until Phase 8. The worker uploads outputs before reporting completion.
 
-Step Functions should handle:
+Design rules:
 
-- State transitions.
-- Retry policies and backoff.
-- Timeouts.
-- Capacity provisioning requests.
-- Waiting for completion notifications.
-- Spot interruption handling.
-- Cancellation.
-- Cleanup.
-- Failure recording.
-
-Do not keep a Lambda invocation alive while a build runs. Use event-driven completion or a Step Functions callback task token. Ensure callback tokens and execution state are handled securely.
+- **One retry owner.** The job's execution owns every attempt. The scheduler and the agent never retry a job.
+- **Waiting.** Do not keep a Lambda invocation alive while a build runs. `Execute` uses a callback task token with a heartbeat timeout.
+- **Tokens stay in the control plane.** The worker reports to the platform API, which looks up the token and calls Step Functions. Job code can therefore never obtain it.
+- **Cancellation.** Record the request in DynamoDB, then fail the callback with a `Cancelled` error so that the normal cleanup path runs. Do not use `StopExecution`, which skips the remaining states.
+- **Payloads.** State data is limited to 256 KiB. Pass S3 references, not IR, logs or results.
+- **History.** An execution fails at 25,000 history events. One execution per job with bounded retries stays far below this; heartbeats must not add states.
 
 ### 8.4 Job orchestration versus pipeline scheduling
 
@@ -551,12 +614,12 @@ Keep these responsibilities distinct:
 
 - **Pipeline scheduler:** Determines which graph nodes are ready and eligible to run.
 - **Job orchestrator:** Manages the lifecycle of one dispatched job or a well-defined execution unit.
-- **Compute provider:** Provisions and terminates the worker.
+- **Compute provider:** Provisions and terminates the worker when the job orchestrator asks.
 - **Worker agent:** Executes the assigned actions and reports progress/results.
 
 Avoid creating a separate Step Functions execution for every tiny shell command. A job should normally be the independently scheduled and retried unit. Multiple sequential steps can run inside one worker job.
 
-For very large fan-out pipelines, assess Step Functions Distributed Map or a queue-driven scheduler rather than creating an unbounded number of orchestration executions without considering quotas and cost.
+The queue-driven scheduler handles fan-out by admitting jobs only up to its concurrency limits, so a large graph does not create a matching burst of executions or instances.
 
 ---
 
@@ -576,6 +639,10 @@ Use:
 - On-Demand fallback according to job policy.
 - A small worker agent.
 - Instance termination after completion or timeout.
+
+Request capacity with EC2 Fleet in `instant` mode, which tries several instance types and Availability Zones in one synchronous call. Request Spot and On-Demand vCPU quota increases during Phase 4, since new accounts often start low.
+
+Termination has three independent layers: the job's state machine, a maximum-lifetime timer on the instance with shutdown behaviour set to `terminate`, and the periodic reconciler.
 
 ### 9.2 Worker agent
 
@@ -597,6 +664,17 @@ Responsibilities:
 
 The worker agent should be independent of the pipeline compiler.
 
+#### Worker identity and credentials
+
+Job code may gain root on its machine, for example through Docker. Assume it can read anything the agent can, and limit what that is worth:
+
+1. The instance launches without an instance profile.
+2. Before any job code runs, the agent sends its signed EC2 instance identity document to the API. The API checks it against the instance ID recorded at launch and returns a token for that one attempt. The exchange works once.
+3. The token allows only this attempt's calls: heartbeat, logs, input download, output upload and result.
+4. The API issues short-lived STS credentials restricted by session policy to the attempt's S3 prefix and log stream, and refreshes them on request. This avoids creating an IAM role per job.
+5. Declared secrets are fetched just before the action that needs them, passed by environment or file, and masked in logs. Masking is best effort, not a security control.
+6. The token is revoked when the attempt ends.
+
 ### 9.3 Runner profiles
 
 Provide configurable machine profiles rather than hardcoding one instance type.
@@ -608,6 +686,7 @@ Examples:
 | General | x86-64 | General builds and tests |
 | Rust ARM | Graviton ARM64 | Native ARM builds |
 | Heavy | x86-64 or ARM64 | High-memory compilation |
+| Compute | Graviton ARM64, up to 96 vCPUs | Long parallel runs, such as eCad's routing eval |
 | Docker | x86-64 or ARM64 | Container builds |
 | Custom | Configurable | Specialised toolchains |
 
@@ -627,7 +706,11 @@ Implement:
 - Retry on alternate Spot capacity or On-Demand according to policy.
 - Idempotent handling of duplicate events.
 
-Do not assume an interrupted job can resume exactly where it stopped. Initially, retry the job from its declared inputs. Add checkpointing only for workloads that justify it.
+AWS normally gives two minutes' notice, and sometimes none, so correctness must rest on the heartbeat timeout rather than the notice.
+
+Do not assume an interrupted job can resume exactly where it stopped. Initially, retry the job from its declared inputs, unless it declares `OnInterruption::Fail`. Jobs that must not be interrupted should also require On-Demand capacity.
+
+A job that can resume its own work may opt in to checkpointing. It declares a checkpoint path, which the agent uploads at an interval and on an interruption notice. The next attempt restores that path before the job starts, and the job continues from it. The platform moves the files; the job must be able to read a checkpoint that is slightly out of date. eCad's routing eval justifies this: runs can last hours, results are written one line per board, and `ecad-eval run --resume` already exists.
 
 ### 9.5 AMI creation
 
@@ -655,7 +738,12 @@ This allows GitHub Actions to delegate expensive or specialised work to AWS with
 
 ### 10.3 Ephemeral self-hosted runner integration
 
-For jobs that need to appear as normal GitHub Actions jobs:
+For jobs that need to appear as normal GitHub Actions jobs, there are two ways to learn about demand:
+
+- **Runner scale set client:** GitHub's standalone Go client (`actions/scaleset`, public preview since February 2026) polls for jobs and needs no webhook endpoint. It needs a long-running process and adds Go to the stack.
+- **`workflow_job` webhooks:** Fits the serverless design, but depends on timely delivery and needs a reconciler for missed events.
+
+Choose at the start of Phase 7, based on the client's maturity at that point. The webhook flow is:
 
 1. Receive and validate GitHub `workflow_job` webhooks.
 2. Identify queued jobs and their labels.
@@ -665,6 +753,11 @@ For jobs that need to appear as normal GitHub Actions jobs:
 6. Register the runner and accept one job.
 7. Observe completion or failure.
 8. Terminate the instance and clean up registration.
+9. Periodically list queued jobs through the GitHub API to recover missed webhooks.
+
+GitHub may assign a runner to any queued job with matching labels, not necessarily the one that triggered the launch. Track runner capacity per label set, not a fixed job-to-instance pairing.
+
+**Pricing risk:** GitHub announced a $0.002 per minute charge for self-hosted runner use in December 2025, then postponed it without a new date. Check the current position before Phase 7 and include it in cost comparisons. Direct execution (section 3.2) avoids it.
 
 Use GitHub's documented ephemeral runner approach. Never treat a normal long-lived registration token as a durable credential.
 
@@ -675,9 +768,9 @@ Use GitHub's documented ephemeral runner approach. Never treat a normal long-liv
 - Store private keys in Secrets Manager.
 - Use short-lived credentials where supported.
 - Do not place GitHub credentials in AMIs or logs.
-- Restrict worker IAM roles to the current job's needs.
+- Give GitHub runner workers no AWS credentials by default. They cannot use the agent token flow in section 9.2, so jobs that need AWS should use GitHub's OIDC federation.
 - Avoid sharing a writable workspace between unrelated jobs.
-- Define a clear trust boundary for repository-controlled code.
+- Do not run pull requests from forks on this fleet until the trust levels in section 12 are enforced.
 
 ---
 
@@ -699,6 +792,10 @@ Every cacheable action should declare:
 - Output paths.
 
 Undeclared dependencies make cache correctness unreliable.
+
+**Granularity.** Actions in a job share a mutable workspace, so an earlier step can affect a later one without declaring it. The first cache therefore works on whole jobs: the key covers the job's full action list, and a hit skips the worker entirely. Caching individual actions waits until actions can run in isolated workspaces with enforced inputs.
+
+Dependency caches, such as the Cargo registry and `target/`, are a separate and simpler feature. They speed up a job but never replace its result, and they are likely to help eCad sooner.
 
 ### 11.2 Action cache key
 
@@ -726,6 +823,8 @@ Use:
 - S3 initially as the storage layer.
 - DynamoDB or another suitable index for action metadata.
 
+**Cache trust.** A writer can poison every later reader. Only trusted runs, such as those on protected branches, write to the shared cache. Other runs may read it, subject to the trust levels in section 12, but write only to their own namespace. Verify digests on download, and never cache failed jobs.
+
 A cache hit should allow a job to retrieve outputs without provisioning expensive compute where all required outputs are already available.
 
 ### 11.4 Hermeticity levels
@@ -752,16 +851,30 @@ It may be valuable to implement compatible interfaces later, but do not adopt th
 
 Security must be part of the architecture, not a later enhancement.
 
+### Trust levels
+
+Each run gets a trust level at submission, from its trigger and submitter, never from the pipeline itself.
+
+| Level | Example | Secrets | Shared cache | AWS roles |
+|---|---|---|---|---|
+| Trusted | Protected branch, authorised operator | Declared secrets | Read and write | Declared roles |
+| Internal | Branch or pull request by a repository member | Non-production only | Read only | None by default |
+| Untrusted | Pull request from a fork | None | Read only, public data only | None |
+
+The first release supports a single organisation and the first two levels. Untrusted runs are rejected until their isolation is tested.
+
 ### Initial requirements
 
 - Use dedicated ephemeral EC2 instances for untrusted or repository-controlled workloads.
-- Give each job a narrowly scoped instance role.
+- Give each attempt narrowly scoped, short-lived credentials (section 9.2).
+- Authenticate CLI users with IAM-signed API requests at first; add organisation sign-in when there are users without AWS access.
 - Do not share credentials across unrelated jobs.
 - Keep control-plane credentials away from build processes.
 - Separate control-plane and worker subnets/security groups where practical.
 - Encrypt S3 objects and DynamoDB data.
 - Apply retention policies to logs and artefacts.
-- Restrict network egress where practical.
+- Allow no inbound connections to workers, and restrict egress where practical.
+- Use an S3 gateway endpoint, and compare NAT gateway cost with public subnets that have no inbound rules.
 - Validate all external webhook and API requests.
 - Make cleanup robust against failures and duplicate events.
 
@@ -817,7 +930,7 @@ pipe inspect <job-id>
 - Queue messages must tolerate at-least-once delivery.
 - Worker completion events must be authenticated and correlated.
 - Cleanup must run after success, failure, timeout, cancellation and interruption.
-- A periodic reconciler should detect orphaned instances and stale job records.
+- A periodic reconciler should detect orphaned instances, stale job records and stalled runs.
 - Use explicit state transitions and reject invalid transitions.
 
 ---
@@ -849,6 +962,14 @@ Initial policy:
 5. Terminate workers promptly.
 6. Record resource usage and cost estimates.
 
+Spending guardrails, required before the first shared deployment:
+
+- A default and maximum timeout for every job.
+- Limits on concurrent jobs and vCPUs, per run and for the platform.
+- Run and job tags on every instance, for cost attribution.
+- An AWS Budgets alert, and a switch that stops new dispatches.
+- S3 lifecycle rules for source archives, artefacts, logs and cache objects.
+
 Avoid sophisticated predictive scheduling until actual workload data exists.
 
 ---
@@ -862,15 +983,16 @@ Avoid sophisticated predictive scheduling until actual workload data exists.
 | CLI | Rust | Portable, fast executable |
 | Worker agent | Rust | Small and efficient |
 | Infrastructure | AWS CDK v2 / TypeScript | AWS-native infrastructure definitions |
-| API handlers | Lambda, initially TypeScript or Rust | Small event-driven functions |
+| API and scheduler | Lambda in Rust | Reuses IR validation and graph logic |
+| Other Lambda glue | TypeScript or Rust | Whichever is simpler |
 | Orchestration | Step Functions Standard | Durable lifecycle and visibility |
-| Queue | SQS | Decoupling and buffering |
+| Queue | SQS | Scheduler wake-ups and buffering |
 | Metadata | DynamoDB | Serverless operational state |
 | Object storage | S3 | Artefacts and cache objects |
 | Container registry | ECR | Runtime images |
 | Monitoring | CloudWatch | AWS-native logs and metrics |
 
-Do not force Rust into every AWS integration. TypeScript Lambda functions may be simpler for CDK-adjacent orchestration code. Keep the core compiler, IR and worker agent in Rust.
+Anything that interprets the IR must use the Rust crates, so that validation and graph rules exist only once. Beyond that, do not force Rust into every AWS integration. TypeScript Lambda functions may be simpler for CDK-adjacent orchestration code. Keep the core compiler, IR and worker agent in Rust.
 
 ---
 
@@ -909,19 +1031,29 @@ programmable-ci/
 │   └── bootstrap/
 ├── examples/
 │   ├── rust-project/
-│   ├── mars/
+│   ├── ecad/
 │   └── multi-architecture/
 ├── docs/
 └── Cargo.toml
 ```
 
-The exact crate boundaries should follow implementation experience. Avoid splitting every small module into its own crate prematurely.
+This is the eventual shape. Start Phase 1 with three crates: `pipeline-api`, `pipeline-ir` (including validation and graph logic) and `cli`. Add others when a phase needs them.
 
 ---
 
 ## 17. Phased implementation plan
 
 The plan deliberately validates the language and IR before investing heavily in AWS infrastructure.
+
+| Release | Phases | Useful result | Decision before continuing |
+|---|---|---|---|
+| R1: Compiler | 0–3 | eCad's CI runs locally and on GitHub Actions from one definition | Is this better than eCad's current YAML and Makefile? |
+| R2: AWS runtime | 4–6 | eCad's Linux jobs and routing eval run on Spot workers | Does it replace `eval_ec2.sh`, and meet the targets? |
+| R3: GitHub runners | 7 | Existing workflows can use the AWS fleet | Is there a private repository that needs it? |
+| R4: Caching | 8 | Unchanged jobs are skipped safely | Which providers or features come next? |
+| Later | 9–10 | More providers and advanced features | — |
+
+R3 and R4 both depend on R2 but not on each other. **Do R4 first unless another project needs R3:** eCad already has free GitHub-hosted runners, and GitHub advises against self-hosted runners on public repositories. Estimate each release when its predecessor is finished; the plan gives no dates because team size is not yet known.
 
 ### Phase 0 — Research and architecture decisions
 
@@ -935,6 +1067,8 @@ The plan deliberately validates the language and IR before investing heavily in 
 - Decide the initial portability boundary.
 - Write an IR schema and versioning proposal.
 - Define a small set of representative pipelines.
+- Record eCad baselines: CI duration per job, and one `core` routing eval through `eval_ec2.sh` with its duration, cost and instance type.
+- Confirm which eCad crates pass their tests on Linux, on both architectures.
 
 **Exit criteria**
 
@@ -942,6 +1076,7 @@ The plan deliberately validates the language and IR before investing heavily in 
 - Explicit decisions on job/action boundaries.
 - A first capability matrix for GitHub and AWS.
 - A list of semantics that are intentionally out of scope.
+- Confirmed targets for section 2.4.
 
 ### Phase 1 — Pipeline API and IR prototype
 
@@ -955,6 +1090,7 @@ The plan deliberately validates the language and IR before investing heavily in 
 - Dependency graph construction.
 - Cycle detection and validation.
 - Text and Mermaid graph output.
+- Pipeline crate evaluation through the CLI (section 5.1).
 
 **Exit criteria**
 
@@ -962,6 +1098,7 @@ The plan deliberately validates the language and IR before investing heavily in 
 - Produce a deterministic IR document.
 - Reject invalid dependencies and unsupported declarations.
 - Visualise the graph.
+- Measure cold and warm evaluation time against the target.
 
 ### Phase 2 — Local executor
 
@@ -978,8 +1115,9 @@ The plan deliberately validates the language and IR before investing heavily in 
 
 **Exit criteria**
 
-- Run a real Rust project pipeline locally.
-- Demonstrate parallel x86/ARM-targeted build definitions, even if local hardware only executes a subset.
+- Run eCad's macOS and platform-neutral jobs locally on a Mac.
+- Run jobs the host can satisfy in parallel, and report other jobs as skipped with a reason, such as Linux jobs on a Mac.
+- Fail when a job reads a file from another job that it did not declare as an input.
 - Correctly report success, failure and cancellation.
 
 ### Phase 3 — GitHub Actions compiler
@@ -993,13 +1131,14 @@ The plan deliberately validates the language and IR before investing heavily in 
 - Artefact handling.
 - Timeouts and supported retry handling.
 - Trigger mapping.
-- Provider capability validation.
+- Backend capability model and validation (section 7.5).
+- `pipe compile --check` for drift.
 - Golden-file tests for generated workflows.
 
 **Exit criteria**
 
 - Compile the same example pipeline into valid GitHub Actions YAML.
-- Run it in GitHub Actions.
+- Run it in GitHub Actions, including the macOS job, and match the checks in eCad's hand-written `build.yml`.
 - Document any semantic differences or unsupported features.
 
 ### Phase 4 — AWS infrastructure foundation
@@ -1021,13 +1160,15 @@ The plan deliberately validates the language and IR before investing heavily in 
 - Deploy and destroy the platform reliably using CDK.
 - Submit a test job and observe its persisted lifecycle.
 - Verify idempotent API and queue handling.
+- Spending guardrails (section 14) are active.
 
 ### Phase 5 — Ephemeral EC2 execution
 
 **Deliverables**
 
 - Worker agent in Rust.
-- Initial Linux x86-64 AMI.
+- Linux x86-64 and ARM64 AMIs, built from one definition.
+- Job-level state machine: launch, wait, terminate and record.
 - EC2 Launch Template.
 - Spot instance provisioning.
 - On-Demand fallback.
@@ -1044,7 +1185,9 @@ The plan deliberately validates the language and IR before investing heavily in 
 - Execute a command.
 - Retrieve logs and outputs.
 - Terminate the instance after completion.
-- Demonstrate cleanup after a simulated failure.
+- Demonstrate cleanup after the agent is killed, the network is cut, and the state machine is stopped by hand.
+- Show that job code cannot read another job's data or reach control-plane credentials.
+- Measure startup time and cost against section 2.4.
 
 ### Phase 6 — Pipeline scheduler and orchestration
 
@@ -1053,10 +1196,10 @@ The plan deliberately validates the language and IR before investing heavily in 
 - Ready-job detection from the IR graph.
 - Concurrency limits.
 - Queue priorities.
-- Job-level Step Functions lifecycle.
-- Retry and backoff policies.
+- Scheduler driven by `run-changed` events.
+- Retry and backoff policies in the job state machine.
 - Timeouts and cancellation.
-- Spot interruption handling.
+- Spot interruption handling, with opt-in checkpoints (section 9.4).
 - Orphan-resource reconciliation.
 - Pipeline-level completion aggregation.
 
@@ -1065,15 +1208,18 @@ The plan deliberately validates the language and IR before investing heavily in 
 - Execute a multi-job DAG with parallel branches.
 - Retry a failed job according to policy.
 - Recover from a Spot interruption.
-- Ensure downstream jobs only run when dependencies succeed.
+- Match the semantics in section 5.5, checked by running the same test pipelines locally and on AWS.
+- Survive duplicated, reordered and dropped SQS messages.
+- Run eCad's Linux jobs on both architectures.
+- Complete a `core` routing eval across a forced interruption, without manual steps and without routing finished boards again.
 
 ### Phase 7 — GitHub ephemeral runner integration
 
 **Deliverables**
 
 - GitHub App integration.
-- Webhook validation and deduplication.
-- `workflow_job` event handling.
+- Demand detection through the scale set client or webhooks (section 10.3).
+- If webhooks: validation, deduplication and missed-event recovery.
 - Label-to-runner-profile mapping.
 - Ephemeral/JIT runner configuration.
 - EC2 runner launch and registration.
@@ -1091,7 +1237,10 @@ The plan deliberately validates the language and IR before investing heavily in 
 
 **Deliverables**
 
-- Declared action inputs and outputs.
+- Dependency caches for common toolchains.
+- Whole-job result cache (section 11.1).
+- Enforcement of declared inputs and outputs for cacheable jobs.
+- Cache write rules by trust level.
 - Content digest calculation.
 - Toolchain and environment identity.
 - Action cache interface.
@@ -1103,7 +1252,8 @@ The plan deliberately validates the language and IR before investing heavily in 
 **Exit criteria**
 
 - Repeated execution with identical declared inputs reuses results.
-- A changed input invalidates the appropriate action.
+- A changed input invalidates the affected job and the jobs that consume its changed outputs.
+- A lower-trust run cannot alter what a trusted run reads.
 - Cache objects can be reused across different ephemeral workers.
 - Non-hermetic actions are not incorrectly cached.
 
@@ -1112,12 +1262,9 @@ The plan deliberately validates the language and IR before investing heavily in 
 **Deliverables**
 
 - GitLab CI compiler.
-- Backend capability model.
 - AWS Batch adapter evaluation and, if useful, implementation.
 - More runner profiles and instance types.
-- ARM64/Graviton AMI.
-- Local and remote execution parity tests.
-- Provider conformance test suite.
+- Provider conformance suite, extending the parity tests from Phase 6.
 
 **Exit criteria**
 
@@ -1134,7 +1281,8 @@ Potential later work:
 - Remote execution protocol compatibility.
 - Firecracker microVM isolation.
 - Warm worker capacity.
-- Shared build caches.
+- Isolated action workspaces and action-level caching.
+- Untrusted fork pull requests.
 - Cross-run incremental execution.
 - Cost-aware scheduling.
 - Predictive capacity management.
@@ -1200,37 +1348,59 @@ Potential later work:
 | Cache returns incorrect results | Hermeticity classification and conservative cache keys |
 | Untrusted code compromises workers | Dedicated ephemeral machines and least-privilege IAM |
 | Duplicate events launch duplicate workers | Idempotency keys, conditional state transitions and reconciliation |
+| Existing tools already solve the problem | Decision points after R1 and R2, judged against eCad's current YAML and `eval_ec2.sh` |
+| eCad alone does not justify the AWS runtime | R1 is useful without it; the routing eval must show a gain at the end of R2 |
+| Rust authoring feels slow or heavy | Measure evaluation time in Phase 1; TypeScript frontend as fallback |
+| Interrupted jobs repeat side effects | `OnInterruption::Fail` and On-Demand for publishing and deployment |
+| Untrusted run poisons the cache | Write access by trust level and digest verification |
+| Runaway cost | Timeouts, quotas, budget alert and three termination layers |
 | Infrastructure complexity grows too early | Validate compiler and local executor before full AWS deployment |
 | Provider differences undermine portability | Explicit capability negotiation and provider-specific escape hatches |
 
 ---
 
-## 20. Initial proof of concept: MARS
+## 20. First workload: eCad
 
-Use the MARS project as the first realistic example because it provides meaningful Rust compilation, testing, architecture and performance workloads.
+[eCad](https://github.com/daleobrien/eCad) is a schematic and PCB editor in Rust, with a macOS app, a WebAssembly build, a headless server and a routing evaluation tool. It suits this project because its jobs need three different kinds of machine, and it already uses EC2 Spot through a purpose-built script.
 
-A useful first pipeline would:
+### What exists today
 
-1. Check out the source revision.
-2. Run formatting and static checks.
-3. Build and test on Linux x86-64.
-4. Build and test on ARM64.
-5. Run selected compression benchmarks.
-6. Collect binaries and benchmark results.
-7. Publish or retain the outputs.
+| Work | Where it runs | Baseline |
+|---|---|---|
+| Format, build, test, clippy, app bundle | GitHub-hosted macOS | Recent successful runs took 4–7 minutes |
+| Web build | GitHub-hosted Ubuntu | Not yet measured |
+| Publish web | GitHub-hosted Ubuntu, started by hand, with a Cloudflare token | Not yet measured |
+| Routing eval | One EC2 Spot machine through `scripts/aws/eval_ec2.sh` | eCad's docs: `core` split at 64 jobs takes at most about 100 minutes and costs a dollar or two on `c8g.24xlarge` |
 
-Initially execute locally and generate GitHub Actions YAML. Then execute the same IR on AWS Spot instances.
+### Target pipeline
 
-This provides a practical way to validate:
+| Job | Needs | Runs on | Notes |
+|---|---|---|---|
+| `mac-app` | macOS | Local Mac, GitHub | `make check`, then `make app`; produces `eCad.app` |
+| `core-x86`, `core-arm` | Linux, each architecture | GitHub, AWS | The four crates without a GUI. New coverage: CI runs these tests only on macOS today |
+| `web` | Linux x86-64 | GitHub, AWS | `make web`; produces `build/web` |
+| `routing-cases` | Any platform | Anywhere | `ecad-eval cases`; takes seconds and needs no corpus |
+| `routing-eval` | Linux ARM64, up to 96 vCPUs | AWS | Started by hand; takes the split and arguments as parameters; checkpoints its results |
+| `publish-web` | Linux, Cloudflare token | GitHub first, AWS later | Started by hand from `main`; consumes the `web` output; `OnInterruption::Fail` |
 
-- Pipeline expressiveness.
-- Parallel graph execution.
-- Resource requirements.
-- Provider compilation.
-- Cross-architecture execution.
-- Artefact handling.
-- Caching.
-- Spot lifecycle and recovery.
+No single backend runs everything. GitHub runs the CI jobs, including macOS. AWS runs the Linux jobs and the eval. Submitting the full pipeline to AWS must fail with a clear message about `mac-app`; `--jobs` selects a subset, and the run is marked partial.
+
+### What eCad demands of the design
+
+- **Pinned toolchain.** eCad uses a dated nightly from `rust-toolchain.toml`. Workers install what that file names, with AMIs only pre-warming common versions. The toolchain is part of the cache key.
+- **External inputs.** The eval reads a separate corpus repository. Declare it as an input pinned to a commit. Its boards keep their own licences, so do not publish them as artefacts.
+- **Artefact fidelity.** `eCad.app` is a signed bundle. Preserve directory structure, executable bits and symlinks, by using an archive where a provider's artefact store does not.
+- **Comparable results.** Timings are only comparable on the same instance type, and floating-point differences between platforms can slightly change routed copper. Pin the eval's instance type, disable substitution, and record the type with the results.
+- **Quota.** eCad's docs give a 128-vCPU Spot quota in both Melbourne and Sydney. One 96-vCPU eval nearly fills a region, so comparisons need two regions, a larger quota or sequential runs.
+- **Long jobs.** The script allows 30 hours by default. Job timeouts, the instance lifetime timer and credential refresh must support that.
+- **Proven behaviour to keep.** Carry over the script's price estimate and confirmation, shutdown timer, periodic result pulls and resume.
+
+### Order of adoption
+
+1. Express the CI jobs, run them locally on a Mac, and generate a workflow alongside the existing `build.yml`.
+2. Replace `build.yml` once both have agreed for a period of normal work.
+3. Run the Linux jobs on AWS to prove the runtime.
+4. Move the routing eval, keeping `eval_ec2.sh` until results and cost match.
 
 Do not make the first proof of concept depend on a complete distributed cache or sophisticated scheduler.
 
@@ -1238,26 +1408,36 @@ Do not make the first proof of concept depend on a complete distributed cache or
 
 ## 21. Initial acceptance criteria
 
-The first meaningful end-to-end release should demonstrate all of the following:
+### R1: Compiler
 
 - [ ] A pipeline can be authored using a Rust API.
-- [ ] The compiler creates a versioned, serializable IR.
-- [ ] The IR represents a dependency graph.
-- [ ] Invalid graphs and unsupported features are rejected.
+- [ ] The compiler creates a versioned, serializable IR, and repeated evaluation gives the same digest.
+- [ ] Invalid graphs and unsupported features are rejected with a useful message.
 - [ ] The graph can be visualised.
-- [ ] The pipeline can execute locally.
-- [ ] The same pipeline can compile to GitHub Actions YAML.
-- [ ] Generated GitHub Actions workflows execute successfully.
-- [ ] The AWS CDK application deploys the required infrastructure.
-- [ ] A submitted job is tracked in DynamoDB.
-- [ ] Step Functions orchestrates its lifecycle.
-- [ ] An EC2 Spot worker is provisioned.
-- [ ] The worker executes a job and returns logs and artefacts.
-- [ ] The worker is terminated after completion.
-- [ ] Failure, cancellation and interruption trigger cleanup.
-- [ ] Independent jobs execute concurrently.
-- [ ] A GitHub ephemeral runner can execute a normal GitHub Actions job.
-- [ ] The architecture allows another provider backend without changing the canonical IR.
+- [ ] eCad's macOS and platform-neutral jobs run locally on a Mac, concurrently where independent.
+- [ ] The same pipeline compiles to GitHub Actions YAML that performs every check in eCad's current `build.yml`.
+
+### R2: AWS runtime
+
+- [ ] The CDK application deploys and destroys cleanly.
+- [ ] eCad's Linux jobs run on x86-64 and ARM64 Spot workers from the same definition.
+- [ ] A `core` routing eval matches `eval_ec2.sh` in results, and meets the cost and time target.
+- [ ] A routing eval resumes by itself after a Spot interruption.
+- [ ] Submitting the macOS job to AWS fails with a clear message.
+- [ ] Logs and artefacts can be retrieved through the CLI.
+- [ ] Success, failure, timeout, cancellation and interruption all end in the correct state with no worker left running.
+- [ ] A job marked `OnInterruption::Fail` is never repeated after an interruption.
+- [ ] Job code cannot access another job's data or control-plane credentials.
+- [ ] Startup time and cost are measured against section 2.4.
+
+### R3: GitHub runners
+
+- [ ] A normal GitHub Actions job runs on a single-use AWS runner.
+- [ ] A missed event does not leave a job queued indefinitely.
+
+### Throughout
+
+- [ ] A new provider backend can be added without changing the canonical IR.
 
 ---
 
@@ -1276,6 +1456,17 @@ Some decisions are expensive to change later. Resolve these early:
 9. **Add caching only after inputs and outputs are reliable.**
 10. **Add advanced scheduling only after real workload measurements.**
 
+### Open questions
+
+| Question | Needed by | Working assumption |
+|---|---|---|
+| Who will use this besides eCad? | Phase 0 | One organisation, trusted contributors |
+| How many people will build it, and is there a deadline? | Phase 0 | Small team, no fixed date |
+| Should fork pull requests to eCad, which is public, ever use AWS? | Phase 7 | No; they stay on GitHub-hosted runners |
+| Should Linux jobs run locally on a Mac, through containers? | Phase 2 | Skip them locally at first; add containers if it slows development |
+| Which AWS region and account will host the platform? | Phase 4 | Melbourne (`ap-southeast-4`), as eCad's script prefers, once every service in section 8.1 is confirmed there; a dedicated account |
+| What is the monthly AWS budget? | Phase 4 | Must be set before deployment |
+
 ---
 
 ## 23. Final recommendation
@@ -1286,10 +1477,9 @@ The most important differentiator is the separation of concerns:
 
 - The authoring language expresses intent.
 - The compiler produces a canonical graph.
-- The optimiser analyses dependencies and safe reuse opportunities.
 - Provider backends generate native CI configurations.
 - The scheduler chooses where work should run.
-- Step Functions manages durable execution lifecycles.
+- Step Functions manages the durable lifecycle of each job, while DynamoDB holds run state.
 - Ephemeral AWS workers provide cost-effective compute.
 - The cache and artifact layers make execution reusable and resilient.
 
@@ -1301,10 +1491,10 @@ The first milestone should not be an AWS deployment.
 
 It should be a small Rust prototype that can:
 
-1. Define a real MARS pipeline.
+1. Define eCad's CI pipeline.
 2. Compile it to a canonical IR.
 3. Validate and visualise its dependency graph.
-4. Execute it locally.
+4. Execute the jobs a Mac can run locally.
 5. Generate GitHub Actions YAML.
 
 Once that works, add the AWS execution backend and Step Functions orchestration.
