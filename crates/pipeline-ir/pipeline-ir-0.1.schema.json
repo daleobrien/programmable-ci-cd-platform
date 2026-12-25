@@ -1,0 +1,1060 @@
+{
+  "$defs": {
+    "Action": {
+      "additionalProperties": false,
+      "description": "One command. The first to fail fails its job.",
+      "properties": {
+        "command": {
+          "$ref": "#/$defs/Command"
+        },
+        "env": {
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[A-Za-z_][A-Za-z0-9_]*$": {
+              "$ref": "#/$defs/Value"
+            }
+          },
+          "type": "object"
+        },
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "run_on": {
+          "$ref": "#/$defs/RunOn"
+        },
+        "working_directory": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RelPath"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Null is the workspace itself."
+        }
+      },
+      "required": [
+        "id",
+        "command",
+        "working_directory",
+        "env",
+        "run_on"
+      ],
+      "type": "object"
+    },
+    "Arch": {
+      "enum": [
+        "x86_64",
+        "aarch64",
+        "any"
+      ],
+      "type": "string"
+    },
+    "CacheBase": {
+      "enum": [
+        "workspace",
+        "home"
+      ],
+      "type": "string"
+    },
+    "CachePath": {
+      "additionalProperties": false,
+      "properties": {
+        "base": {
+          "$ref": "#/$defs/CacheBase"
+        },
+        "path": {
+          "$ref": "#/$defs/RelPath"
+        }
+      },
+      "required": [
+        "base",
+        "path"
+      ],
+      "type": "object"
+    },
+    "Capacity": {
+      "enum": [
+        "spot_preferred",
+        "on_demand"
+      ],
+      "type": "string"
+    },
+    "Checkpoint": {
+      "additionalProperties": false,
+      "description": "Files saved while a job runs, and put back before its next attempt. The\njob must cope with a copy taken part way through a write.",
+      "properties": {
+        "interval_seconds": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "$ref": "#/$defs/RelPath"
+        }
+      },
+      "required": [
+        "path",
+        "interval_seconds"
+      ],
+      "type": "object"
+    },
+    "Command": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Run by bash with errexit, nounset and pipefail.",
+          "properties": {
+            "kind": {
+              "const": "shell",
+              "type": "string"
+            },
+            "script": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "script"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "argv": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "exec",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "argv"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Concurrency": {
+      "additionalProperties": false,
+      "properties": {
+        "cancel_in_progress": {
+          "type": "boolean"
+        },
+        "group": {
+          "type": "string"
+        },
+        "per_branch": {
+          "description": "Whether each branch has the group to itself.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "group",
+        "per_branch",
+        "cancel_in_progress"
+      ],
+      "type": "object"
+    },
+    "Condition": {
+      "description": "A question answered when the job could run.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "equal": {
+              "items": {
+                "$ref": "#/$defs/Operand"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            }
+          },
+          "required": [
+            "equal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "not": {
+              "$ref": "#/$defs/Condition"
+            }
+          },
+          "required": [
+            "not"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "all": {
+              "items": {
+                "$ref": "#/$defs/Condition"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "all"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "any": {
+              "items": {
+                "$ref": "#/$defs/Condition"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "any"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ConditionContext": {
+      "enum": [
+        "event",
+        "branch"
+      ],
+      "type": "string"
+    },
+    "ContextValue": {
+      "enum": [
+        "run_id",
+        "job_id",
+        "attempt",
+        "commit",
+        "branch"
+      ],
+      "type": "string"
+    },
+    "DependencyCache": {
+      "additionalProperties": false,
+      "description": "Files that make a job faster, and never change its result.",
+      "properties": {
+        "key_files": {
+          "items": {
+            "$ref": "#/$defs/RelPath"
+          },
+          "type": "array"
+        },
+        "paths": {
+          "items": {
+            "$ref": "#/$defs/CachePath"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "paths",
+        "key_files"
+      ],
+      "type": "object"
+    },
+    "Environment": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The machine itself, with the toolchains these files name.",
+          "properties": {
+            "kind": {
+              "const": "machine",
+              "type": "string"
+            },
+            "toolchain_files": {
+              "items": {
+                "$ref": "#/$defs/RelPath"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "toolchain_files"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An image, by digest.",
+          "properties": {
+            "image": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "container",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "image"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Id": {
+      "description": "A name the author gave. Never derived from position, so unrelated\nedits don't change it.",
+      "pattern": "^[a-z][a-z0-9_-]{0,62}$",
+      "type": "string"
+    },
+    "Input": {
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "$ref": "#/$defs/Origin"
+        },
+        "path": {
+          "$ref": "#/$defs/RelPath",
+          "description": "Where it goes in the workspace."
+        }
+      },
+      "required": [
+        "from",
+        "path"
+      ],
+      "type": "object"
+    },
+    "Job": {
+      "additionalProperties": false,
+      "description": "The unit that is scheduled, retried and given a machine.",
+      "properties": {
+        "actions": {
+          "description": "Run in order, in one workspace.",
+          "items": {
+            "$ref": "#/$defs/Action"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "allow_failure": {
+          "description": "Whether the run can succeed if this job fails.",
+          "type": "boolean"
+        },
+        "cancel_grace_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "capacity": {
+          "$ref": "#/$defs/Capacity"
+        },
+        "checkpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Checkpoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dependency_caches": {
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z][a-z0-9_-]{0,62}$": {
+              "$ref": "#/$defs/DependencyCache"
+            }
+          },
+          "type": "object"
+        },
+        "description": {
+          "type": "string"
+        },
+        "environment": {
+          "$ref": "#/$defs/Environment"
+        },
+        "extensions": {
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z][a-z0-9_-]{0,62}$": {
+              "additionalProperties": true,
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "inputs": {
+          "items": {
+            "$ref": "#/$defs/Input"
+          },
+          "type": "array"
+        },
+        "needs": {
+          "description": "Jobs to wait for without taking their outputs. Inputs from jobs are\ndependencies already.",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "type": "array"
+        },
+        "outputs": {
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z][a-z0-9_-]{0,62}$": {
+              "$ref": "#/$defs/Output"
+            }
+          },
+          "type": "object"
+        },
+        "requires": {
+          "$ref": "#/$defs/Requires"
+        },
+        "result_cache": {
+          "description": "Whether an earlier result may be used again. True asserts that the\njob depends on nothing it doesn't declare.",
+          "type": "boolean"
+        },
+        "retry": {
+          "$ref": "#/$defs/Retry"
+        },
+        "run_on": {
+          "$ref": "#/$defs/RunOn",
+          "description": "Which result of its dependencies lets the job run."
+        },
+        "timeout_seconds": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "when": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Condition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Skips the job, once it could run, if false."
+        }
+      },
+      "required": [
+        "description",
+        "requires",
+        "capacity",
+        "environment",
+        "inputs",
+        "needs",
+        "run_on",
+        "when",
+        "actions",
+        "outputs",
+        "timeout_seconds",
+        "cancel_grace_seconds",
+        "retry",
+        "allow_failure",
+        "checkpoint",
+        "result_cache",
+        "dependency_caches",
+        "extensions"
+      ],
+      "type": "object"
+    },
+    "JobOutput": {
+      "additionalProperties": false,
+      "properties": {
+        "job": {
+          "$ref": "#/$defs/Id"
+        },
+        "output": {
+          "$ref": "#/$defs/Id"
+        }
+      },
+      "required": [
+        "job",
+        "output"
+      ],
+      "type": "object"
+    },
+    "Operand": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "literal": {
+              "$ref": "#/$defs/Scalar"
+            }
+          },
+          "required": [
+            "literal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "param": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "param"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "context": {
+              "$ref": "#/$defs/ConditionContext"
+            }
+          },
+          "required": [
+            "context"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Origin": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "source": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "source"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "job_output": {
+              "$ref": "#/$defs/JobOutput"
+            }
+          },
+          "required": [
+            "job_output"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Os": {
+      "enum": [
+        "linux",
+        "macos",
+        "any"
+      ],
+      "type": "string"
+    },
+    "Output": {
+      "additionalProperties": false,
+      "description": "Files a job leaves for others. Permissions, symlinks and folders must\nsurvive the transfer.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/OutputKind"
+        },
+        "path": {
+          "$ref": "#/$defs/RelPath"
+        },
+        "retention_days": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "kind",
+        "retention_days"
+      ],
+      "type": "object"
+    },
+    "OutputKind": {
+      "enum": [
+        "file",
+        "directory"
+      ],
+      "type": "string"
+    },
+    "Parameter": {
+      "description": "A value given when a run is submitted. With a null default it must be.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "choices": {
+              "description": "Null allows any text.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "default": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": {
+              "type": "string"
+            },
+            "type": {
+              "const": "string",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "description",
+            "default",
+            "choices"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "description": {
+              "type": "string"
+            },
+            "maximum": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "minimum": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "integer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "description",
+            "default",
+            "minimum",
+            "maximum"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "default": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "description": {
+              "type": "string"
+            },
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "description",
+            "default"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RelPath": {
+      "description": "A path below the workspace (or home) folder: forward slashes, with no\nempty, `.` or `..` segment, so equal paths are equal strings.",
+      "pattern": "^(?!\\.{1,2}(/|$))[^/\\\\\\x00]+(/(?!\\.{1,2}(/|$))[^/\\\\\\x00]+)*$",
+      "type": "string"
+    },
+    "Requires": {
+      "additionalProperties": false,
+      "description": "The least a machine must have.",
+      "properties": {
+        "arch": {
+          "$ref": "#/$defs/Arch"
+        },
+        "cpus": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "disk_bytes": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "memory_bytes": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "os": {
+          "$ref": "#/$defs/Os"
+        }
+      },
+      "required": [
+        "os",
+        "arch",
+        "cpus",
+        "memory_bytes",
+        "disk_bytes"
+      ],
+      "type": "object"
+    },
+    "Retry": {
+      "additionalProperties": false,
+      "description": "Further attempts allowed, by why the last one ended.",
+      "properties": {
+        "backoff_seconds": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "command_failure": {
+          "description": "A command failed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "infrastructure_loss": {
+          "description": "The machine was lost. 0 is for jobs that aren't safe to repeat.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "infrastructure_loss",
+        "command_failure",
+        "backoff_seconds"
+      ],
+      "type": "object"
+    },
+    "RunOn": {
+      "enum": [
+        "success",
+        "failure",
+        "always"
+      ],
+      "type": "string"
+    },
+    "Scalar": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "format": "int64",
+          "type": "integer"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "Secret": {
+      "additionalProperties": false,
+      "description": "A secret jobs may ask for. Only its name is here, never its value.",
+      "properties": {
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "description"
+      ],
+      "type": "object"
+    },
+    "Source": {
+      "description": "Files a pipeline starts from.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "The revision that started the run.",
+          "properties": {
+            "keep_git": {
+              "description": "Whether jobs get the `.git` folder as well.",
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "triggering",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "keep_git"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Another repository, at one commit.",
+          "properties": {
+            "commit": {
+              "type": "string"
+            },
+            "keep_git": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "git",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url",
+            "commit",
+            "keep_git"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Trigger": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "branches": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "on": {
+              "const": "push",
+              "type": "string"
+            }
+          },
+          "required": [
+            "on",
+            "branches"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "on": {
+              "const": "pull_request",
+              "type": "string"
+            }
+          },
+          "required": [
+            "on"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "on": {
+              "const": "manual",
+              "type": "string"
+            }
+          },
+          "required": [
+            "on"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cron": {
+              "type": "string"
+            },
+            "on": {
+              "const": "schedule",
+              "type": "string"
+            }
+          },
+          "required": [
+            "on",
+            "cron"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Value": {
+      "description": "What an environment variable is set to.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "literal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "literal"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "param": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "param"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "secret": {
+              "$ref": "#/$defs/Id"
+            }
+          },
+          "required": [
+            "secret"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "context": {
+              "$ref": "#/$defs/ContextValue"
+            }
+          },
+          "required": [
+            "context"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One pipeline.",
+  "properties": {
+    "concurrency": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Concurrency"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "extensions": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z][a-z0-9_-]{0,62}$": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "ir_version": {
+      "const": "0.1",
+      "type": "string"
+    },
+    "jobs": {
+      "additionalProperties": false,
+      "minProperties": 1,
+      "patternProperties": {
+        "^[a-z][a-z0-9_-]{0,62}$": {
+          "$ref": "#/$defs/Job"
+        }
+      },
+      "type": "object"
+    },
+    "name": {
+      "$ref": "#/$defs/Id"
+    },
+    "parameters": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z][a-z0-9_-]{0,62}$": {
+          "$ref": "#/$defs/Parameter"
+        }
+      },
+      "type": "object"
+    },
+    "secrets": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z][a-z0-9_-]{0,62}$": {
+          "$ref": "#/$defs/Secret"
+        }
+      },
+      "type": "object"
+    },
+    "sources": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z][a-z0-9_-]{0,62}$": {
+          "$ref": "#/$defs/Source"
+        }
+      },
+      "type": "object"
+    },
+    "triggers": {
+      "items": {
+        "$ref": "#/$defs/Trigger"
+      },
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "ir_version",
+    "name",
+    "parameters",
+    "triggers",
+    "sources",
+    "secrets",
+    "concurrency",
+    "jobs",
+    "extensions"
+  ],
+  "title": "Pipeline",
+  "type": "object"
+}

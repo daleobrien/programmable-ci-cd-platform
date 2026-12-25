@@ -2,8 +2,8 @@
 ## Architecture and implementation plan
 
 **Status:** Proposal  
-**Primary implementation language:** Rust  
-**AWS infrastructure:** AWS CDK v2 with TypeScript  
+**Implementation language:** Rust  
+**AWS infrastructure:** AWS CDK v2, whose definitions are the only TypeScript  
 **Initial execution backend:** AWS EC2 Spot and On-Demand  
 **Initial CI provider target:** GitHub Actions  
 **Future targets:** GitLab CI and additional CI/execution platforms
@@ -88,7 +88,8 @@ These are proposed starting targets. Confirm them in Phase 0 and replace them wi
 | Job dispatched to first command running, p95 | Under 120 seconds |
 | Worker still running after its job reaches a terminal state | Under 5 minutes, including after control-plane failure |
 | Jobs lost or stuck without a terminal state | Zero |
-| eCad routing eval: cost and elapsed time | Within 10% of the existing `eval_ec2.sh` script on the same instance type |
+| eCad routing eval: elapsed time | Within 10% of the baseline: about 26 minutes for `core` on `c8g.24xlarge`, not counting setup |
+| eCad routing eval: cost | Below the baseline, by using more of the machine or a smaller one ([findings](docs/phase-0-findings.md)) |
 | eCad routing eval: manual steps after a Spot interruption | None (today the user reruns with `--resume`) |
 
 eCad's repository is public, so standard GitHub-hosted runners cost it nothing. Lower cost than GitHub is therefore not a target for its ordinary CI jobs.
@@ -217,51 +218,42 @@ The first implementation can use a Rust API or embedded DSL. A procedural macro 
 
 Avoid designing a complex custom language before the semantics are understood. Start with ordinary Rust functions and typed builders, then introduce syntax sugar only where it materially improves usability.
 
-A TypeScript frontend could be added later if JavaScript/TypeScript authoring is valuable. All frontends must compile to the same IR.
+Rust is the only authoring language planned. If another frontend is ever added, it must compile to the same IR.
 
 #### How a pipeline is evaluated
 
 A pipeline is a small Cargo binary crate, by default in `.pipe/`, that depends on `pipeline-api` and writes IR to a file chosen by the CLI. `pipe` builds and runs it, then reads the IR.
 
+- **One crate defines several pipelines.** Each becomes its own IR document with its own triggers. eCad needs three (section 20), because no single backend can run all its jobs.
 - **It is its own workspace.** `.pipe/Cargo.toml` has an empty `[workspace]` table, so it can sit inside a repository such as eCad without joining that project's workspace.
 - **Evaluation runs arbitrary code.** It happens on the developer's machine or inside an isolated worker, never in the API or scheduler. The submission API accepts only serialized IR and validates it again.
 - **Evaluation must be deterministic.** Commit the lockfile, pass parameters explicitly, and do not read the clock, network or undeclared environment variables. `pipe check` evaluates twice and compares the results.
-- **Rust compile time is a product risk.** Keep `pipeline-api` light on dependencies and measure cold and warm evaluation in Phase 1. If the section 2.4 target is missed, bring the TypeScript frontend forward.
+- **Rust compile time is a product risk.** Keep `pipeline-api` light on dependencies and measure cold and warm evaluation in Phase 1. If the section 2.4 target is missed, cache the built pipeline binary by the digest of its sources, so that only edits to the pipeline pay for a build.
 
 ### 5.2 Illustrative pipeline API
 
 The following is conceptual Rust-like pseudocode, not a proposed final API:
 
 ```rust
-pipeline("ecad", |p| {
-    let source = p.checkout(Revision::Triggering);
+pipeline("ecad-publish-web", |p| {
+    p.trigger(Trigger::Manual);
+    let source = p.source("ecad", Revision::Triggering);
+    let token = p.secret("cloudflare-api-token");
 
-    let core = |name: &str, arch: Architecture| {
-        p.job(name, |j| {
-            j.requires(Resources::linux(arch).cpu(8).memory(GiB(16)));
-            j.workspace(&source);
-            j.run("cargo test --locked -p ecad-core -p ecad-api -p ecad-server -p ecad-eval");
-        })
-    };
-    let x86 = core("core-x86", Architecture::X86_64);
-    let arm = core("core-arm", Architecture::Aarch64);
+    let core = core_tests(p, &source, Arch::X86_64); // functions are shared between pipelines
+    let web = web_build(p, &source);
 
-    let web = p.job("web", |j| {
-        j.requires(Resources::linux(Architecture::X86_64).cpu(8).memory(GiB(16)));
-        j.workspace(&source);
-        j.run("make web");
-        j.output("page", "build/web") // returns a typed output
-    });
-
-    p.job("publish-web", |j| {
-        j.when(p.param("publish").is_true());
-        j.workspace(&source);
-        j.input(&web, "build/web");     // data dependency
-        j.depends_on([&x86, &arm]);     // ordering only
-        j.secret("CLOUDFLARE_API_TOKEN");
-        j.interruption(OnInterruption::Fail); // not safe to repeat blindly
+    p.job("publish", |j| {
+        j.requires(Resources::linux(Arch::Any).cpus(2).memory(GiB(4)));
+        j.when(branch().equals("main"));
+        j.input(&source, "ecad");
+        j.input(&web.page, "ecad/build/web"); // a typed output: also a dependency
+        j.needs(&core);                       // ordering only
+        j.on_interruption(OnInterruption::Fail);
+        j.working_directory("ecad");
         j.run("python3 web/fingerprint.py build/web build/site");
-        j.run("npx --yes wrangler@4 deploy --config web/wrangler.jsonc");
+        j.run("npx --yes wrangler@4 deploy --config web/wrangler.jsonc")
+            .env("CLOUDFLARE_API_TOKEN", &token);
     });
 });
 ```
@@ -412,12 +404,18 @@ Version the IR from the beginning.
 
 Generated provider files, cached action metadata and persisted runs may outlive a compiler release. Define compatibility and migration rules rather than assuming all components always run the same version.
 
-Initial rules:
+The draft is in `crates/pipeline-ir`. Its Rust types are the source of truth, and the JSON Schema beside them is generated for other tools. Its tests cover eCad's three pipelines and a set of broken documents.
 
-- Serialize as canonical JSON with a published schema and a `major.minor` version. The IR digest is the SHA-256 of that form.
-- Reject unknown major versions. Reject unknown fields as well, so an older component never silently ignores new semantics.
-- A run is pinned to the IR it was submitted with. The control plane supports the current and previous major versions.
-- Job IDs come from user-assigned names, not position, so unrelated edits do not change them.
+Rules:
+
+- **Format.** RFC 8785 canonical JSON with a `major.minor` version. The digest is the SHA-256 of that form. Numbers are integers, because fractions print differently between languages.
+- **No defaults.** Every field is required, so a changed default can never alter what a stored document means. The authoring API supplies defaults.
+- **Unknown fields are errors**, so an older component never silently ignores new semantics. A new field therefore needs a new minor version. The compiler writes the lowest version that can express a pipeline.
+- **Support.** A component reads every minor version of its major up to its own, and the previous major. Version 0.x is a draft with no such promise.
+- **Pinned runs.** A run keeps the IR it was submitted with.
+- **Stable names.** Job IDs come from the author, not position, so unrelated edits do not change them.
+- **No substitution into scripts.** Parameters, secrets and run context reach a command only through its environment. This removes the script-injection risk of templated CI files.
+- **Nothing incidental.** Source locations and the compiler version go in a separate file, so moving a line does not change the digest.
 
 ---
 
@@ -502,7 +500,7 @@ The AWS backend should execute the IR directly rather than generate a GitHub wor
 
 It maps graph nodes to platform jobs, schedules eligible jobs, and uses the execution runtime described below.
 
-Source delivery is part of this contract. For a clean, pushed revision the control plane fetches the commit through the GitHub App and stores a source archive in S3. For local changes, `pipe submit` uploads an archive that honours `.gitignore`, and records the run as built from a dirty tree. Workers receive only the archive, never repository credentials.
+Source delivery is part of this contract. For a clean, pushed revision the control plane fetches the commit through the GitHub App and stores a source archive in S3. For local changes, `pipe submit` uploads an archive that honours `.gitignore`, and records the run as built from a dirty tree. Workers receive only the archive, never repository credentials. An archive has no `.git` folder, so commands get the commit through the run context; a source can set `keep_git` when a tool must read Git data, as eCad's eval does for its corpus.
 
 ### 7.5 Capability model
 
@@ -710,7 +708,7 @@ AWS normally gives two minutes' notice, and sometimes none, so correctness must 
 
 Do not assume an interrupted job can resume exactly where it stopped. Initially, retry the job from its declared inputs, unless it declares `OnInterruption::Fail`. Jobs that must not be interrupted should also require On-Demand capacity.
 
-A job that can resume its own work may opt in to checkpointing. It declares a checkpoint path, which the agent uploads at an interval and on an interruption notice. The next attempt restores that path before the job starts, and the job continues from it. The platform moves the files; the job must be able to read a checkpoint that is slightly out of date. eCad's routing eval justifies this: runs can last hours, results are written one line per board, and `ecad-eval run --resume` already exists.
+A job that can resume its own work may opt in to checkpointing. It declares a checkpoint path, which the agent uploads at an interval and on an interruption notice. The next attempt restores that path before the job starts, and the job continues from it. The platform moves the files; the job must be able to read a checkpoint that is slightly out of date, or that was copied part way through a write. eCad's routing eval justifies this: runs can last hours, results are written one line per board, and `ecad-eval run --resume` already exists.
 
 ### 9.5 AMI creation
 
@@ -984,7 +982,7 @@ Avoid sophisticated predictive scheduling until actual workload data exists.
 | Worker agent | Rust | Small and efficient |
 | Infrastructure | AWS CDK v2 / TypeScript | AWS-native infrastructure definitions |
 | API and scheduler | Lambda in Rust | Reuses IR validation and graph logic |
-| Other Lambda glue | TypeScript or Rust | Whichever is simpler |
+| Other Lambda functions | Rust | One language and one set of types |
 | Orchestration | Step Functions Standard | Durable lifecycle and visibility |
 | Queue | SQS | Scheduler wake-ups and buffering |
 | Metadata | DynamoDB | Serverless operational state |
@@ -992,7 +990,7 @@ Avoid sophisticated predictive scheduling until actual workload data exists.
 | Container registry | ECR | Runtime images |
 | Monitoring | CloudWatch | AWS-native logs and metrics |
 
-Anything that interprets the IR must use the Rust crates, so that validation and graph rules exist only once. Beyond that, do not force Rust into every AWS integration. TypeScript Lambda functions may be simpler for CDK-adjacent orchestration code. Keep the core compiler, IR and worker agent in Rust.
+All of the platform's own code is Rust: the compiler, IR, CLI, worker agent and every Lambda function. The exception is the CDK application, because CDK does not support Rust. Keep it to resource definitions with no platform logic. Scripts that belong to a user's project, such as eCad's Python helpers, are not affected.
 
 ---
 
@@ -1021,7 +1019,7 @@ programmable-ci/
 │   │   ├── stacks/
 │   │   └── constructs/
 │   └── test/
-├── lambdas/
+├── lambdas/                    # Rust, thin wrappers over the crates
 │   ├── api/
 │   ├── webhook/
 │   ├── dispatch/
@@ -1037,7 +1035,7 @@ programmable-ci/
 └── Cargo.toml
 ```
 
-This is the eventual shape. Start Phase 1 with three crates: `pipeline-api`, `pipeline-ir` (including validation and graph logic) and `cli`. Add others when a phase needs them.
+This is the eventual shape. `pipeline-ir`, which includes validation and graph logic, exists. Phase 1 adds `pipeline-api` and `cli`. Add others when a phase needs them.
 
 ---
 
@@ -1069,6 +1067,10 @@ R3 and R4 both depend on R2 but not on each other. **Do R4 first unless another 
 - Define a small set of representative pipelines.
 - Record eCad baselines: CI duration per job, and one `core` routing eval through `eval_ec2.sh` with its duration, cost and instance type.
 - Confirm which eCad crates pass their tests on Linux, on both architectures.
+
+**Progress**
+
+See the [findings](docs/phase-0-findings.md). Done: IR draft and versioning rules, representative pipelines, CI and eval baselines, and Linux tests on ARM64. Left: a web build baseline, a run on real x86-64 hardware, the capability matrix and the reviews above.
 
 **Exit criteria**
 
@@ -1350,7 +1352,7 @@ Potential later work:
 | Duplicate events launch duplicate workers | Idempotency keys, conditional state transitions and reconciliation |
 | Existing tools already solve the problem | Decision points after R1 and R2, judged against eCad's current YAML and `eval_ec2.sh` |
 | eCad alone does not justify the AWS runtime | R1 is useful without it; the routing eval must show a gain at the end of R2 |
-| Rust authoring feels slow or heavy | Measure evaluation time in Phase 1; TypeScript frontend as fallback |
+| Rust authoring feels slow or heavy | Measure evaluation time in Phase 1; cache the built pipeline binary |
 | Interrupted jobs repeat side effects | `OnInterruption::Fail` and On-Demand for publishing and deployment |
 | Untrusted run poisons the cache | Write access by trust level and digest verification |
 | Runaway cost | Timeouts, quotas, budget alert and three termination layers |
@@ -1367,12 +1369,18 @@ Potential later work:
 
 | Work | Where it runs | Baseline |
 |---|---|---|
-| Format, build, test, clippy, app bundle | GitHub-hosted macOS | Recent successful runs took 4–7 minutes |
-| Web build | GitHub-hosted Ubuntu | Not yet measured |
+| Format, build, test, clippy, app bundle | GitHub-hosted macOS | Median 4 min 36 s over 20 runs; the app bundle is over half of it |
+| Web build | GitHub-hosted Ubuntu | None yet; the job has not run on GitHub |
 | Publish web | GitHub-hosted Ubuntu, started by hand, with a Cloudflare token | Not yet measured |
-| Routing eval | One EC2 Spot machine through `scripts/aws/eval_ec2.sh` | eCad's docs: `core` split at 64 jobs takes at most about 100 minutes and costs a dollar or two on `c8g.24xlarge` |
+| Routing eval | One EC2 Spot machine through `scripts/aws/eval_ec2.sh` | Five `core` runs at 64 jobs on `c8g.24xlarge` took 25–26 minutes each, not counting setup |
 
-### Target pipeline
+### Target pipelines
+
+Three pipelines, matching how the work is started:
+
+- `ecad-ci`, on pushes and pull requests: `mac-app`, `core-x86`, `core-arm`, `web` and `routing-cases`.
+- `ecad-routing-eval`, started by hand: `routing-eval`.
+- `ecad-publish-web`, started by hand: `core-x86`, `web` and `publish-web`.
 
 | Job | Needs | Runs on | Notes |
 |---|---|---|---|
@@ -1383,7 +1391,7 @@ Potential later work:
 | `routing-eval` | Linux ARM64, up to 96 vCPUs | AWS | Started by hand; takes the split and arguments as parameters; checkpoints its results |
 | `publish-web` | Linux, Cloudflare token | GitHub first, AWS later | Started by hand from `main`; consumes the `web` output; `OnInterruption::Fail` |
 
-No single backend runs everything. GitHub runs the CI jobs, including macOS. AWS runs the Linux jobs and the eval. Submitting the full pipeline to AWS must fail with a clear message about `mac-app`; `--jobs` selects a subset, and the run is marked partial.
+No single backend runs everything. GitHub runs `ecad-ci`, including macOS. Only AWS can run `ecad-routing-eval`. Submitting all of `ecad-ci` to AWS must fail with a clear message about `mac-app`; `--jobs` selects a subset, and the run is marked partial.
 
 ### What eCad demands of the design
 
@@ -1393,6 +1401,8 @@ No single backend runs everything. GitHub runs the CI jobs, including macOS. AWS
 - **Comparable results.** Timings are only comparable on the same instance type, and floating-point differences between platforms can slightly change routed copper. Pin the eval's instance type, disable substitution, and record the type with the results.
 - **Quota.** eCad's docs give a 128-vCPU Spot quota in both Melbourne and Sydney. One 96-vCPU eval nearly fills a region, so comparisons need two regions, a larger quota or sequential runs.
 - **Long jobs.** The script allows 30 hours by default. Job timeouts, the instance lifetime timer and credential refresh must support that.
+- **Resume needs a fix first.** `ecad-eval --resume` stops with an error if the last line of its results was cut off, which a checkpoint taken during a write can cause. It should drop an incomplete last line.
+- **Tools beyond Rust.** The web jobs need Python, Node and `wasm-bindgen`. The IR can name toolchain files but not these, so for now the machine image must have them.
 - **Proven behaviour to keep.** Carry over the script's price estimate and confirmation, shutdown timer, periodic result pulls and resume.
 
 ### Order of adoption
@@ -1421,7 +1431,7 @@ Do not make the first proof of concept depend on a complete distributed cache or
 
 - [ ] The CDK application deploys and destroys cleanly.
 - [ ] eCad's Linux jobs run on x86-64 and ARM64 Spot workers from the same definition.
-- [ ] A `core` routing eval matches `eval_ec2.sh` in results, and meets the cost and time target.
+- [ ] A `core` routing eval matches `eval_ec2.sh` in results, and meets the cost and time targets.
 - [ ] A routing eval resumes by itself after a Spot interruption.
 - [ ] Submitting the macOS job to AWS fails with a clear message.
 - [ ] Logs and artefacts can be retrieved through the CLI.
@@ -1465,6 +1475,8 @@ Some decisions are expensive to change later. Resolve these early:
 | Should fork pull requests to eCad, which is public, ever use AWS? | Phase 7 | No; they stay on GitHub-hosted runners |
 | Should Linux jobs run locally on a Mac, through containers? | Phase 2 | Skip them locally at first; add containers if it slows development |
 | Which AWS region and account will host the platform? | Phase 4 | Melbourne (`ap-southeast-4`), as eCad's script prefers, once every service in section 8.1 is confirmed there; a dedicated account |
+| Is TypeScript acceptable for the CDK definitions alone? | Phase 4 | Yes, since CDK has no Rust support; the alternative is another infrastructure tool |
+| How should a job ask for tools such as Node or Python? | Phase 3 | The machine image supplies them |
 | What is the monthly AWS budget? | Phase 4 | Must be set before deployment |
 
 ---

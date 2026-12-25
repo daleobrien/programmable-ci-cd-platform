@@ -1,0 +1,458 @@
+{
+  "expect": "unknown job 'lint'",
+  "document": {
+    "ir_version": "0.1",
+    "name": "ecad-ci",
+    "parameters": {},
+    "triggers": [
+      {
+        "on": "push",
+        "branches": [
+          "main"
+        ]
+      },
+      {
+        "on": "pull_request"
+      }
+    ],
+    "sources": {
+      "ecad": {
+        "kind": "triggering",
+        "keep_git": false
+      }
+    },
+    "secrets": {},
+    "concurrency": {
+      "group": "ecad-ci",
+      "per_branch": true,
+      "cancel_in_progress": true
+    },
+    "jobs": {
+      "mac-app": {
+        "description": "What make check does, then the app bundle",
+        "requires": {
+          "os": "macos",
+          "arch": "aarch64",
+          "cpus": 3,
+          "memory_bytes": 7516192768,
+          "disk_bytes": 15032385536
+        },
+        "capacity": "spot_preferred",
+        "environment": {
+          "kind": "machine",
+          "toolchain_files": [
+            "ecad/rust-toolchain.toml"
+          ]
+        },
+        "inputs": [
+          {
+            "from": {
+              "source": "ecad"
+            },
+            "path": "ecad"
+          }
+        ],
+        "needs": [],
+        "run_on": "success",
+        "when": null,
+        "actions": [
+          {
+            "id": "format",
+            "command": {
+              "kind": "shell",
+              "script": "cargo fmt --all --check"
+            },
+            "working_directory": "ecad",
+            "env": {},
+            "run_on": "success"
+          },
+          {
+            "id": "build",
+            "command": {
+              "kind": "shell",
+              "script": "cargo build --locked --workspace"
+            },
+            "working_directory": "ecad",
+            "env": {},
+            "run_on": "success"
+          },
+          {
+            "id": "test",
+            "command": {
+              "kind": "shell",
+              "script": "cargo test --locked --workspace"
+            },
+            "working_directory": "ecad",
+            "env": {},
+            "run_on": "success"
+          },
+          {
+            "id": "clippy",
+            "command": {
+              "kind": "shell",
+              "script": "cargo clippy --locked --workspace --all-targets -- -D warnings"
+            },
+            "working_directory": "ecad",
+            "env": {},
+            "run_on": "success"
+          },
+          {
+            "id": "bundle",
+            "command": {
+              "kind": "shell",
+              "script": "make app"
+            },
+            "working_directory": "ecad",
+            "env": {},
+            "run_on": "success"
+          }
+        ],
+        "outputs": {
+          "app": {
+            "path": "ecad/eCad.app",
+            "kind": "directory",
+            "retention_days": 14
+          }
+        },
+        "timeout_seconds": 3600,
+        "cancel_grace_seconds": 30,
+        "retry": {
+          "infrastructure_loss": 2,
+          "command_failure": 0,
+          "backoff_seconds": 10
+        },
+        "allow_failure": false,
+        "checkpoint": null,
+        "result_cache": false,
+        "dependency_caches": {
+          "cargo": {
+            "paths": [
+              {
+                "base": "home",
+                "path": ".cargo/registry"
+              },
+              {
+                "base": "workspace",
+                "path": "ecad/target"
+              }
+            ],
+            "key_files": [
+              "ecad/Cargo.lock",
+              "ecad/rust-toolchain.toml"
+            ]
+          }
+        },
+        "extensions": {}
+      },
+      "core-x86": {
+        "description": "Test the crates without a GUI on Linux x86_64",
+        "requires": {
+          "os": "linux",
+          "arch": "x86_64",
+          "cpus": 4,
+          "memory_bytes": 17179869184,
+          "disk_bytes": 42949672960
+        },
+        "capacity": "spot_preferred",
+        "environment": {
+          "kind": "machine",
+          "toolchain_files": [
+            "ecad/rust-toolchain.toml"
+          ]
+        },
+        "inputs": [
+          {
+            "from": {
+              "source": "ecad"
+            },
+            "path": "ecad"
+          }
+        ],
+        "needs": [],
+        "run_on": "success",
+        "when": null,
+        "actions": [
+          {
+            "id": "test",
+            "command": {
+              "kind": "shell",
+              "script": "cargo test --locked -p ecad-core -p ecad-api -p ecad-server -p ecad-eval"
+            },
+            "working_directory": "ecad",
+            "env": {},
+            "run_on": "success"
+          },
+          {
+            "id": "clippy",
+            "command": {
+              "kind": "shell",
+              "script": "cargo clippy --locked -p ecad-core -p ecad-api -p ecad-server -p ecad-eval --all-targets -- -D warnings"
+            },
+            "working_directory": "ecad",
+            "env": {},
+            "run_on": "success"
+          }
+        ],
+        "outputs": {},
+        "timeout_seconds": 3600,
+        "cancel_grace_seconds": 30,
+        "retry": {
+          "infrastructure_loss": 2,
+          "command_failure": 0,
+          "backoff_seconds": 10
+        },
+        "allow_failure": false,
+        "checkpoint": null,
+        "result_cache": false,
+        "dependency_caches": {
+          "cargo": {
+            "paths": [
+              {
+                "base": "home",
+                "path": ".cargo/registry"
+              },
+              {
+                "base": "workspace",
+                "path": "ecad/target"
+              }
+            ],
+            "key_files": [
+              "ecad/Cargo.lock",
+              "ecad/rust-toolchain.toml"
+            ]
+          }
+        },
+        "extensions": {}
+      },
+      "core-arm": {
+        "description": "Test the crates without a GUI on Linux aarch64",
+        "requires": {
+          "os": "linux",
+          "arch": "aarch64",
+          "cpus": 4,
+          "memory_bytes": 17179869184,
+          "disk_bytes": 42949672960
+        },
+        "capacity": "spot_preferred",
+        "environment": {
+          "kind": "machine",
+          "toolchain_files": [
+            "ecad/rust-toolchain.toml"
+          ]
+        },
+        "inputs": [
+          {
+            "from": {
+              "source": "ecad"
+            },
+            "path": "ecad"
+          }
+        ],
+        "needs": [],
+        "run_on": "success",
+        "when": null,
+        "actions": [
+          {
+            "id": "test",
+            "command": {
+              "kind": "shell",
+              "script": "cargo test --locked -p ecad-core -p ecad-api -p ecad-server -p ecad-eval"
+            },
+            "working_directory": "ecad",
+            "env": {},
+            "run_on": "success"
+          },
+          {
+            "id": "clippy",
+            "command": {
+              "kind": "shell",
+              "script": "cargo clippy --locked -p ecad-core -p ecad-api -p ecad-server -p ecad-eval --all-targets -- -D warnings"
+            },
+            "working_directory": "ecad",
+            "env": {},
+            "run_on": "success"
+          }
+        ],
+        "outputs": {},
+        "timeout_seconds": 3600,
+        "cancel_grace_seconds": 30,
+        "retry": {
+          "infrastructure_loss": 2,
+          "command_failure": 0,
+          "backoff_seconds": 10
+        },
+        "allow_failure": false,
+        "checkpoint": null,
+        "result_cache": false,
+        "dependency_caches": {
+          "cargo": {
+            "paths": [
+              {
+                "base": "home",
+                "path": ".cargo/registry"
+              },
+              {
+                "base": "workspace",
+                "path": "ecad/target"
+              }
+            ],
+            "key_files": [
+              "ecad/Cargo.lock",
+              "ecad/rust-toolchain.toml"
+            ]
+          }
+        },
+        "extensions": {}
+      },
+      "web": {
+        "description": "Build eCad for the browser",
+        "requires": {
+          "os": "linux",
+          "arch": "x86_64",
+          "cpus": 4,
+          "memory_bytes": 17179869184,
+          "disk_bytes": 42949672960
+        },
+        "capacity": "spot_preferred",
+        "environment": {
+          "kind": "machine",
+          "toolchain_files": [
+            "ecad/rust-toolchain.toml"
+          ]
+        },
+        "inputs": [
+          {
+            "from": {
+              "source": "ecad"
+            },
+            "path": "ecad"
+          }
+        ],
+        "needs": [
+          "lint"
+        ],
+        "run_on": "success",
+        "when": null,
+        "actions": [
+          {
+            "id": "build",
+            "command": {
+              "kind": "shell",
+              "script": "make web"
+            },
+            "working_directory": "ecad",
+            "env": {},
+            "run_on": "success"
+          }
+        ],
+        "outputs": {
+          "page": {
+            "path": "ecad/build/web",
+            "kind": "directory",
+            "retention_days": 14
+          }
+        },
+        "timeout_seconds": 3600,
+        "cancel_grace_seconds": 30,
+        "retry": {
+          "infrastructure_loss": 2,
+          "command_failure": 0,
+          "backoff_seconds": 10
+        },
+        "allow_failure": false,
+        "checkpoint": null,
+        "result_cache": false,
+        "dependency_caches": {
+          "cargo": {
+            "paths": [
+              {
+                "base": "home",
+                "path": ".cargo/registry"
+              },
+              {
+                "base": "workspace",
+                "path": "ecad/target"
+              }
+            ],
+            "key_files": [
+              "ecad/Cargo.lock",
+              "ecad/rust-toolchain.toml"
+            ]
+          }
+        },
+        "extensions": {}
+      },
+      "routing-cases": {
+        "description": "Route small boards with known answers",
+        "requires": {
+          "os": "any",
+          "arch": "any",
+          "cpus": 4,
+          "memory_bytes": 17179869184,
+          "disk_bytes": 42949672960
+        },
+        "capacity": "spot_preferred",
+        "environment": {
+          "kind": "machine",
+          "toolchain_files": [
+            "ecad/rust-toolchain.toml"
+          ]
+        },
+        "inputs": [
+          {
+            "from": {
+              "source": "ecad"
+            },
+            "path": "ecad"
+          }
+        ],
+        "needs": [],
+        "run_on": "success",
+        "when": null,
+        "actions": [
+          {
+            "id": "cases",
+            "command": {
+              "kind": "shell",
+              "script": "cargo run --locked --release -p ecad-eval -- cases"
+            },
+            "working_directory": "ecad",
+            "env": {},
+            "run_on": "success"
+          }
+        ],
+        "outputs": {},
+        "timeout_seconds": 3600,
+        "cancel_grace_seconds": 30,
+        "retry": {
+          "infrastructure_loss": 2,
+          "command_failure": 0,
+          "backoff_seconds": 10
+        },
+        "allow_failure": false,
+        "checkpoint": null,
+        "result_cache": false,
+        "dependency_caches": {
+          "cargo": {
+            "paths": [
+              {
+                "base": "home",
+                "path": ".cargo/registry"
+              },
+              {
+                "base": "workspace",
+                "path": "ecad/target"
+              }
+            ],
+            "key_files": [
+              "ecad/Cargo.lock",
+              "ecad/rust-toolchain.toml"
+            ]
+          }
+        },
+        "extensions": {}
+      }
+    },
+    "extensions": {}
+  }
+}

@@ -1,0 +1,174 @@
+{
+  "expect": "overlap",
+  "document": {
+    "ir_version": "0.1",
+    "name": "ecad-routing-eval",
+    "parameters": {
+      "split": {
+        "type": "string",
+        "description": "Which boards to route",
+        "default": "core",
+        "choices": [
+          "held-out",
+          "train",
+          "quick",
+          "core",
+          "all"
+        ]
+      },
+      "jobs": {
+        "type": "integer",
+        "description": "Boards routed at once",
+        "default": 64,
+        "minimum": 1,
+        "maximum": 192
+      },
+      "threads": {
+        "type": "integer",
+        "description": "Threads for each board",
+        "default": 1,
+        "minimum": 1,
+        "maximum": 192
+      }
+    },
+    "triggers": [
+      {
+        "on": "manual"
+      }
+    ],
+    "sources": {
+      "ecad": {
+        "kind": "triggering",
+        "keep_git": false
+      },
+      "corpus": {
+        "kind": "git",
+        "url": "https://github.com/punkfab/pcb-corpus",
+        "commit": "1e999b4eefd5fdfcc90dc376d2882390245a8e0d",
+        "keep_git": true
+      }
+    },
+    "secrets": {},
+    "concurrency": null,
+    "jobs": {
+      "eval": {
+        "description": "Route the corpus boards and judge them",
+        "requires": {
+          "os": "linux",
+          "arch": "aarch64",
+          "cpus": 96,
+          "memory_bytes": 193273528320,
+          "disk_bytes": 42949672960
+        },
+        "capacity": "spot_preferred",
+        "environment": {
+          "kind": "machine",
+          "toolchain_files": [
+            "ecad/rust-toolchain.toml"
+          ]
+        },
+        "inputs": [
+          {
+            "from": {
+              "source": "ecad"
+            },
+            "path": "ecad"
+          },
+          {
+            "from": {
+              "source": "corpus"
+            },
+            "path": "ecad/corpus"
+          }
+        ],
+        "needs": [],
+        "run_on": "success",
+        "when": null,
+        "actions": [
+          {
+            "id": "build",
+            "command": {
+              "kind": "shell",
+              "script": "cargo build --locked --release -p ecad-eval"
+            },
+            "working_directory": "ecad",
+            "env": {},
+            "run_on": "success"
+          },
+          {
+            "id": "run",
+            "command": {
+              "kind": "shell",
+              "script": "./target/release/ecad-eval run --name run --split \"$SPLIT\" --jobs \"$JOBS\" --threads \"$THREADS\" --resume --corpus \"$PWD/../pcb-corpus\""
+            },
+            "working_directory": "ecad",
+            "env": {
+              "SPLIT": {
+                "param": "split"
+              },
+              "JOBS": {
+                "param": "jobs"
+              },
+              "THREADS": {
+                "param": "threads"
+              },
+              "ECAD_EVAL_COMMIT": {
+                "context": "commit"
+              },
+              "ECAD_EVAL_DIRTY": {
+                "literal": "0"
+              }
+            },
+            "run_on": "success"
+          }
+        ],
+        "outputs": {
+          "results": {
+            "path": "ecad/evals/run",
+            "kind": "directory",
+            "retention_days": 90
+          }
+        },
+        "timeout_seconds": 108000,
+        "cancel_grace_seconds": 30,
+        "retry": {
+          "infrastructure_loss": 5,
+          "command_failure": 0,
+          "backoff_seconds": 30
+        },
+        "allow_failure": false,
+        "checkpoint": {
+          "path": "ecad/evals/run",
+          "interval_seconds": 300
+        },
+        "result_cache": false,
+        "dependency_caches": {
+          "cargo": {
+            "paths": [
+              {
+                "base": "home",
+                "path": ".cargo/registry"
+              },
+              {
+                "base": "workspace",
+                "path": "ecad/target"
+              }
+            ],
+            "key_files": [
+              "ecad/Cargo.lock",
+              "ecad/rust-toolchain.toml"
+            ]
+          }
+        },
+        "extensions": {
+          "aws": {
+            "instance_types": [
+              "c8g.24xlarge"
+            ]
+          }
+        }
+      }
+    },
+    "extensions": {}
+  }
+}
