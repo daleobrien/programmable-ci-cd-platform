@@ -1,0 +1,251 @@
+//! The program on a job's machine. It takes the job, brings its inputs, runs
+//! it as a local run would, and sends back its logs, outputs and result.
+//!
+//! It has no AWS credentials: the control plane gives it a link for each file.
+
+mod api;
+mod logs;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use executor_local::{Outcome, Single, Stop, archive, sources};
+use pipeline_ir::{Id, Origin, Scalar, Source, Start};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::api::{Api, Refused};
+use crate::logs::Logs;
+
+pub struct Settings {
+    pub url: String,
+    pub state: PathBuf,
+    /// `<run>.<job>.<secret>`
+    pub pass: String,
+    pub heartbeat: Duration,
+    /// Where EC2 tells a machine about itself.
+    pub metadata: String,
+}
+
+/// How often to see whether AWS is taking the machine back. It gives two
+/// minutes' notice.
+const NOTICES: Duration = Duration::from_secs(5);
+
+/// Past this the control plane has given the job up, so there's nobody to
+/// finish it for.
+const OUT_OF_TOUCH: Duration = Duration::from_secs(600);
+
+/// The most that S3 takes in one go.
+const MOST_BYTES: u64 = 5_000_000_000;
+
+#[derive(Deserialize)]
+struct Assignment {
+    pipeline: Value,
+    event: String,
+    branch: String,
+    commit: String,
+    parameters: std::collections::BTreeMap<Id, Scalar>,
+    attempt: u64,
+}
+
+/// How it went, for the control plane.
+struct Report {
+    status: &'static str,
+    reason: String,
+}
+
+fn lost(reason: String) -> Report {
+    let status = "lost";
+    Report { status, reason }
+}
+
+/// Does the job. An error is for the machine's own log: nobody else could be
+/// told.
+pub fn work(settings: &Settings) -> Result<(), String> {
+    let mut parts = settings.pass.splitn(3, '.');
+    let (Some(run), Some(job)) = (parts.next(), parts.next()) else {
+        return Err("that isn't a secret for a job".into());
+    };
+    let id = Id::try_from(job.to_string()).map_err(|e| e.to_string())?;
+
+    // Made here, so that whoever reads the machine's script later can't use
+    // what is in it to be this worker.
+    let mut token = [0; 32];
+    getrandom::fill(&mut token).map_err(|e| e.to_string())?;
+    let token = hex(&token);
+    let launch = Api::new(&settings.url, &settings.pass);
+    let body = json!({ "worker": hex(&Sha256::digest(&token)) });
+    let assignment = launch.post("register", &body)?;
+    let assignment: Assignment = serde_json::from_value(assignment).map_err(|e| e.to_string())?;
+    let pipeline = pipeline_ir::parse(&assignment.pipeline.to_string());
+    let single = Single {
+        pipeline: pipeline.map_err(|e| e.to_string())?,
+        job: id,
+        state: settings.state.clone(),
+        start: Start {
+            event: assignment.event,
+            branch: assignment.branch,
+            parameters: assignment.parameters,
+        },
+        secrets: Default::default(),
+        run_id: run.into(),
+        commit: assignment.commit,
+        attempt: assignment.attempt,
+    };
+
+    let api = Api::new(&settings.url, &format!("{run}.{job}.{token}"));
+    let stop = Stop::default();
+    let (over, noticed) = (AtomicBool::new(false), AtomicBool::new(false));
+    thread::scope(|scope| {
+        scope.spawn(|| stay_in_touch(&api, settings.heartbeat, &stop, &over));
+        scope.spawn(|| watch_for_notice(&settings.metadata, &stop, &noticed, &over));
+        let logs = Logs::start(api.clone());
+        let mut report = attempt(&api, single, &stop, &logs);
+        if noticed.load(Ordering::Relaxed) && report.status != "succeeded" {
+            report = lost("AWS took its machine back".into());
+            logs.say(&report.reason);
+        }
+        // First, so that all of them are there when the job is seen to end.
+        logs.finish();
+        let body = json!({ "status": report.status, "reason": report.reason });
+        let sent = api.post("finish", &body);
+        over.store(true, Ordering::Relaxed);
+        sent.map(drop)
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn attempt(api: &Api, single: Single, stop: &Stop, logs: &Logs) -> Report {
+    // What can go wrong here is mostly the network, so it may go better on
+    // another machine.
+    let began = Instant::now();
+    if let Err(why) = bring_inputs(api, &single, stop) {
+        return lost(format!("couldn't bring its inputs: {why}"));
+    }
+    logs.say(&format!("== inputs took {:.1?}", began.elapsed()));
+    let job = &single.pipeline.jobs[&single.job];
+    let outputs = job
+        .outputs
+        .keys()
+        .map(|id| (id.clone(), single.output_path(id)));
+    let outputs: Vec<_> = outputs.collect();
+    let state = single.state.clone();
+    let reason = match single.run(stop, logs.listener()) {
+        Outcome::Succeeded => {
+            return match send_outputs(api, &outputs, &state) {
+                Ok(()) => Report {
+                    status: "succeeded",
+                    reason: String::new(),
+                },
+                Err(why) => why,
+            };
+        }
+        Outcome::Failed(why) => why,
+        Outcome::Cancelled => "it was stopped".into(),
+        Outcome::Skipped(why) | Outcome::LeftOut(why) => why,
+    };
+    logs.say(&format!("== {reason}"));
+    let status = "failed";
+    Report { status, reason }
+}
+
+fn bring_inputs(api: &Api, single: &Single, stop: &Stop) -> Result<(), String> {
+    let mut brought = BTreeSet::new();
+    for input in &single.pipeline.jobs[&single.job].inputs {
+        let to = single.input_path(&input.from);
+        if !brought.insert(to.clone()) || stop.asked() {
+            continue;
+        }
+        let archive = single.state.join("input.tar.gz");
+        let link = || api.post("link", &json!({ "read": input.from }));
+        match &input.from {
+            Origin::Source(id) => match &single.pipeline.sources[id] {
+                source @ Source::Git { .. } => sources::take(source, None, &to)?,
+                Source::Triggering { keep_git } => {
+                    api.download(&link()?, &archive)?;
+                    archive::unpack(&archive, &to, true)?;
+                    // One archive serves every source, with Git's folder if
+                    // any of them wants it.
+                    let git = to.join(".git");
+                    if !keep_git && git.exists() {
+                        std::fs::remove_dir_all(&git).map_err(|e| e.to_string())?;
+                    }
+                }
+            },
+            Origin::JobOutput(_) => {
+                api.download(&link()?, &archive)?;
+                let folder = to.parent().expect("it's in the state folder");
+                archive::unpack(&archive, folder, false)?;
+            }
+        }
+        // It isn't there after Git, and otherwise only takes up room.
+        let _ = std::fs::remove_file(&archive);
+    }
+    Ok(())
+}
+
+fn send_outputs(api: &Api, outputs: &[(Id, PathBuf)], state: &Path) -> Result<(), Report> {
+    for (id, path) in outputs {
+        let failed = |why| lost(format!("couldn't send output '{id}': {why}"));
+        let archive = state.join("output.tar.gz");
+        archive::pack(path, &archive).map_err(failed)?;
+        let size = std::fs::metadata(&archive).map_err(|e| failed(e.to_string()))?;
+        if size.len() > MOST_BYTES {
+            // It would be as big the next time.
+            return Err(Report {
+                status: "failed",
+                reason: format!("output '{id}' is over 5 GB"),
+            });
+        }
+        let link = api.post("link", &json!({ "write": id }));
+        link.and_then(|link| api.upload(&link, &archive))
+            .map_err(failed)?;
+        let _ = std::fs::remove_file(&archive);
+    }
+    Ok(())
+}
+
+/// Says that the job is still going, which is all that keeps it from being
+/// taken for lost.
+fn stay_in_touch(api: &Api, every: Duration, stop: &Stop, over: &AtomicBool) {
+    let mut heard = Instant::now();
+    while !over.load(Ordering::Relaxed) {
+        match api.try_post("heartbeat", &json!({})) {
+            Ok(answer) => {
+                heard = Instant::now();
+                if answer["stop"] == true {
+                    return stop.ask();
+                }
+            }
+            // The attempt is over, as far as anyone else knows.
+            Err(Refused::Final(_)) => return stop.ask(),
+            Err(Refused::ForNow(_)) if heard.elapsed() > OUT_OF_TOUCH => return stop.ask(),
+            Err(Refused::ForNow(_)) => {}
+        }
+        wait(every, over);
+    }
+}
+
+fn wait(time: Duration, over: &AtomicBool) {
+    let end = Instant::now() + time;
+    while Instant::now() < end && !over.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(100).min(time));
+    }
+}
+
+fn watch_for_notice(metadata: &str, stop: &Stop, noticed: &AtomicBool, over: &AtomicBool) {
+    while !over.load(Ordering::Relaxed) {
+        if api::has_notice(metadata) {
+            noticed.store(true, Ordering::Relaxed);
+            return stop.ask();
+        }
+        wait(NOTICES, over);
+    }
+}

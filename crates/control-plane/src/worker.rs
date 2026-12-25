@@ -227,10 +227,12 @@ async fn heartbeat(platform: &Platform, job: &Job) -> Result<Answer> {
     Ok((200, json!({ "stop": over })))
 }
 
-async fn write(platform: &Platform, pass: &Pass, lines: Vec<Line>) -> Result<Answer> {
+async fn write(platform: &Platform, pass: &Pass, mut lines: Vec<Line>) -> Result<Answer> {
     if lines.is_empty() {
         return Ok((200, json!({})));
     }
+    // CloudWatch wants them in order, and a clock can be put back.
+    lines.sort_by_key(|line| line.time);
     let mut events = Vec::new();
     for Line { time, text } in lines {
         // CloudWatch has no empty lines.
