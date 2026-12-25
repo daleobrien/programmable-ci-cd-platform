@@ -752,21 +752,11 @@ For jobs that need to appear as normal GitHub Actions jobs, there are two ways t
 - **Runner scale set client:** GitHub's standalone Go client (`actions/scaleset`, public preview since February 2026) polls for jobs and needs no webhook endpoint. It needs a long-running process and adds Go to the stack.
 - **`workflow_job` webhooks:** Fits the serverless design, but depends on timely delivery and needs a reconciler for missed events.
 
-Choose at the start of Phase 7, based on the client's maturity at that point. The webhook flow is:
-
-1. Receive and validate GitHub `workflow_job` webhooks.
-2. Identify queued jobs and their labels.
-3. Deduplicate webhook delivery.
-4. Request a GitHub ephemeral/JIT runner configuration using a GitHub App.
-5. Launch a matching EC2 worker.
-6. Register the runner and accept one job.
-7. Observe completion or failure.
-8. Terminate the instance and clean up registration.
-9. Periodically list queued jobs through the GitHub API to recover missed webhooks.
+**Decided on 26 December 2026: neither at first.** The control plane asks GitHub every minute, which any reconciler would have to do. Webhooks are added after that, to be quicker. The client is still a public preview. Phase 7 has the design.
 
 GitHub may assign a runner to any queued job with matching labels, not necessarily the one that triggered the launch. Track runner capacity per label set, not a fixed job-to-instance pairing.
 
-**Pricing risk:** GitHub announced a $0.002 per minute charge for self-hosted runner use in December 2025, then postponed it without a new date. Check the current position before Phase 7 and include it in cost comparisons. Direct execution (section 3.2) avoids it.
+**Pricing risk:** GitHub announced a $0.002 per minute charge for self-hosted runner use in December 2025, then postponed it without a new date. On 26 December 2026 GitHub's billing page still lists self-hosted runners as free. Check again before starting Phase 7. Direct execution (section 3.2) avoids it.
 
 Use GitHub's documented ephemeral runner approach. Never treat a normal long-lived registration token as a durable credential.
 
@@ -777,7 +767,7 @@ Use GitHub's documented ephemeral runner approach. Never treat a normal long-liv
 - Store private keys in Secrets Manager.
 - Use short-lived credentials where supported.
 - Do not place GitHub credentials in AMIs or logs.
-- Give GitHub runner workers no AWS credentials by default. They cannot use the agent token flow in section 9.2, so jobs that need AWS should use GitHub's OIDC federation.
+- Give GitHub runner workers no AWS credentials by default. Jobs that need AWS should use GitHub's OIDC federation.
 - Avoid sharing a writable workspace between unrelated jobs.
 - Do not run pull requests from forks on this fleet until the trust levels in section 12 are enforced.
 
@@ -1307,23 +1297,95 @@ Still to do: queue priorities and checkpoints.
 
 ### Phase 7 — GitHub ephemeral runner integration
 
-**Deliverables**
+**Status:** planned on 26 December 2026, not started. Build it when the first of these is true:
 
-- GitHub App integration.
-- Demand detection through the scale set client or webhooks (section 10.3).
-- If webhooks: validation, deduplication and missed-event recovery.
-- Label-to-runner-profile mapping.
-- Ephemeral/JIT runner configuration.
-- EC2 runner launch and registration.
-- Completion detection and cleanup.
-- Security and permissions documentation.
+- Private repositories use most of GitHub's free allowance, which is $12 a month on the Free plan, or 2,000 minutes of a 2-CPU x86 machine.
+- A job needs more than a standard runner has: more CPUs, memory or disk, or over 6 hours.
+
+None is true yet, so Phase 8 comes first, as section 17 says. A runner here starts more slowly than GitHub's own, and costs money where theirs is free.
+
+**What it is for**
+
+A private repository changes one line of an ordinary workflow, and that job runs on a machine of ours:
+
+```yaml
+runs-on: pipe-arm64-8cpu
+```
+
+Only private repositories, only Linux, and only those that the GitHub App is installed on.
+
+**Decisions**
+
+| Question | Decision | Why |
+|---|---|---|
+| How do we learn of waiting jobs? | Ask GitHub every minute. Later, a webhook that only says "look now" | GitHub does not resend a webhook that failed, so asking is needed anyway. With it, a lost, repeated or forged webhook can do no harm |
+| Why not the scale set client? | No | Still a public preview. It is Go, and needs a process that is always running |
+| What is a runner to the platform? | A run with one job, made by us | Limits, Spot, heartbeats, logs, cancelling and clean-up all work already |
+| How does the machine get its runner configuration? | The worker is given it when it registers | It is made for a machine that exists, is used at once, and is never stored |
+| Spot or On-Demand? | On-Demand, or Spot with `pipe-arm64-8cpu-spot` | We don't expect GitHub to rerun a job whose runner went away. Step 0 checks |
+| What does a retry do? | Nothing. The run ends, and the next look starts another if the job is still waiting | The list of waiting jobs at GitHub is the only truth |
+| Which image? | The one we have, plus GitHub's runner | Jobs get no `sudo` or Docker. Add them on an image of their own when a workflow needs them |
+
+**How a job gets its machine**
+
+1. Every minute, a function lists each repository's unfinished runs and their waiting jobs.
+2. It counts those with a label of ours, by repository and label, less the runners that are starting or idle. It submits a run for each one that is missing.
+3. The scheduler and launcher do as they do now, within the same limits.
+4. The worker registers. The control plane asks GitHub for a just-in-time configuration, with the job's label, and hands it over.
+5. The worker runs GitHub's runner as the job's one command. The runner takes one job, then ends, and the machine is terminated.
+6. The next look removes any runner that GitHub still lists and we have no machine for.
+
+GitHub gives a runner any waiting job with its label, not always the one it was started for. Counting by label allows for that. If a job is cancelled first, its runner is left over: after five minutes idle it is removed from GitHub, and only then stopped, so that it can't be given a job in between.
+
+**Security**
+
+- **Public repositories are refused**, whatever the App is installed on. GitHub says self-hosted runners should almost never be used for them. Each look checks again, in case one has been made public.
+- **Workflows from forks must be off** in the repository's settings, which is checked too. Refusing to start a machine for a fork's job is not enough, as it could take a runner that was started for another job.
+- **The App's key is powerful.** On a personal account, making a runner needs the repository permission `Administration: write`, which also allows changing its settings. An organisation has a narrower one, `Self-hosted runners: write`. So move the repositories to an organisation first if that is acceptable. Either way, one function can read the key, that function cannot be reached from the internet, and it asks for a token for one repository at a time.
+- **The webhook's function has only the webhook's own secret.** It checks the signature, puts the repository's name on a queue, and trusts nothing else it was sent.
+- A machine still has no AWS credentials. A job that needs AWS uses GitHub's OIDC.
+
+**Steps**
+
+Each is useful, tested and committed before the next.
+
+0. **Try it by hand, before building anything.** In an empty private repository, start one runner on a machine of ours, and find out what GitHub's documentation does not say. *Costs a few cents, and needs the owner's approval.*
+   - Which `runner_group_id` a personal account's repository uses.
+   - How long an unused configuration lasts, and when GitHub removes a runner that never came.
+   - Whether a busy runner can be removed.
+   - What happens to a job whose machine is taken away, and how soon.
+   - Whether the runner updates itself first, and how long it takes from waiting to started.
+1. **Put the runner on the images**, pinned by version and SHA-256. GitHub stops giving jobs to a runner 63 days after a newer version comes out, so an alarm goes off at 45.
+2. **Create the App and a client for GitHub.** `pipe-aws github` prints what to approve, and stores the key without showing it. The client makes tokens, lists jobs, and makes and removes runners.
+3. **Match runners to waiting jobs.** The function above, labels, the idle limit, and `pipe-aws github` listing what is served and why not. *From here it works, up to a minute late.*
+4. **Add the webhook**, to take most of that minute away.
+5. **Use it for one real private repository**, then write the guide.
+
+**Limits**
+
+- A runner's machine lasts 6 hours at most, unless a setting says otherwise. GitHub does not tell us the job's own `timeout-minutes`.
+- A job that waits 24 hours fails at GitHub. An alarm goes off when one has waited 10 minutes and has no machine.
+- Three machines in a row that end without taking a job stop that label, with an alarm, so that a mistake can't start them for ever.
+- `POST /pause` stops new runners as well.
+
+**Tests**
+
+The control plane's own code against Moto, with a small server that acts like GitHub. It covers:
+
+- one runner for each waiting job, and none for other labels
+- a runner that takes another's job, and a job cancelled before its runner arrives
+- a machine lost before and after taking a job
+- a repository that is public, turns public, or allows forks
+- a webhook that is forged, repeated, or never comes
+- GitHub being down, slow, or over its rate limit
 
 **Exit criteria**
 
 - A normal GitHub Actions workflow can request an AWS-hosted ephemeral runner.
 - One runner executes one job.
 - The instance is terminated after the job.
-- Failures and interruption do not leave orphaned capacity.
+- Failures and interruption do not leave orphaned capacity, on AWS or in GitHub's list of runners.
+- With the webhook turned off, a waiting job still gets a machine.
 
 ### Phase 8 — Caching and reproducibility
 
@@ -1564,7 +1626,7 @@ Some decisions are expensive to change later. Resolve these early:
 |---|---|---|
 | Who will use this besides eCad? | Phase 0 | One organisation, trusted contributors |
 | How many people will build it, and is there a deadline? | Phase 0 | Small team, no fixed date |
-| Should fork pull requests to eCad, which is public, ever use AWS? | Phase 7 | No; they stay on GitHub-hosted runners |
+| Should fork pull requests to eCad, which is public, ever use AWS? | Phase 7 | No. Phase 7 refuses public repositories altogether |
 | Should Linux jobs run locally on a Mac, through containers? | Undecided | Phase 2 leaves them out; add containers if that slows development |
 | Which AWS region and account will host the platform? | Phase 4 | Melbourne (`ap-southeast-4`), as eCad's script prefers, where every service in section 8.1 is available, except budgets, which go in `us-east-1`. The trial uses an existing account; move to a dedicated one before others use it |
 | How should a job ask for tools such as Node or Python? | Phase 3 | The machine image supplies them |

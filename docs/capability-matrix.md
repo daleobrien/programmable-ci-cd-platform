@@ -71,7 +71,7 @@ Providers quote sizes loosely. A "16 GB" machine has less than 16 GiB available,
 
 | IR feature | GitHub | AWS |
 |---|---|---|
-| `push`, `pull_request` | **Full** | **No** until the GitHub App in Phase 7 |
+| `push`, `pull_request` | **Full** | **No**. Phase 7 runs GitHub's jobs, and does not add these |
 | `manual` with parameters | **Limited.** At most 25; the workflow must be on the default branch | **Full.** `pipe run --aws` |
 | `schedule` | **Limited.** Default branch only, every 5 minutes at most, may be late or dropped | **Full.** EventBridge |
 | Secrets for fork pull requests | Not provided | Fork runs are refused |
