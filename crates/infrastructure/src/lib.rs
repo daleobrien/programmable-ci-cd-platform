@@ -1,7 +1,9 @@
 //! The AWS resources the platform needs, as CloudFormation templates.
 //!
-//! There are four stacks:
+//! There are five stacks:
 //!
+//! - **deployer** lets this repository's pipeline deploy the rest, and keeps
+//!   the settings to do it with. Only a person deploys this one.
 //! - **budget** warns by email about spending. It is in `us-east-1`, because
 //!   CloudFormation can't make budgets in every region.
 //! - **storage** has what is kept: runs, pipelines, images and the program
@@ -12,11 +14,13 @@
 //!   It can be deleted and made again without losing anything.
 
 mod control;
+mod deployer;
 mod machines;
 mod storage;
 
 pub use control::{FROM_MACHINES, control};
 pub use control_plane::Limits;
+pub use deployer::deployer;
 pub use machines::machines;
 pub use storage::{budget, storage};
 
@@ -33,7 +37,7 @@ fn arn(resource: &str) -> serde_json::Value {
     serde_json::json!({ "Fn::GetAtt": [resource, "Arn"] })
 }
 
-/// Something the storage stack makes, in the control stack.
+/// Something another stack exports.
 fn import(what: &str) -> serde_json::Value {
     serde_json::json!({ "Fn::ImportValue": format!("{NAME}-{what}") })
 }

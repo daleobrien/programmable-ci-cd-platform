@@ -56,6 +56,10 @@ const WORKING: &str = r#"case "$*" in
     *OutputKey*pipe-machines*|*pipe-machines*OutputKey*) echo a-value;;
     *describe-instances*) echo i-1 i-2;;
     *OutputKey*Url*) echo https://the-api;;
+    *OutputKey*Settings*) echo '{"alert_email":"saved@example.com","monthly_dollars":20,"github_subject":"repo:a@1/b@2","max_jobs":3,"max_jobs_per_run":2,"max_cpus":16,"max_job_hours":5}';;
+    *OutputKey*Changer*) echo the-changer;;
+    *get-open-id*) echo sts.amazonaws.com;;
+    *list-open-id*) echo arn:other arn:oidc-provider/token.actions.githubusercontent.com;;
 esac"#;
 
 #[track_caller]
@@ -66,19 +70,11 @@ fn assert_starts(log: &[String], expect: &[&str]) {
     }
 }
 
-const DEPLOY: [&str; 5] = [
-    "deploy",
-    "--alert-email",
-    "someone@example.com",
-    "--monthly-dollars",
-    "20",
-];
-
 #[test]
 fn another_account_is_left_alone() {
     let fake = Fake::new("account", "echo 999999999999");
-    for arguments in [&DEPLOY[..], &["destroy"]] {
-        let (worked, error, log) = fake.run(arguments);
+    for arguments in [["install"], ["deploy"], ["destroy"]] {
+        let (worked, error, log) = fake.run(&arguments);
         assert!(!worked);
         assert_eq!(
             error,
@@ -89,7 +85,7 @@ fn another_account_is_left_alone() {
 }
 
 #[test]
-fn deleting_stops_what_acts_first_and_the_budget_last() {
+fn deleting_stops_what_acts_first_and_the_deployer_last() {
     let (worked, error, log) = Fake::new("destroy", WORKING).run(&["destroy"]);
     assert!(worked, "{error}");
     assert_starts(
@@ -116,6 +112,10 @@ fn deleting_stops_what_acts_first_and_the_budget_last() {
             "cloudformation list-stacks",
             "cloudformation delete-stack --stack-name pipe-budget --region us-east-1",
             "cloudformation wait stack-delete-complete --stack-name pipe-budget",
+            // Its role is what deletes the others.
+            "cloudformation list-stacks",
+            "cloudformation delete-stack --stack-name pipe-deployer",
+            "cloudformation wait stack-delete-complete --stack-name pipe-deployer",
         ],
     );
 }
@@ -145,15 +145,25 @@ fn a_half_made_platform_can_be_deleted() {
     assert!(log.iter().any(|l| l.starts_with(delete)), "{log:#?}");
 }
 
-#[test]
-#[ignore = "builds the functions, which is slow the first time"]
-fn deploying_starts_with_the_budget() {
-    let (worked, error, log) = Fake::new("deploy", WORKING).run(&DEPLOY);
-    assert!(worked, "{error}");
+const PROGRAMS: [&str; 3] = ["functions.zip", "worker-aarch64", "worker-x86_64"];
+
+/// What `build` would leave, without the wait.
+fn built(fake: &Fake) -> String {
+    let folder = fake.0.join("built");
+    fs::create_dir_all(&folder).unwrap();
+    for name in PROGRAMS {
+        fs::write(folder.join(name), name).unwrap();
+    }
+    folder.to_str().unwrap().into()
+}
+
+/// Everything but the deployer, from the budget on.
+#[track_caller]
+fn assert_deploys(log: &[String]) {
     assert_starts(
-        &log,
+        log,
         &[
-            "sts",
+            "cloudformation describe-stacks --stack-name pipe-deployer",
             "cloudformation deploy --stack-name pipe-budget",
             "cloudformation deploy --stack-name pipe-storage",
             "cloudformation describe-stacks --stack-name pipe-storage",
@@ -170,7 +180,7 @@ fn deploying_starts_with_the_budget() {
             "cloudformation describe-stacks --stack-name pipe-control",
         ],
     );
-    assert!(log[1].contains("MonthlyDollars=20") && log[1].contains("--region us-east-1"));
+    assert!(log[1].contains("--region us-east-1"));
     let control = &log[13];
     for (line, name) in [(4, "Program"), (5, "WorkerArm"), (6, "WorkerX86")] {
         let key = log[line].split("s3://the-bucket/").nth(1).unwrap();
@@ -181,5 +191,172 @@ fn deploying_starts_with_the_budget() {
     // They are too long to send any other way.
     for line in [&log[7], control] {
         assert!(line.contains("--s3-bucket the-bucket"), "{line}");
+    }
+    for line in log.iter().filter(|l| l.contains("formation deploy")) {
+        assert!(line.contains("--role-arn the-changer"), "{line}");
+    }
+}
+
+#[test]
+fn deploying_uses_the_saved_settings_and_leaves_the_deployer_alone() {
+    let fake = Fake::new("deploy", WORKING);
+    let folder = built(&fake);
+    let (worked, error, log) = fake.run(&["deploy", "--from", &folder]);
+    assert!(worked, "{error}");
+    let saved = "cloudformation describe-stacks --stack-name pipe-deployer";
+    assert_starts(&log[..3], &["sts", "cloudformation list-stacks", saved]);
+    assert_deploys(&log[3..]);
+    assert!(log[4].contains("AlertEmail=saved@example.com MonthlyDollars=20"));
+    let control = fs::read_to_string(format!("{folder}/control.json")).unwrap();
+    assert!(control.contains(r#""PIPE_MAX_CPUS": "16""#));
+}
+
+#[test]
+fn nothing_is_deployed_before_it_is_installed() {
+    let none = WORKING.replace("echo 1;", "echo 0;");
+    let (worked, error, log) = Fake::new("early", &none).run(&["deploy"]);
+    assert!(!worked);
+    assert!(error.contains("run ./install.sh first"), "{error}");
+    assert_eq!(log.len(), 2, "{log:#?}");
+}
+
+#[test]
+fn settings_that_cannot_be_read_are_not_taken_for_none() {
+    let denied = WORKING.replace(
+        "*OutputKey*Settings*) echo",
+        "*OutputKey*Settings*) exit 1; echo",
+    );
+    let arguments = [
+        "install",
+        "--alert-email",
+        "a@example.com",
+        "--monthly-dollars",
+        "1",
+    ];
+    let (worked, error, log) = Fake::new("denied", &denied).run(&arguments);
+    assert!(!worked);
+    assert_eq!(error, "error: aws cloudformation describe-stacks failed\n");
+    assert_eq!(log.len(), 3, "{log:#?}");
+}
+
+#[test]
+fn a_first_install_needs_to_be_told() {
+    let none = WORKING.replace("echo 1;", "echo 0;");
+    let fake = Fake::new("untold", &none);
+    let (worked, error, _) = fake.run(&["install"]);
+    assert!(!worked);
+    assert_eq!(error, "error: say --github-subject\n");
+    let (worked, error, _) = fake.run(&["install", "--github-subject", "repo:a@1/*"]);
+    assert!(!worked);
+    assert_eq!(error, "error: 'repo:a@1/*' isn't one GitHub repository\n");
+}
+
+#[test]
+#[ignore = "builds the programs, which is slow the first time"]
+fn installing_makes_the_deployer_first_and_keeps_other_settings() {
+    let fake = Fake::new("install", WORKING);
+    let (worked, error, log) = fake.run(&["install", "--max-jobs", "6"]);
+    assert!(worked, "{error}");
+    let start = [
+        "sts",
+        "cloudformation list-stacks",
+        "cloudformation describe-stacks --stack-name pipe-deployer",
+        "iam list-open-id-connect-providers",
+        "cloudformation list-stacks",
+        "cloudformation list-stack-resources --stack-name pipe-deployer",
+        "iam get-open-id-connect-provider",
+        "cloudformation deploy --stack-name pipe-deployer",
+    ];
+    assert_starts(&log[..start.len()], &start);
+    // It isn't there to be used yet.
+    assert!(!log[7].contains("--role-arn"));
+    assert_deploys(&log[start.len()..]);
+    let file = log[7].split("--template-file ").nth(1).unwrap();
+    let file = fs::read_to_string(file.split(' ').next().unwrap()).unwrap();
+    let template: serde_json::Value = serde_json::from_str(&file).unwrap();
+    assert!(template["Resources"].get("Provider").is_none());
+    let settings = template["Outputs"]["Settings"]["Value"].as_str().unwrap();
+    let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+    assert_eq!(settings["max_jobs"], 6);
+    assert_eq!(settings["max_cpus"], 16);
+    assert_eq!(settings["alert_email"], "saved@example.com");
+}
+
+/// Runs install.sh with a stand-in for everything it uses. Gives whether it
+/// worked, what it said, and every command.
+fn install_script(name: &str, installed: bool, arguments: &[&str]) -> (bool, String, String) {
+    let describes = match installed {
+        true => WORKING.to_string(),
+        false => WORKING.replace("*OutputKey*Pipeline*", "*nothing*"),
+    };
+    let there = if installed { "exit 0" } else { "exit 1" };
+    let fake = Fake::new(
+        name,
+        &format!(
+            "case \"$*\" in *Pipeline*) echo the-role; exit;; *describe-stacks*) {there};; esac\n{describes}"
+        ),
+    );
+    let log = fake.0.join("log");
+    for (tool, does) in [
+        (
+            "gh",
+            r#"case "$*" in *view*) echo a/b;; *oidc*) echo repo:a@1/b@2;; *secret*) cat >&2;; esac"#,
+        ),
+        ("cargo", ""),
+        ("rustup", ""),
+        ("zig", ""),
+        ("cargo-zigbuild", ""),
+    ] {
+        let script = format!(
+            "#!/bin/sh\necho \"{tool} $*\" >> '{}'\n{does}\n",
+            log.display()
+        );
+        fs::write(fake.0.join(tool), script).unwrap();
+        fs::set_permissions(fake.0.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var("PATH").unwrap();
+    let ran = Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh"))
+        .args(arguments)
+        .env("PATH", format!("{}:{path}", fake.0.display()))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let said = String::from_utf8(ran.stderr).unwrap();
+    (ran.status.success(), said, fs::read_to_string(log).unwrap())
+}
+
+#[test]
+fn the_script_installs_and_tells_github_the_role() {
+    let given = ["--yes", "--alert-email", "a@b.c", "--monthly-dollars", "5"];
+    for (name, installed, arguments) in [("first", false, &given[..]), ("again", true, &["--yes"])]
+    {
+        let (worked, said, log) = install_script(name, installed, arguments);
+        assert!(worked, "{said}");
+        assert_eq!(said, "the-role");
+        let install = "cargo run --quiet --locked -p infrastructure -- install \
+                       --region ap-southeast-4 --account 111122223333 --github-subject repo:a@1/b@2";
+        assert_eq!(log.matches(install).count(), 1, "{log}");
+        assert_eq!(
+            log.contains("--alert-email a@b.c --monthly-dollars 5"),
+            !installed
+        );
+        let last = log.lines().last().unwrap();
+        assert_eq!(last, "gh secret set AWS_DEPLOY_ROLE --repo a/b");
+    }
+}
+
+#[test]
+fn the_script_changes_nothing_without_a_yes() {
+    for (name, installed, why) in [
+        ("unasked", true, "stopped, and nothing was changed"),
+        ("unanswered", false, "nobody to ask"),
+    ] {
+        let (worked, said, log) = install_script(name, installed, &[]);
+        assert!(!worked);
+        assert!(said.contains(why), "{said}");
+        assert!(
+            !log.contains("cargo run") && !log.contains("secret"),
+            "{log}"
+        );
     }
 }

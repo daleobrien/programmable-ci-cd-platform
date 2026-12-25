@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use infrastructure::{FROM_MACHINES, Limits, budget, control, machines, storage};
+use infrastructure::{FROM_MACHINES, Limits, budget, control, deployer, machines, storage};
 use serde_json::Value;
 
 const LIMITS: Limits = Limits {
@@ -11,6 +11,12 @@ const LIMITS: Limits = Limits {
     cpus: 128,
     job_hours: 30,
 };
+
+const SUBJECT: &str = "repo:someone@1/pipe@2";
+
+fn the_deployer() -> Value {
+    deployer(SUBJECT, r#"{"max_jobs":8}"#, true)
+}
 
 /// Calls `f` for every value with this key, however deep.
 fn each<'a>(value: &'a Value, key: &str, f: &mut impl FnMut(&'a Value)) {
@@ -51,21 +57,31 @@ fn cloudformation_takes_no_nulls() {
             _ => false,
         }
     }
-    for template in [budget(), storage(), machines(), control(&LIMITS)] {
+    for template in [
+        the_deployer(),
+        budget(),
+        storage(),
+        machines(),
+        control(&LIMITS),
+    ] {
         assert!(!has_null(&template));
     }
 }
 
 #[test]
-fn control_imports_only_what_storage_exports() {
+fn stacks_import_only_what_others_export() {
     let mut exported = BTreeSet::new();
-    each(&storage()["Outputs"], "Export", &mut |e| {
-        exported.insert(e["Name"].as_str().unwrap().to_string());
-    });
+    for template in [the_deployer(), storage()] {
+        each(&template["Outputs"], "Export", &mut |e| {
+            exported.insert(e["Name"].as_str().unwrap().to_string());
+        });
+    }
     let mut imported = BTreeSet::new();
-    each(&control(&LIMITS), "Fn::ImportValue", &mut |name| {
-        imported.insert(name.as_str().unwrap().to_string());
-    });
+    for template in [machines(), control(&LIMITS)] {
+        each(&template, "Fn::ImportValue", &mut |name| {
+            imported.insert(name.as_str().unwrap().to_string());
+        });
+    }
     assert_eq!(imported, exported);
 }
 
@@ -192,4 +208,131 @@ fn every_step_of_a_job_leads_to_another() {
     for (name, step) in steps.iter().filter(|(_, s)| s["Type"] == "Task") {
         assert!(step["Retry"].is_array(), "{name}");
     }
+}
+
+fn statements(policy: &Value) -> &Vec<Value> {
+    policy["PolicyDocument"]["Statement"].as_array().unwrap()
+}
+
+fn actions(statement: &Value) -> impl Iterator<Item = &str> {
+    let actions = statement["Action"].as_array().unwrap().iter();
+    actions.map(|a| a.as_str().unwrap())
+}
+
+/// Whether a pattern of AWS's, where `*` is anything, takes this.
+fn matches(pattern: &str, text: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == text,
+        Some((start, rest)) => text.strip_prefix(start).is_some_and(|text| {
+            (0..=text.len()).any(|n| text.is_char_boundary(n) && matches(rest, &text[n..]))
+        }),
+    }
+}
+
+#[test]
+fn every_role_the_pipeline_deploys_is_bounded() {
+    let template = the_deployer();
+    let boundary = statements(&template["Resources"]["Boundary"]["Properties"]);
+    let within = |action: &str| {
+        let mut allowed = boundary.iter().flat_map(actions);
+        allowed.any(|pattern| matches(pattern, action))
+    };
+    for forbidden in ["iam:PassRole", "iam:CreateRole", "sts:AssumeRole"] {
+        assert!(!within(forbidden), "{forbidden}");
+    }
+    for template in [machines(), control(&LIMITS)] {
+        for (name, role) in of_type(&template, "AWS::IAM::Role") {
+            let role = &role["Properties"];
+            let by = &role["PermissionsBoundary"]["Fn::ImportValue"];
+            assert_eq!(by, "pipe-boundary", "{name}");
+            // What the boundary leaves out would fail only on AWS.
+            for policy in role["Policies"].as_array().into_iter().flatten() {
+                for action in statements(policy).iter().flat_map(actions) {
+                    assert!(within(action), "{name}: {action}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn only_the_main_branch_of_the_repository_can_deploy() {
+    let template = the_deployer();
+    let role = &template["Resources"]["Pipeline"]["Properties"];
+    let trust = role["AssumeRolePolicyDocument"]["Statement"].as_array();
+    let [trust] = &trust.unwrap()[..] else {
+        panic!("one way in")
+    };
+    let github = "token.actions.githubusercontent.com";
+    let expect = serde_json::json!({ "StringEquals": {
+        format!("{github}:aud"): "sts.amazonaws.com",
+        format!("{github}:sub"): "repo:someone@1/pipe@2:ref:refs/heads/main",
+    }});
+    assert_eq!(trust["Condition"], expect);
+    // It changes nothing but through CloudFormation, and not its own stack.
+    for statement in statements(&role["Policies"][0]) {
+        let itself = statement["Resource"].to_string().contains("deployer");
+        for action in actions(statement) {
+            assert!(!action.contains('*'), "{action}");
+            if itself {
+                assert_eq!(action, "cloudformation:DescribeStacks");
+            }
+            if action.starts_with("iam:") {
+                assert_eq!(action, "iam:PassRole");
+                assert_eq!(statement["Resource"]["Fn::GetAtt"][0], "Changer");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_pipeline_cannot_make_a_role_without_the_boundary() {
+    let template = the_deployer();
+    let role = &template["Resources"]["Changer"]["Properties"];
+    // Each could give a role more, or take what bounds it.
+    let mut risky = BTreeSet::from([
+        "iam:AttachRolePolicy",
+        "iam:CreateRole",
+        "iam:PutRolePermissionsBoundary",
+        "iam:PutRolePolicy",
+    ]);
+    for statement in statements(&role["Policies"][0]) {
+        for action in actions(statement).filter(|a| a.starts_with("iam:")) {
+            assert!(!action.contains('*'), "{action}");
+            assert_ne!(action, "iam:DeleteRolePermissionsBoundary");
+            let on = statement["Resource"].to_string();
+            assert!(!on.contains("deployer") && on != "\"*\"", "{action}: {on}");
+            if risky.remove(action) {
+                let by = &statement["Condition"]["StringEquals"]["iam:PermissionsBoundary"];
+                assert_eq!(by["Ref"], "Boundary", "{action}");
+            }
+        }
+    }
+    assert!(risky.is_empty(), "{risky:?}");
+}
+
+#[test]
+fn policies_fit_in_what_aws_takes() {
+    let template = the_deployer();
+    let resources = &template["Resources"];
+    let size = |policy: &Value| policy["PolicyDocument"].to_string().len();
+    assert!(size(&resources["Boundary"]["Properties"]) < 6144);
+    for name in ["Changer", "Pipeline"] {
+        let policy = &resources[name]["Properties"]["Policies"][0];
+        assert!(size(policy) < 10_240, "{name}");
+    }
+    // It's sent directly, as there's no bucket when it's first made.
+    assert!(format!("{template:#}").len() < 51_200);
+}
+
+#[test]
+fn a_provider_that_is_there_already_is_left_alone() {
+    let template = deployer(SUBJECT, "{}", false);
+    let resources = template["Resources"].as_object().unwrap();
+    assert!(!resources.contains_key("Provider"));
+    assert!(resources["Pipeline"].get("DependsOn").is_none());
+    assert_eq!(
+        the_deployer()["Resources"]["Pipeline"]["DependsOn"],
+        "Provider"
+    );
 }

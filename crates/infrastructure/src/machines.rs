@@ -3,6 +3,7 @@
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::deployer::boundary;
 use crate::{NAME, arn};
 
 /// Installs what is on every machine. It runs as root.
@@ -175,6 +176,7 @@ fn images(add: &mut impl FnMut(String, &str, Value)) {
         "AWS::IAM::Role",
         json!({
             "AssumeRolePolicyDocument": assume("ec2.amazonaws.com"),
+            "PermissionsBoundary": boundary(),
             "ManagedPolicyArns": [
                 policy("EC2InstanceProfileForImageBuilder"),
                 policy("AmazonSSMManagedInstanceCore"),
@@ -191,6 +193,7 @@ fn images(add: &mut impl FnMut(String, &str, Value)) {
         "AWS::IAM::Role",
         json!({
             "AssumeRolePolicyDocument": assume("imagebuilder.amazonaws.com"),
+            "PermissionsBoundary": boundary(),
             "ManagedPolicyArns": [policy("service-role/EC2ImageBuilderLifecycleExecutionPolicy")],
         }),
     );

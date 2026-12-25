@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::deployer::boundary;
 use crate::{DAYS_LOGS_ARE_KEPT, Limits, NAME, arn, import};
 
 const FUNCTION_SECONDS: u32 = 30;
@@ -49,6 +50,7 @@ fn role(service: &str, statements: Vec<Value>) -> Value {
                 "Principal": { "Service": service },
                 "Action": "sts:AssumeRole",
             }]},
+            "PermissionsBoundary": boundary(),
             "Policies": [{
                 "PolicyName": "what-it-needs",
                 "PolicyDocument": { "Version": "2012-10-17", "Statement": statements },

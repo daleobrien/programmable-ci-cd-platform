@@ -1,0 +1,11 @@
+# The same everywhere, so that the same commit makes the same programs.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+# What pipe-aws builds for AWS.
+targets = [
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+]

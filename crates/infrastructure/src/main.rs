@@ -9,9 +9,9 @@ use std::process::{Command, ExitCode, Stdio};
 
 use clap::{Args, Parser, Subcommand};
 use infrastructure::{
-    BUDGET_REGION, FROM_MACHINES, Limits, NAME, budget, control, machines, storage,
+    BUDGET_REGION, FROM_MACHINES, Limits, NAME, budget, control, deployer, machines, storage,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 #[derive(Parser)]
@@ -24,24 +24,27 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Write the CloudFormation templates to a folder, and do nothing else
-    Templates {
-        folder: PathBuf,
-        #[command(flatten)]
-        limits: LimitOptions,
-    },
-    /// Create or update the platform. This costs money
-    Deploy {
+    Templates { folder: PathBuf },
+    /// Set the platform up, or change its settings. This costs money
+    ///
+    /// Settings not given stay as they were. It also lets the repository's
+    /// pipeline deploy from then on.
+    Install {
         #[command(flatten)]
         place: Place,
         #[command(flatten)]
-        limits: LimitOptions,
-        /// Where alarms and budget warnings go
-        #[arg(long)]
-        alert_email: String,
-        /// Warn as the account's spending nears this many US dollars a month
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-        monthly_dollars: u32,
+        settings: SettingOptions,
     },
+    /// Update the platform, with the settings it was installed with
+    Deploy {
+        #[command(flatten)]
+        place: Place,
+        /// Use the programs that `build` left here, rather than build them
+        #[arg(long, value_name = "FOLDER")]
+        from: Option<PathBuf>,
+    },
+    /// Build what runs on AWS, for `deploy --from`. This needs no account
+    Build { folder: PathBuf },
     /// Delete the platform, with every run and image it has
     Destroy {
         #[command(flatten)]
@@ -58,30 +61,87 @@ struct Place {
     account: String,
 }
 
-#[derive(Args)]
-struct LimitOptions {
-    /// Jobs at once
-    #[arg(long, default_value_t = 8)]
-    max_jobs: u64,
-    /// Jobs at once for one run
-    #[arg(long, default_value_t = 4)]
-    max_jobs_per_run: u64,
-    /// CPUs at once
-    #[arg(long, default_value_t = 128)]
-    max_cpus: u64,
-    /// The longest timeout a job may have
-    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=168))]
-    max_job_hours: u64,
+#[derive(Args, Default)]
+struct SettingOptions {
+    /// Where alarms and budget warnings go
+    #[arg(long)]
+    alert_email: Option<String>,
+    /// Warn as the account's spending nears this many US dollars a month
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    monthly_dollars: Option<u64>,
+    /// How GitHub names the repository in its tokens, such as
+    /// repo:owner@1/name@2
+    #[arg(long)]
+    github_subject: Option<String>,
+    /// Jobs at once [default: 8]
+    #[arg(long)]
+    max_jobs: Option<u64>,
+    /// Jobs at once for one run [default: 4]
+    #[arg(long)]
+    max_jobs_per_run: Option<u64>,
+    /// CPUs at once [default: 128]
+    #[arg(long)]
+    max_cpus: Option<u64>,
+    /// The longest timeout a job may have [default: 30]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=168))]
+    max_job_hours: Option<u64>,
 }
 
-impl LimitOptions {
-    fn limits(&self) -> Limits {
-        Limits {
-            jobs: self.max_jobs,
-            jobs_per_run: self.max_jobs_per_run,
-            cpus: self.max_cpus,
-            job_hours: self.max_job_hours,
+const LIMITS: Limits = Limits {
+    jobs: 8,
+    jobs_per_run: 4,
+    cpus: 128,
+    job_hours: 30,
+};
+
+/// What someone chose. The deployer stack keeps it, so that every deployment
+/// uses the same.
+struct Settings {
+    alert_email: String,
+    monthly_dollars: u64,
+    github_subject: String,
+    limits: Limits,
+}
+
+impl Settings {
+    /// What was asked for, then what was `saved`, then the defaults.
+    fn new(asked: &SettingOptions, saved: &Value) -> Result<Self> {
+        let text = |asked: &Option<String>, key: &str| {
+            let saved = || saved[key].as_str().map(String::from);
+            let missing = || format!("say --{}", key.replace('_', "-"));
+            asked.clone().or_else(saved).ok_or_else(missing)
+        };
+        let number = |asked: Option<u64>, key: &str| asked.or_else(|| saved[key].as_u64());
+        let github_subject = text(&asked.github_subject, "github_subject")?;
+        if !github_subject.starts_with("repo:") || github_subject.contains('*') {
+            return Err(format!("'{github_subject}' isn't one GitHub repository"));
         }
+        Ok(Self {
+            alert_email: text(&asked.alert_email, "alert_email")?,
+            monthly_dollars: number(asked.monthly_dollars, "monthly_dollars")
+                .ok_or("say --monthly-dollars")?,
+            github_subject,
+            limits: Limits {
+                jobs: number(asked.max_jobs, "max_jobs").unwrap_or(LIMITS.jobs),
+                jobs_per_run: number(asked.max_jobs_per_run, "max_jobs_per_run")
+                    .unwrap_or(LIMITS.jobs_per_run),
+                cpus: number(asked.max_cpus, "max_cpus").unwrap_or(LIMITS.cpus),
+                job_hours: number(asked.max_job_hours, "max_job_hours").unwrap_or(LIMITS.job_hours),
+            },
+        })
+    }
+
+    fn json(&self) -> String {
+        json!({
+            "alert_email": self.alert_email,
+            "monthly_dollars": self.monthly_dollars,
+            "github_subject": self.github_subject,
+            "max_jobs": self.limits.jobs,
+            "max_jobs_per_run": self.limits.jobs_per_run,
+            "max_cpus": self.limits.cpus,
+            "max_job_hours": self.limits.job_hours,
+        })
+        .to_string()
     }
 }
 
@@ -89,13 +149,13 @@ type Result<T> = std::result::Result<T, String>;
 
 fn main() -> ExitCode {
     let done = match Cli::parse().command {
-        Action::Templates { folder, limits } => templates(&folder, &limits.limits()),
-        Action::Deploy {
-            place,
-            limits,
-            alert_email,
-            monthly_dollars,
-        } => deploy(&place, &limits.limits(), &alert_email, monthly_dollars),
+        Action::Templates { folder } => {
+            let example = deployer("repo:owner@1/name@2", "{}", true);
+            templates(&folder, &LIMITS).and_then(|()| write_template(&folder, "deployer", &example))
+        }
+        Action::Install { place, settings } => install(&place, &settings),
+        Action::Deploy { place, from } => deploy(&place, from.as_deref()),
+        Action::Build { folder } => build(&folder),
         Action::Destroy { place } => destroy(&place),
     };
     match done {
@@ -119,10 +179,14 @@ fn templates(folder: &Path, limits: &Limits) -> Result<()> {
         ("machines", machines()),
         ("control", control(limits)),
     ] {
-        let file = folder.join(format!("{name}.json"));
-        fs::write(&file, format!("{template:#}\n")).map_err(failed(&file))?;
+        write_template(folder, name, &template)?;
     }
     Ok(())
+}
+
+fn write_template(folder: &Path, name: &str, template: &Value) -> Result<()> {
+    let file = folder.join(format!("{name}.json"));
+    fs::write(&file, format!("{template:#}\n")).map_err(failed(&file))
 }
 
 /// Runs a command, and gives what it printed. Errors go straight through.
@@ -167,39 +231,135 @@ fn stack(name: &str) -> String {
 }
 
 fn stack_output(region: &str, name: &str, key: &str) -> Result<String> {
+    let value = output_if_any(region, name, key)?;
+    value.ok_or_else(|| format!("{} has no output {key}", stack(name)))
+}
+
+/// Nothing if the stack is there without it, as when it was never finished.
+fn output_if_any(region: &str, name: &str, key: &str) -> Result<Option<String>> {
     let query = format!("Stacks[0].Outputs[?OutputKey=='{key}'].OutputValue | [0]");
     let name = stack(name);
     let describe = ["cloudformation", "describe-stacks", "--stack-name", &name];
     let value = aws(region, &[&describe[..], &["--query", &query]].concat())?;
     // How the command writes nothing at all.
-    if value.is_empty() || value == "None" {
-        return Err(format!("{name} has no output {key}"));
-    }
-    Ok(value)
+    Ok(Some(value).filter(|v| !v.is_empty() && v != "None"))
 }
 
-fn deploy(place: &Place, limits: &Limits, email: &str, dollars: u32) -> Result<()> {
-    check_account(place)?;
-    let folder = target()?.join("pipe-aws");
-    templates(&folder, limits)?;
-    // Built first, so that nothing has been made if they don't build.
-    let functions = package(&folder)?;
-    let arm = worker("aarch64")?;
-    let x86 = worker("x86_64")?;
+/// What the last `install` chose, or null if there wasn't one.
+fn saved(region: &str) -> Result<Value> {
+    if !exists(region, "deployer")? {
+        return Ok(Value::Null);
+    }
+    match output_if_any(region, "deployer", "Settings")? {
+        Some(text) => serde_json::from_str(&text).map_err(|e| format!("the saved settings: {e}")),
+        None => Ok(Value::Null),
+    }
+}
 
-    let email = format!("AlertEmail={email}");
-    let dollars = format!("MonthlyDollars={dollars}");
+fn install(place: &Place, asked: &SettingOptions) -> Result<()> {
+    check_account(place)?;
+    let region = &place.region;
+    let settings = Settings::new(asked, &saved(region)?)?;
+    let folder = target()?.join("pipe-aws");
+    // Built first, so that nothing has been made if they don't build.
+    build(&folder)?;
+    let make_provider = !provider_is_someone_elses(region)?;
+    let template = deployer(&settings.github_subject, &settings.json(), make_provider);
+    write_template(&folder, "deployer", &template)?;
+    apply(region, &folder, "deployer", &[], &[])?;
+    // As the pipeline will, so that what it lacks shows now.
+    deploy_stacks(place, &settings, &folder)
+}
+
+/// Whether the account has GitHub's provider without us. It can't have two,
+/// and ours has to stay in our stack's template.
+fn provider_is_someone_elses(region: &str) -> Result<bool> {
+    let query = "OpenIDConnectProviderList[].Arn";
+    let all = aws(
+        region,
+        &["iam", "list-open-id-connect-providers", "--query", query],
+    )?;
+    let github = "oidc-provider/token.actions.githubusercontent.com";
+    let Some(provider) = all.split_whitespace().find(|arn| arn.ends_with(github)) else {
+        return Ok(false);
+    };
+    if exists(region, "deployer")? {
+        let query = "StackResourceSummaries[?LogicalResourceId=='Provider'].PhysicalResourceId";
+        let name = stack("deployer");
+        let list = [
+            "cloudformation",
+            "list-stack-resources",
+            "--stack-name",
+            &name,
+        ];
+        if aws(region, &[&list[..], &["--query", query]].concat())? == provider {
+            return Ok(false);
+        }
+    }
+    let mut get = vec![
+        "iam",
+        "get-open-id-connect-provider",
+        "--query",
+        "ClientIDList",
+    ];
+    get.extend(["--open-id-connect-provider-arn", provider]);
+    let audiences = aws(region, &get)?;
+    if !audiences
+        .split_whitespace()
+        .any(|a| a == "sts.amazonaws.com")
+    {
+        return Err(format!("{provider} needs the audience sts.amazonaws.com"));
+    }
+    Ok(true)
+}
+
+fn deploy(place: &Place, from: Option<&Path>) -> Result<()> {
+    check_account(place)?;
+    let saved = saved(&place.region)?;
+    if saved.is_null() {
+        let region = &place.region;
+        return Err(format!(
+            "it isn't installed in {region}; run ./install.sh first"
+        ));
+    }
+    let settings = Settings::new(&SettingOptions::default(), &saved)?;
+    match from {
+        Some(folder) => deploy_stacks(place, &settings, folder),
+        None => {
+            let folder = target()?.join("pipe-aws");
+            build(&folder)?;
+            deploy_stacks(place, &settings, &folder)
+        }
+    }
+}
+
+/// Every stack but the deployer, with the programs in `folder`.
+fn deploy_stacks(place: &Place, settings: &Settings, folder: &Path) -> Result<()> {
+    let region = &place.region;
+    templates(folder, &settings.limits)?;
+    let functions = program(folder, FUNCTIONS, |hash| format!("functions/{hash}.zip"))?;
+    let arm = program(folder, WORKER_ARM, |hash| format!("workers/aarch64-{hash}"))?;
+    let x86 = program(folder, WORKER_X86, |hash| format!("workers/x86_64-{hash}"))?;
+
+    // CloudFormation does the work as this, whoever asked.
+    let changer = stack_output(region, "deployer", "Changer")?;
+    let role = ["--role-arn", &changer];
+    let email = format!("AlertEmail={}", settings.alert_email);
+    let dollars = format!("MonthlyDollars={}", settings.monthly_dollars);
     // Before anything that could spend.
-    apply(BUDGET_REGION, &folder, "budget", None, &[&email, &dollars])?;
-    apply(&place.region, &folder, "storage", None, &[])?;
-    let bucket = stack_output(&place.region, "storage", "Bucket")?;
+    apply(BUDGET_REGION, folder, "budget", &role, &[&email, &dollars])?;
+    apply(region, folder, "storage", &role, &[])?;
+    let bucket = stack_output(region, "storage", "Bucket")?;
     for (file, key) in [&functions, &arm, &x86] {
         let (from, to) = (file.to_string_lossy(), format!("s3://{bucket}/{key}"));
         let copy = ["s3", "cp", "--only-show-errors", &from, &to];
-        aws(&place.region, &copy)?;
+        aws(region, &copy)?;
     }
+    // AWS takes a long template only from a bucket.
+    let through = ["--s3-bucket", &bucket, "--s3-prefix", "templates"];
+    let options = [&role[..], &through].concat();
     eprintln!("the first time, or when the images change, this can take half an hour");
-    apply(&place.region, &folder, "machines", Some(&bucket), &[])?;
+    apply(region, folder, "machines", &options, &[])?;
     let mut parameters = vec![
         email,
         format!("Program={}", functions.1),
@@ -207,27 +367,21 @@ fn deploy(place: &Place, limits: &Limits, email: &str, dollars: u32) -> Result<(
         format!("WorkerX86={}", x86.1),
     ];
     for name in FROM_MACHINES {
-        let value = stack_output(&place.region, "machines", name)?;
+        let value = stack_output(region, "machines", name)?;
         parameters.push(format!("{name}={value}"));
     }
     let parameters: Vec<&str> = parameters.iter().map(String::as_str).collect();
-    apply(
-        &place.region,
-        &folder,
-        "control",
-        Some(&bucket),
-        &parameters,
-    )?;
-    println!("{}", stack_output(&place.region, "control", "Url")?);
+    apply(region, folder, "control", &options, &parameters)?;
+    println!("{}", stack_output(region, "control", "Url")?);
     Ok(())
 }
 
-/// Creates or updates a stack. AWS takes a long template only from a bucket.
+/// Creates or updates a stack.
 fn apply(
     region: &str,
     folder: &Path,
     name: &str,
-    bucket: Option<&str>,
+    options: &[&str],
     parameters: &[&str],
 ) -> Result<()> {
     eprintln!("deploying {} in {region}", stack(name));
@@ -241,9 +395,7 @@ fn apply(
         "--capabilities",
         "CAPABILITY_IAM",
     ]);
-    if let Some(bucket) = bucket {
-        arguments.extend(["--s3-bucket", bucket, "--s3-prefix", "templates"]);
-    }
+    arguments.extend(options);
     if !parameters.is_empty() {
         arguments.push("--parameter-overrides");
         arguments.extend(parameters);
@@ -253,8 +405,8 @@ fn apply(
 
 fn destroy(place: &Place) -> Result<()> {
     check_account(place)?;
-    // First what acts, then what it uses. The budget goes last, so that it
-    // watches until the end.
+    // First what acts, then what it uses. The budget goes after them,
+    // so that it watches until the end.
     remove(&place.region, "control")?;
     // Nothing starts machines now, and their network can't go before they do.
     if exists(&place.region, "storage")?
@@ -273,7 +425,9 @@ fn destroy(place: &Place) -> Result<()> {
         }
         remove(&place.region, "storage")?;
     }
-    remove(BUDGET_REGION, "budget")
+    remove(BUDGET_REGION, "budget")?;
+    // CloudFormation deleted the others with this one's role.
+    remove(&place.region, "deployer")
 }
 
 /// Terminates every machine of the platform that has this table.
@@ -345,9 +499,28 @@ fn target() -> Result<PathBuf> {
     Ok(folder.ok_or("cargo gave no target folder")?.into())
 }
 
-/// Builds the functions' program and packs it the way Lambda wants. Gives
-/// the file, and a name for it that changes when it does.
-fn package(folder: &Path) -> Result<(PathBuf, String)> {
+// What `build` leaves in a folder.
+const FUNCTIONS: &str = "functions.zip";
+const WORKER_ARM: &str = "worker-aarch64";
+const WORKER_X86: &str = "worker-x86_64";
+
+fn build(folder: &Path) -> Result<()> {
+    fs::create_dir_all(folder).map_err(failed(folder))?;
+    package(&folder.join(FUNCTIONS))?;
+    worker("aarch64", &folder.join(WORKER_ARM))?;
+    worker("x86_64", &folder.join(WORKER_X86))
+}
+
+/// A program that was built, and where it goes in the bucket. That changes
+/// when the program does.
+fn program(folder: &Path, name: &str, key: fn(String) -> String) -> Result<(PathBuf, String)> {
+    let file = folder.join(name);
+    let bytes = fs::read(&file).map_err(failed(&file))?;
+    Ok((file, key(hash(&bytes))))
+}
+
+/// Builds the functions' program and packs it the way Lambda wants.
+fn package(file: &Path) -> Result<()> {
     // The C library of Amazon Linux 2023, which is what Lambda runs.
     const TARGET: &str = "aarch64-unknown-linux-gnu";
     eprintln!("building the functions");
@@ -363,24 +536,22 @@ fn package(folder: &Path) -> Result<(PathBuf, String)> {
     let program = target()?.join(TARGET).join("release/control-plane");
     let program = fs::read(&program).map_err(failed(&program))?;
 
-    let file = folder.join("functions.zip");
     let options = zip::write::SimpleFileOptions::default()
         .unix_permissions(0o755)
         // The same program always makes the same file.
         .last_modified_time(zip::DateTime::default());
-    let mut archive = zip::ZipWriter::new(File::create(&file).map_err(failed(&file))?);
+    let mut archive = zip::ZipWriter::new(File::create(file).map_err(failed(file))?);
     let zipped = archive.start_file("bootstrap", options);
     zipped.map_err(|e| e.to_string())?;
-    archive.write_all(&program).map_err(failed(&file))?;
+    archive.write_all(&program).map_err(failed(file))?;
     archive.finish().map_err(|e| e.to_string())?;
-
-    Ok((file, format!("functions/{}.zip", hash(&program))))
+    Ok(())
 }
 
 /// Builds the program that runs jobs, for one processor. It holds all that it
 /// needs, so it runs whatever is on the image. A machine checks what it gets
 /// against the hash in the name.
-fn worker(arch: &str) -> Result<(PathBuf, String)> {
+fn worker(arch: &str, file: &Path) -> Result<()> {
     let build = format!("{arch}-unknown-linux-musl");
     eprintln!("building the worker for {arch}");
     let arguments = [
@@ -392,9 +563,9 @@ fn worker(arch: &str) -> Result<(PathBuf, String)> {
         "worker",
     ];
     output(cargo().args(arguments).args(["--target", &build]))?;
-    let file = target()?.join(build).join("release/pipe-worker");
-    let program = fs::read(&file).map_err(failed(&file))?;
-    Ok((file, format!("workers/{arch}-{}", hash(&program))))
+    let program = target()?.join(build).join("release/pipe-worker");
+    fs::copy(&program, file).map_err(failed(&program))?;
+    Ok(())
 }
 
 fn hash(bytes: &[u8]) -> String {
