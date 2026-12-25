@@ -62,6 +62,8 @@ enum Outcome {
 enum End {
     Succeeded,
     Failed,
+    /// It failed, and would only do the same again.
+    Broken,
     /// The machine is being taken away.
     Lost,
 }
@@ -100,7 +102,7 @@ pub async fn handle(platform: &Platform, mut event: Value) -> Result<Value> {
         finish(platform, subject, JobStatus::Cancelled, &scheduler::why(by)).await?;
         return Ok(json!({ "again": false }));
     }
-    if !over && !matches!(end, End::Succeeded) {
+    if !over && !matches!(end, End::Succeeded | End::Broken) {
         let pipeline = platform.load_pipeline(&found.digest).await?;
         let retry = &pipeline.jobs[job].retry;
         let (used, allowed) = match end {
@@ -116,7 +118,7 @@ pub async fn handle(platform: &Platform, mut event: Value) -> Result<Value> {
     }
     let end = match end {
         End::Succeeded => JobStatus::Succeeded,
-        End::Failed | End::Lost => JobStatus::Failed,
+        End::Failed | End::Broken | End::Lost => JobStatus::Failed,
     };
     finish(platform, subject, end, &why).await?;
     Ok(json!({ "again": false }))

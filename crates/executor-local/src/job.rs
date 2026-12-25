@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::files;
 use crate::process::{self, Ended, Sink, Stop};
-use crate::run::{Event, Outcome, Shared};
+use crate::run::{Attempt, Event, Outcome, Shared};
 
 /// Only what a command needs to find its tools and speak the user's language.
 /// Everything else a job uses it must declare.
@@ -59,15 +59,16 @@ pub fn run(shared: &Shared, id: &Id, stop: &Stop) -> Outcome {
 }
 
 /// Runs one attempt at a job. Whether to try again is someone else's affair.
-pub fn run_once(shared: &Shared, id: &Id, stop: &Stop, attempt: u64) -> Outcome {
+pub fn run_once(shared: &Shared, id: &Id, stop: &Stop, attempt: u64) -> Attempt {
     let running = match Running::new(shared, id, stop) {
         Ok(running) => running,
-        Err(why) => return Outcome::Failed(why),
+        Err(why) => return Attempt::Broken(why),
     };
     match running.attempt(attempt) {
-        Ok(()) => Outcome::Succeeded,
-        Err(Trouble::Stopped) => Outcome::Cancelled,
-        Err(Trouble::Failed(why) | Trouble::Broken(why)) => Outcome::Failed(why),
+        Ok(()) => Attempt::Succeeded,
+        Err(Trouble::Stopped) => Attempt::Cancelled,
+        Err(Trouble::Failed(why)) => Attempt::Failed(why),
+        Err(Trouble::Broken(why)) => Attempt::Broken(why),
     }
 }
 

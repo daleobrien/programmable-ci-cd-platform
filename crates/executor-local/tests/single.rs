@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use executor_local::{Outcome, Single, Stop, archive};
+use executor_local::{Attempt, Single, Stop, archive};
 use pipeline_api::*;
 use pipeline_ir::{Id, Origin, Start};
 
@@ -37,7 +37,7 @@ fn single(name: &str, job: &str, define: impl FnOnce(&Pipeline)) -> Single {
     }
 }
 
-fn run(single: Single) -> (Outcome, String) {
+fn run(single: Single) -> (Attempt, String) {
     let lines = Arc::new(Mutex::new(String::new()));
     let to = lines.clone();
     let outcome = single.run(&Stop::default(), move |line| {
@@ -77,7 +77,7 @@ fn a_job_uses_what_was_put_there_and_leaves_its_outputs() {
     }
     let new = single.output_path(&Id::try_from("new".to_string()).unwrap());
     let (outcome, lines) = run(single);
-    assert_eq!(outcome, Outcome::Succeeded, "{lines}");
+    assert_eq!(outcome, Attempt::Succeeded, "{lines}");
     assert_eq!(lines, "== b\nsource\noutput\n2 run\n");
     assert_eq!(fs::read_to_string(new.join("y")).unwrap(), "x\n");
 }
@@ -90,7 +90,7 @@ fn a_failed_job_is_not_tried_again_here() {
         job.retry_failure(3).run("a", "echo once; exit 3");
     });
     let (outcome, lines) = run(single);
-    assert_eq!(outcome, Outcome::Failed("'a' exited with 3".into()));
+    assert_eq!(outcome, Attempt::Failed("'a' exited with 3".into()));
     assert_eq!(lines.matches("once").count(), 1);
 }
 

@@ -58,6 +58,7 @@ enum Link {
 enum End {
     Succeeded,
     Failed,
+    Broken,
     Lost,
 }
 
@@ -283,6 +284,7 @@ async fn finish(platform: &Platform, job: &Job, finish: Finish) -> Result<Answer
     let status = match finish.status {
         End::Succeeded => "succeeded",
         End::Failed => "failed",
+        End::Broken => "broken",
         End::Lost => "lost",
     };
     let reason: String = finish.reason.chars().take(1000).collect();

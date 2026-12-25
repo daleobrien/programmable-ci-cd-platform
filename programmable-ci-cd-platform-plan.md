@@ -324,7 +324,7 @@ These rules define what a pipeline means on every backend. A backend that cannot
 | Pull requests | The source is the merge result. The branch name is empty, so a fork's branch called `main` never passes for the real one. |
 | Overlapping runs | A waiting run keeps its place, unless the pipeline lets newer runs cancel older ones. |
 | Execution guarantee | Jobs run at least once, not exactly once. |
-| Command failure | Not retried unless the job declares a retry policy. |
+| Command failure | Not retried unless the job declares a retry policy. A job that leaves out an output it declared is never tried again, as it would only do the same. |
 | Infrastructure loss | Retried by default within a limit. Jobs with external effects are not, unless they ask. |
 | Cancellation | Running actions receive a termination signal, then are killed after a grace period. Cancelled is distinct from failed. |
 
@@ -1300,8 +1300,9 @@ Started:
 - **`concurrency` groups**, with `cancel_in_progress`. [The AWS guide](docs/aws.md#runs-that-mustnt-overlap) says how they behave. Waiting and cancelling [worked on AWS](docs/aws.md#runs-in-a-group) on 26 December 2026.
 - **`pipe run --aws --jobs`**, so that eCad's Linux jobs can run without its Mac one. Its core tests [passed on both architectures](docs/aws.md#ecads-core-tests-on-both-processors) on 26 December 2026.
 - **`pipe cancel`**, to stop a run by hand. It [worked on AWS](docs/aws.md#stopping-one-by-hand) on 26 December 2026.
+- **The same test pipelines run locally and on AWS**, with Moto standing in for AWS, and [compared](crates/worker/tests/parity.rs). They cover the rules in section 5.5 for jobs and commands, but not `concurrency` or lost machines, which local runs don't have, or pull requests, which neither has yet. They found two differences, both fixed: AWS retried a job that left out an output, and a local run of a pipeline with no source didn't know its branch or commit.
 
-Still to do: queue priorities, checkpoints, and the same test pipelines run locally and on AWS.
+Still to do: queue priorities and checkpoints.
 
 ### Phase 7 — GitHub ephemeral runner integration
 

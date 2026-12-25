@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use executor_local::{Outcome, Single, Stop, archive, sources};
+use executor_local::{Attempt, Single, Stop, archive, sources};
 use links::Refused;
 use pipeline_ir::{Id, Origin, Scalar, Source, Start};
 use serde::Deserialize;
@@ -52,6 +52,9 @@ struct Assignment {
     parameters: std::collections::BTreeMap<Id, Scalar>,
     attempt: u64,
 }
+
+/// A failure that trying again wouldn't mend.
+const BROKEN: &str = "broken";
 
 /// How it went, for the control plane.
 struct Report {
@@ -138,8 +141,8 @@ fn attempt(api: &Api, single: Single, stop: &Stop, logs: &Logs) -> Report {
         .map(|id| (id.clone(), single.output_path(id)));
     let outputs: Vec<_> = outputs.collect();
     let state = single.state.clone();
-    let reason = match single.run(stop, logs.listener()) {
-        Outcome::Succeeded => {
+    let (status, reason) = match single.run(stop, logs.listener()) {
+        Attempt::Succeeded => {
             return match send_outputs(api, &outputs, &state) {
                 Ok(()) => Report {
                     status: "succeeded",
@@ -148,12 +151,11 @@ fn attempt(api: &Api, single: Single, stop: &Stop, logs: &Logs) -> Report {
                 Err(why) => why,
             };
         }
-        Outcome::Failed(why) => why,
-        Outcome::Cancelled => "it was stopped".into(),
-        Outcome::Skipped(why) | Outcome::LeftOut(why) => why,
+        Attempt::Failed(why) => ("failed", why),
+        Attempt::Broken(why) => (BROKEN, why),
+        Attempt::Cancelled => ("failed", "it was stopped".into()),
     };
     logs.say(&format!("== {reason}"));
-    let status = "failed";
     Report { status, reason }
 }
 
@@ -201,7 +203,7 @@ fn send_outputs(api: &Api, outputs: &[(Id, PathBuf)], state: &Path) -> Result<()
         if size.len() > MOST_BYTES {
             // It would be as big the next time.
             return Err(Report {
-                status: "failed",
+                status: BROKEN,
                 reason: format!("output '{id}' is over 5 GB"),
             });
         }

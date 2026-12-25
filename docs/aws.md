@@ -185,6 +185,8 @@ Sending the same request twice gives the same run. Using a key again for somethi
 PIPE_TEST_AWS=http://127.0.0.1:5555 cargo test --workspace -- --include-ignored
 ```
 
+[One set of tests](../crates/worker/tests/parity.rs) runs the same pipelines locally and through the AWS code, and fails if anything differs: how each job and the run ended and why, what was printed, or the files in the outputs. Add a pipeline there when changing what one means.
+
 Moto is not AWS. It accepted a template with a `null` in it, which CloudFormation refuses. It has no HTTP APIs and builds no images, and its machines run nothing, so the tests run the worker themselves.
 
 ## What the first deployment showed

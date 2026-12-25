@@ -28,4 +28,6 @@ pub mod sources;
 
 pub use host::Host;
 pub use process::Stop;
-pub use run::{Event, Finished, Outcome, Report, Settings, Single, output_path, run, state_folder};
+pub use run::{
+    Attempt, Event, Finished, Outcome, Report, Settings, Single, output_path, run, state_folder,
+};

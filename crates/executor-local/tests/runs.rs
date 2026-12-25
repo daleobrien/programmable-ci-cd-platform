@@ -553,6 +553,27 @@ fn parameters_conditions_and_secrets_reach_the_job() {
 }
 
 #[test]
+fn the_branch_and_commit_are_known_without_a_source() {
+    let mut bench = Bench::new();
+    let define = |p: &Pipeline| {
+        let main = job(p, "main");
+        main.when(branch().equals("main"));
+        main.run("a", "echo ${#COMMIT}")
+            .env("COMMIT", Context::Commit);
+    };
+    let report = bench.run(define);
+    assert_eq!(outcome(&report, "main"), &Outcome::Succeeded);
+    bench.assert_printed("main: 40");
+    // It needn't be in Git at all.
+    fs::remove_dir_all(bench.settings.project.join(".git")).unwrap();
+    let report = bench.run(define);
+    assert_eq!(
+        outcome(&report, "main"),
+        &skipped("its condition doesn't hold")
+    );
+}
+
+#[test]
 fn a_source_can_come_from_another_folder() {
     let mut bench = Bench::new();
     let other = Bench::new();

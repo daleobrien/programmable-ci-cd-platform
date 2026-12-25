@@ -203,8 +203,16 @@ pub fn run(
     let trigger = checkouts
         .iter()
         .find(|(id, _)| matches!(pipeline.sources[*id], Source::Triggering { .. }));
+    // Without one, conditions can still ask for the branch, and commands for
+    // the commit. A project needn't be in Git if it takes no files from there.
+    let project = match trigger {
+        Some(_) => None,
+        None => Checkout::open(&settings.project).ok(),
+    };
     let (commit, branch) = trigger
-        .map(|(_, c)| (c.commit.clone(), c.branch.clone()))
+        .map(|(_, checkout)| checkout)
+        .or(project.as_ref())
+        .map(|c| (c.commit.clone(), c.branch.clone()))
         .unwrap_or_default();
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -257,6 +265,17 @@ pub struct Single {
     pub attempt: u64,
 }
 
+/// How one attempt went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Attempt {
+    Succeeded,
+    /// It may go better another time, if the job allows one.
+    Failed(String),
+    /// It would only go the same way again.
+    Broken(String),
+    Cancelled,
+}
+
 impl Single {
     /// Where the files of one of the job's inputs have to be.
     pub fn input_path(&self, from: &Origin) -> PathBuf {
@@ -277,7 +296,7 @@ impl Single {
 
     /// Runs one attempt. Each line that the job prints goes to `listener`,
     /// without any secret in it.
-    pub fn run(self, stop: &Stop, listener: impl Fn(&str) + Send + Sync + 'static) -> Outcome {
+    pub fn run(self, stop: &Stop, listener: impl Fn(&str) + Send + Sync + 'static) -> Attempt {
         let shared = Shared {
             pipeline: self.pipeline,
             state: self.state,

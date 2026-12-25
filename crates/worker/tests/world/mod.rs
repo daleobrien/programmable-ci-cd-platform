@@ -50,9 +50,8 @@ pub async fn world(name: &str) -> World {
                 kinds.any(|h| h.field.equiv("content-type") && h.value == "application/json");
             assert!(body.is_empty() || json, "{route} doesn't say it's JSON");
             let (status, answer) = match route.as_str() {
-                "POST /worker/heartbeat" => {
-                    let stop = telling.stop.load(Ordering::Relaxed);
-                    (200, json!({ "stop": stop }).to_string())
+                "POST /worker/heartbeat" if telling.stop.load(Ordering::Relaxed) => {
+                    (200, json!({ "stop": true }).to_string())
                 }
                 "POST /worker/finish" => {
                     let body = serde_json::from_str(&body).unwrap();
@@ -197,9 +196,17 @@ impl World {
     /// told Step Functions.
     pub async fn work(&self, run: &str, job: &str) -> Value {
         self.schedule(run).await;
+        let first = json!({ "attempt": 1, "lost": 0, "failed": 0 });
+        self.attempt(run, job, &first).await.0
+    }
+
+    /// One attempt at a job that was let in. Gives what its machine told Step
+    /// Functions, and what the recorder says to do next.
+    pub async fn attempt(&self, run: &str, job: &str, tries: &Value) -> (Value, Value) {
         let platform = &self.aws.platform;
+        let number = &tries["attempt"];
         let launch = json!({
-            "event": "launch", "run": run, "job": job, "attempt": 1, "task_token": "token",
+            "event": "launch", "run": run, "job": job, "attempt": number, "task_token": "token",
         });
         platform.handle("launcher", launch).await.unwrap();
         let answer = self
@@ -215,7 +222,8 @@ impl World {
         let pass = script.split("Bearer ").nth(1).unwrap();
         let settings = Settings {
             url: self.url.clone(),
-            state: self.folder.join(job),
+            // Each is on a machine of its own.
+            state: self.folder.join(run).join(format!("{job}-{number}")),
             pass: pass.split('\'').next().unwrap().into(),
             heartbeat: Duration::from_millis(100),
             metadata: self.url.clone(),
@@ -224,10 +232,9 @@ impl World {
         let worked = tokio::task::spawn_blocking(move || work(&settings));
         worked.await.unwrap().unwrap();
         let finish = self.told.finish.lock().unwrap().take().unwrap();
-        let tries = json!({ "attempt": 1, "lost": 0, "failed": 0 });
         let event = json!({ "run": run, "job": job, "outcome": finish, "tries": tries });
-        platform.handle("recorder", event).await.unwrap();
-        finish
+        let next = platform.handle("recorder", event).await.unwrap();
+        (finish, next)
     }
 
     pub async fn log(&self, run: &str, job: &str) -> Vec<String> {

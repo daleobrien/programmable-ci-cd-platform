@@ -67,7 +67,7 @@ async fn a_failure_says_why() {
     let failed = json!({ "status": "failed", "reason": "'a' exited with 3" });
     assert_eq!(world.work(run, "wrong").await, failed);
     let ended = world.work(run, "missing").await;
-    assert_eq!(ended["status"], "failed");
+    assert_eq!(ended["status"], "broken");
     assert_eq!(ended["reason"], "left no file 'page.txt' for output 'page'");
     // More than goes in one batch.
     let get = aws_sdk_cloudwatchlogs::Client::new(&world.aws.config).filter_log_events();
