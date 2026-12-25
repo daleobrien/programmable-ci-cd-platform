@@ -1389,7 +1389,7 @@ The control plane's own code against Moto, with a small server that acts like Gi
 
 ### Phase 8 — Caching and reproducibility
 
-**Status:** steps 1 to 3 below were built on 26 December 2026. Caches on AWS are tested against Moto only: steps 4 and 5 decide whether they stay. The result cache waits until a job qualifies for it.
+**Status:** steps 1 to 3 below were built on 26 December 2026. Step 4, the trial on AWS, was done the same day, and an unchanged job just missed what step 5 asks for. Whether caches on AWS stay is not decided. The result cache waits until a job qualifies for it.
 
 Three things came out differently from the plan:
 
@@ -1461,6 +1461,25 @@ Each is useful, tested and committed before the next.
 3. **Keep caches on AWS.** Links for the worker, a rule in S3 to delete them, and `--no-cache` with `--aws`. The log says whether each was found, its size, and how long it took to bring and to save.
 4. **Measure it on AWS**, a few cents for five runs: cold, unchanged, a changed `ecad-server`, a changed `ecad-core`, and `--no-cache`. *Needs the owner's approval.*
 5. **Decide whether to keep it.** Remove step 3 if an unchanged job does not save at least a minute, or a changed `ecad-core` costs more than 10 seconds.
+
+**What the trial showed**
+
+eCad's `core-arm`, once each on an `m8g.xlarge` Spot machine. All five passed the same 1,133 tests. The time is from the worker's start to the job's end, as machines took 22 to 29 seconds to start, whatever the cache.
+
+| Run | Time | Crates compiled | Cache brought | Cache saved |
+|---|---|---|---|---|
+| Cold | 217 s | 74 | None yet | 15 s |
+| Nothing changed | 147 s | None | 31 s | 15 s |
+| `ecad-server` changed | 148 s | 1 | 32 s | 15 s |
+| `ecad-core` changed | 171 s | 4 | 32 s | 15 s |
+| `--no-cache` | 219 s | 74 | Not asked for | 15 s |
+
+Without caches there is nothing to save either, so the time to compare with is about 203 seconds. By step 5's two tests:
+
+- **An unchanged job saved about 56 seconds, not the minute asked for.**
+- **A changed `ecad-core` did not cost more. It saved about 32 seconds.**
+
+The cache was 1.1 GB packed, where the trial on a Mac had 288 MB. Why was not worked out. Moving it took 46 seconds, not the 10 allowed for. An unchanged job also saved again what it had just been given. Leaving that out should save those 15 seconds, for about 71 in all. That is not measured.
 
 **Tests**
 

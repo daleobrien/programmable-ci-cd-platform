@@ -61,7 +61,7 @@ pipe cancel <run> --aws <url>
 
 ### Caches
 
-**Tested against Moto, and not yet on AWS.** [What a cache is](writing-pipelines.md#files) is the same as in a local run. Here it goes to S3 when the job ends, and to the next machine from there.
+**On trial.** They work on AWS, and saved an unchanged job of eCad's about a minute. Whether they stay isn't decided. [What a cache is](writing-pipelines.md#files) is the same as in a local run. Here it goes to S3 when the job ends, and to the next machine from there.
 
 - **It belongs to one project, pipeline, job, branch and machine image.** A branch with none starts with `main`'s. It can't change that one: it leaves its own.
 - **A run with uncommitted changes, no branch, or no `origin` leaves none.** The first two can still start with one.
