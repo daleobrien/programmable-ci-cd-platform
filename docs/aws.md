@@ -124,6 +124,7 @@ A job can still use the internet, on ports 80 and 443.
 | CPUs at once, counting the whole of each machine | 128 |
 | Retries of a job | 5 for each reason |
 | Longest job timeout | 30 hours |
+| Stop everything | [`./install.sh --off`](#turning-it-off), until `--on` |
 | Stop starting jobs | "Pause" on [the pages](#the-pages) or `POST /pause`, until "Resume" or `POST /resume` |
 | Logs, sources and stored pipelines | Deleted after 30, 30 and 90 days |
 | Caches | Deleted 14 days after a job last left one there, and never over 2 GB each |
@@ -319,6 +320,20 @@ The first time, a machine builds and runs the commit's `.pipe`, as a run called 
 - Every role in those stacks has a boundary that leaves out IAM. So the pipeline cannot make a role that is an administrator.
 
 Anyone who can push to `main` can still change or delete the platform, and run code as its functions.
+
+### Turning it off
+
+```bash
+./install.sh --off
+```
+
+Nothing in the platform runs after that, whatever is pushed, pressed or asked for: AWS refuses every call to its functions, and its timers and queues are stopped. The pages and the API answer only with an error. Runs, settings, images and secrets are kept, and so are the few dollars a month that they cost.
+
+- **It stays off** through later deployments and other changes of settings, until `./install.sh --on`.
+- It refuses while a job has a machine. Cancel its run first.
+- A push to `main` of this repository still deploys, and the platform is still off after it.
+- What was pushed to a connected repository meanwhile is found once it's on. The newest commit of each branch then runs.
+- If it was paused too, it still is once it's on.
 
 ### Deleting
 

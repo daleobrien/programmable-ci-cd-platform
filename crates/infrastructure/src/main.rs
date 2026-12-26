@@ -12,6 +12,7 @@ use std::process::{Command, ExitCode, Stdio};
 use clap::{Args, Parser, Subcommand};
 use infrastructure::{
     BUDGET_REGION, FROM_MACHINES, Limits, NAME, budget, control, deployer, machines, storage,
+    turn_off,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -127,6 +128,13 @@ struct SettingOptions {
     /// The longest timeout a job may have [default: 30]
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=168))]
     max_job_hours: Option<u64>,
+    /// Turn the platform off: nothing in it runs until `--on`, whatever is
+    /// pushed, pressed or asked for. Runs, settings and secrets are kept
+    #[arg(long, conflicts_with = "on")]
+    off: bool,
+    /// Turn it on again
+    #[arg(long)]
+    on: bool,
 }
 
 const LIMITS: Limits = Limits {
@@ -143,6 +151,7 @@ struct Settings {
     monthly_dollars: u64,
     github_subject: String,
     limits: Limits,
+    on: bool,
 }
 
 impl Settings {
@@ -170,6 +179,7 @@ impl Settings {
                 .ok_or("say --monthly-dollars")?,
             github_subject,
             limits: limits(asked, saved),
+            on: (is_on(saved) || asked.on) && !asked.off,
         })
     }
 
@@ -182,9 +192,15 @@ impl Settings {
             "max_jobs_per_run": self.limits.jobs_per_run,
             "max_cpus": self.limits.cpus,
             "max_job_hours": self.limits.job_hours,
+            "on": self.on,
         })
         .to_string()
     }
+}
+
+/// It is, unless someone has turned it off.
+fn is_on(saved: &Value) -> bool {
+    saved["on"].as_bool().unwrap_or(true)
 }
 
 fn is_email(text: &str) -> bool {
@@ -216,7 +232,8 @@ fn main() -> ExitCode {
     let done = match Cli::parse().command {
         Action::Templates { folder } => {
             let example = deployer("repo:owner@1/name@2", "{}", true);
-            templates(&folder, &LIMITS).and_then(|()| write_template(&folder, "deployer", &example))
+            templates(&folder, &LIMITS, true)
+                .and_then(|()| write_template(&folder, "deployer", &example))
         }
         Action::Install { place, settings } => install(&place, &settings),
         Action::Deploy { place, from } => deploy(&place, from.as_deref()),
@@ -240,13 +257,17 @@ fn failed(what: &Path) -> impl Fn(std::io::Error) -> String + '_ {
     move |e| format!("{}: {e}", what.display())
 }
 
-fn templates(folder: &Path, limits: &Limits) -> Result<()> {
+fn templates(folder: &Path, limits: &Limits, on: bool) -> Result<()> {
     fs::create_dir_all(folder).map_err(failed(folder))?;
+    let mut control = control(limits);
+    if !on {
+        turn_off(&mut control);
+    }
     for (name, template) in [
         ("budget", budget()),
         ("storage", storage()),
         ("machines", machines()),
-        ("control", control(limits)),
+        ("control", control),
     ] {
         write_template(folder, name, &template)?;
     }
@@ -372,6 +393,10 @@ fn install(place: &Place, asked: &SettingOptions) -> Result<()> {
         saved["alert_email"] = json!(email);
     }
     let settings = Settings::new(asked, &saved)?;
+    // Nothing would be left to end its run.
+    if asked.off && !machines_of(region)?.is_empty() {
+        return Err("it has machines running; cancel their runs first".into());
+    }
     let folder = target()?.join("pipe-aws");
     // Built first, so that nothing has been made if they don't build.
     build(&folder)?;
@@ -380,7 +405,18 @@ fn install(place: &Place, asked: &SettingOptions) -> Result<()> {
     write_template(&folder, "deployer", &template)?;
     apply(region, &folder, "deployer", &[], &[])?;
     // As the pipeline will, so that what it lacks shows now.
-    deploy_stacks(place, &settings.limits, Some(&settings), &folder)
+    deploy_stacks(
+        place,
+        &settings.limits,
+        settings.on,
+        Some(&settings),
+        &folder,
+    )?;
+    if !settings.on {
+        // Any that started meanwhile, as nothing else would end them.
+        terminate(region, &machines_of(region)?)?;
+    }
+    Ok(())
 }
 
 /// Whether the account has GitHub's provider without us. It can't have two,
@@ -434,13 +470,13 @@ fn deploy(place: &Place, from: Option<&Path>) -> Result<()> {
             "it isn't installed in {region}; run ./install.sh first"
         ));
     }
-    let limits = limits(&SettingOptions::default(), &saved);
+    let (limits, on) = (limits(&SettingOptions::default(), &saved), is_on(&saved));
     match from {
-        Some(folder) => deploy_stacks(place, &limits, None, folder),
+        Some(folder) => deploy_stacks(place, &limits, on, None, folder),
         None => {
             let folder = target()?.join("pipe-aws");
             build(&folder)?;
-            deploy_stacks(place, &limits, None, &folder)
+            deploy_stacks(place, &limits, on, None, &folder)
         }
     }
 }
@@ -450,11 +486,12 @@ fn deploy(place: &Place, from: Option<&Path>) -> Result<()> {
 fn deploy_stacks(
     place: &Place,
     limits: &Limits,
+    on: bool,
     chosen: Option<&Settings>,
     folder: &Path,
 ) -> Result<()> {
     let region = &place.region;
-    templates(folder, limits)?;
+    templates(folder, limits, on)?;
     let functions = program(folder, FUNCTIONS, |hash| format!("functions/{hash}.zip"))?;
     let arm = program(folder, WORKER_ARM, |hash| format!("workers/aarch64-{hash}"))?;
     let x86 = program(folder, WORKER_X86, |hash| format!("workers/x86_64-{hash}"))?;
@@ -497,6 +534,9 @@ fn deploy_stacks(
     let parameters: Vec<&str> = parameters.iter().map(String::as_str).collect();
     apply(region, folder, "control", &options, &parameters)?;
     println!("{}", stack_output(region, "control", "Url")?);
+    if !on {
+        println!("the platform is off; ./install.sh --on turns it on");
+    }
     Ok(())
 }
 
@@ -533,11 +573,7 @@ fn destroy(place: &Place) -> Result<()> {
     // so that it watches until the end.
     remove(&place.region, "control")?;
     // Nothing starts machines now, and their network can't go before they do.
-    if exists(&place.region, "storage")?
-        && let Ok(table) = stack_output(&place.region, "storage", "Table")
-    {
-        terminate(&place.region, &table)?;
-    }
+    terminate(&place.region, &machines_of(&place.region)?)?;
     remove(&place.region, "machines")?;
     if exists(&place.region, "storage")? {
         // A bucket can't be deleted with anything in it. There is none to
@@ -555,17 +591,26 @@ fn destroy(place: &Place) -> Result<()> {
     remove(&place.region, "deployer")
 }
 
-/// Terminates every machine of the platform that has this table.
-fn terminate(region: &str, table: &str) -> Result<()> {
+/// Every machine that the platform has.
+fn machines_of(region: &str) -> Result<Vec<String>> {
+    if !exists(region, "storage")? {
+        return Ok(Vec::new());
+    }
+    // There is none to name if the stack was never finished.
+    let Ok(table) = stack_output(region, "storage", "Table") else {
+        return Ok(Vec::new());
+    };
     let ours = format!("Name=tag:pipe:platform,Values={table}");
     let alive = "Name=instance-state-name,Values=pending,running,stopping,stopped";
     let query = "Reservations[].Instances[].InstanceId";
     let find = ["ec2", "describe-instances", "--filters", &ours, alive];
     let found = aws(region, &[&find[..], &["--query", query]].concat())?;
-    let ids: Vec<&str> = found
-        .split_whitespace()
-        .filter(|id| *id != "None")
-        .collect();
+    let ids = found.split_whitespace().filter(|id| *id != "None");
+    Ok(ids.map(String::from).collect())
+}
+
+fn terminate(region: &str, ids: &[String]) -> Result<()> {
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     if ids.is_empty() {
         return Ok(());
     }

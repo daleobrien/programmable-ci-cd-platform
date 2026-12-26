@@ -413,3 +413,33 @@ fn the_script_changes_nothing_without_a_yes() {
         );
     }
 }
+
+#[test]
+fn it_stays_off_until_it_is_turned_on() {
+    let busy = Fake::new("busy", WORKING);
+    let (worked, error, log) = busy.run(&["install", "--off"]);
+    assert!(
+        !worked && error.contains("cancel their runs first"),
+        "{error}"
+    );
+    assert!(!log.iter().any(|l| l.contains("deploy --")), "{log:#?}");
+
+    let idle = WORKING.replace("echo i-1 i-2;", "echo None;");
+    let (_, deployer) = install(&Fake::new("off", &idle), &["--off"]);
+    assert!(deployer.contains(r#""on\":false"#), "{deployer}");
+
+    // The pipeline goes by what was saved.
+    let off = idle.replace(r#""max_job_hours":5"#, r#""max_job_hours":5,"on":false"#);
+    let fake = Fake::new("still-off", &off);
+    let folder = built(&fake);
+    let (worked, error, _) = fake.run(&["deploy", "--from", &folder]);
+    assert!(worked, "{error}");
+    let control = fs::read_to_string(format!("{folder}/control.json")).unwrap();
+    assert!(control.contains(r#""State": "DISABLED""#));
+
+    // Another setting doesn't turn it on, and only that does.
+    let (_, deployer) = install(&Fake::new("other", &off), &["--max-jobs", "2"]);
+    assert!(deployer.contains(r#""on\":false"#), "{deployer}");
+    let (_, deployer) = install(&Fake::new("on", &off), &["--on"]);
+    assert!(deployer.contains(r#""on\":true"#), "{deployer}");
+}

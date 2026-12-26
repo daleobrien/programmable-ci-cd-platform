@@ -18,7 +18,7 @@ mod deployer;
 mod machines;
 mod storage;
 
-pub use control::{FROM_MACHINES, control};
+pub use control::{FROM_MACHINES, control, turn_off};
 pub use deployer::deployer;
 pub use limits::Limits;
 pub use machines::machines;

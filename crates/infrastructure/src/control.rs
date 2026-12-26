@@ -497,6 +497,22 @@ fn permission(function: &str, service: &str, source: Value) -> Value {
     })
 }
 
+/// Has nothing in the control stack act, whoever or whatever asks. All that is
+/// kept stays, so it can be turned on again.
+pub fn turn_off(control: &mut Value) {
+    let resources = control["Resources"].as_object_mut();
+    for resource in resources.expect("a template has them").values_mut() {
+        let (setting, value) = match resource["Type"].as_str() {
+            // AWS then refuses every call to it.
+            Some("AWS::Lambda::Function") => ("ReservedConcurrentExecutions", json!(0)),
+            Some("AWS::Lambda::EventSourceMapping") => ("Enabled", json!(false)),
+            Some("AWS::Events::Rule") => ("State", json!("DISABLED")),
+            _ => continue,
+        };
+        resource["Properties"][setting] = value;
+    }
+}
+
 pub fn control(limits: &Limits) -> Value {
     let mut all = Map::new();
     let mut add = |name: String, resource: Value| {

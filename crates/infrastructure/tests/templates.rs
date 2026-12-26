@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use infrastructure::{FROM_MACHINES, Limits, budget, control, deployer, machines, storage};
+use infrastructure::{
+    FROM_MACHINES, Limits, budget, control, deployer, machines, storage, turn_off,
+};
 use serde_json::{Value, json};
 
 const LIMITS: Limits = Limits {
@@ -494,4 +496,36 @@ fn only_what_answers_machines_can_read_secrets_for_jobs() {
     }
     let boundary = template["Resources"]["Boundary"].to_string();
     assert!(theirs(&boundary));
+}
+
+#[test]
+fn nothing_acts_once_it_is_off() {
+    let (on, mut off) = (control(&LIMITS), control(&LIMITS));
+    turn_off(&mut off);
+    for (kind, setting, value) in [
+        (
+            "AWS::Lambda::Function",
+            "ReservedConcurrentExecutions",
+            json!(0),
+        ),
+        ("AWS::Lambda::EventSourceMapping", "Enabled", json!(false)),
+        ("AWS::Events::Rule", "State", json!("DISABLED")),
+    ] {
+        for (name, resource) in of_type(&off, kind) {
+            assert_eq!(resource["Properties"][setting], value, "{name}");
+        }
+        for (name, resource) in of_type(&on, kind) {
+            assert_eq!(resource["Properties"][setting], Value::Null, "{name}");
+        }
+    }
+    // Nothing goes, or it would lose what it's connected to.
+    let names = |t: &Value| -> Vec<String> {
+        t["Resources"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    };
+    assert_eq!(names(&on), names(&off));
 }
