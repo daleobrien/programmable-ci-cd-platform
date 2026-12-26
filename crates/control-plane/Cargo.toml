@@ -25,6 +25,7 @@ links = { path = "../links" }
 lambda_runtime = "1"
 pipeline-api = { path = "../pipeline-api" }
 pipeline-ir = { path = "../pipeline-ir" }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
@@ -32,5 +33,4 @@ tar = "0.4"
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 [dev-dependencies]
-ring = "0.17"
 tiny_http = "0.12"

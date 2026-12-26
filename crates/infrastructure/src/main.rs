@@ -67,6 +67,16 @@ enum Action {
         #[command(flatten)]
         options: connect::RepositoryOptions,
     },
+    /// Say who may look at the platform's pages
+    ///
+    /// They sign in with GitHub. The first time, it asks for a secret of the
+    /// App's that only its owner can have GitHub make.
+    Web {
+        #[command(flatten)]
+        place: Place,
+        #[command(flatten)]
+        options: connect::WebOptions,
+    },
     /// Delete the platform, with every run and image it has
     Destroy {
         #[command(flatten)]
@@ -203,6 +213,7 @@ fn main() -> ExitCode {
         Action::Build { folder } => build(&folder),
         Action::Github { place, options } => connect::connect(&place, &options),
         Action::Repository { place, options } => connect::repository(&place, &options),
+        Action::Web { place, options } => connect::web(&place, &options),
         Action::Destroy { place } => destroy(&place),
     };
     match done {

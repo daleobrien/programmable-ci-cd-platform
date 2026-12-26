@@ -31,6 +31,9 @@ pub const GITHUB_KEY: &str = "PipeGitHubKey";
 /// The secret that GitHub signs its webhook with. It's apart from the key, so
 /// that what the internet can call can't read that.
 pub const GITHUB_HOOK: &str = "PipeGitHubHook";
+/// The secret with who may look at the pages, and what it takes to have GitHub
+/// say who someone is. The function that serves them reads no other.
+pub const WEB_SIGN_IN: &str = "PipeWebSignIn";
 pub const BUDGET_REGION: &str = "us-east-1";
 
 const DAYS_LOGS_ARE_KEPT: u32 = 30;

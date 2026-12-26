@@ -5,7 +5,7 @@
 mod fake;
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, Command, Stdio};
@@ -26,13 +26,17 @@ case "$*" in
     sts*) echo 111122223333;;
     *OutputKey*PipeGitHubKey*) echo the-secret;;
     *OutputKey*PipeGitHubHook*) echo the-hook;;
+    *OutputKey*PipeWebSignIn*) echo the-web;;
     *OutputKey*Url*) echo https://the-api;;
     *OutputKey*Table*) echo the-table;;
     *get-item*) if [ -e settings ]; then cat settings; else echo None; fi;;
     *put-item*) echo "$4" > item;;
+    *describe-secret*the-web*) if [ -e web ]; then echo '{"1":["AWSCURRENT"]}'; else echo None; fi;;
     *describe-secret*) if [ -e secret ]; then echo '{"1":["AWSCURRENT"]}'; else echo None; fi;;
+    *get-secret-value*the-web*) cat web;;
     *get-secret-value*) cat secret;;
     *put-secret-value*the-hook*) cat > hook; echo 1;;
+    *put-secret-value*the-web*) cat > web; echo 1;;
     *put-secret-value*) cat > secret; echo 1;;
 esac
 "#;
@@ -60,6 +64,27 @@ impl World {
             .unwrap();
         let said = [ran.stdout, ran.stderr].concat();
         (ran.status.success(), String::from_utf8(said).unwrap())
+    }
+
+    /// Says who may look at the pages, with `given` pasted in.
+    fn web(&self, arguments: &[&str], given: &str) -> (bool, String) {
+        let path = std::env::var("PATH").unwrap();
+        let (api, web) = (&self.github.url, &self.github.url);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pipe-aws"))
+            .args(["web", "--account", "111122223333"])
+            .args(["--github-api", api, "--github-web", web])
+            .args(arguments)
+            .env("PATH", format!("{}:{path}", self.folder.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It may have ended without reading any.
+        let _ = child.stdin.take().unwrap().write_all(given.as_bytes());
+        let ended = child.wait_with_output().unwrap();
+        let said = [ended.stdout, ended.stderr].concat();
+        (ended.status.success(), String::from_utf8(said).unwrap())
     }
 
     fn start(&self, arguments: &[&str]) -> (Child, BufReader<ChildStderr>) {
@@ -319,4 +344,56 @@ fn a_repositorys_settings_are_kept_unless_changed() {
     assert_eq!(said, expect);
     let (worked, said) = world.repository(&["someone/thing", "--leave-out", "mac"]);
     assert!(!worked && said.contains("isn't a job"), "{said}");
+}
+
+#[test]
+fn only_those_named_can_look_at_the_pages() {
+    let world = World::new("web");
+    let people = [("ann", 5), ("bob", 6)].map(|(name, id)| (name.into(), id, "read".into()));
+    world.github.state().people = people.into();
+    let (good, said) = world.web(&["--person", "ann"], fake::CLIENT_SECRET);
+    assert!(!good && said.contains("there is no App yet"), "{said}");
+
+    let kept = serde_json::json!({
+        "app": fake::APP, "slug": "pipe-someone", "key": world.github.key,
+        "installed": { "id": 70, "repositories": [{ "id": 1, "full_name": "someone/thing" }] },
+    });
+    fs::write(world.folder.join("secret"), kept.to_string()).unwrap();
+    let (good, said) = world.web(&["--person", "nobody"], fake::CLIENT_SECRET);
+    assert!(!good && said.contains("nobody"), "{said}");
+    let (good, said) = world.web(&["--person", "ann"], "what's this, then? no secret");
+    assert!(!good && !said.contains("then? no"), "{said}");
+    assert!(!world.folder.join("web").exists());
+
+    let (good, said) = world.web(&["--person", "ann"], &format!("{}\n", fake::CLIENT_SECRET));
+    assert!(good, "{said}");
+    assert!(said.contains("settings/apps/pipe-someone"), "{said}");
+    assert!(said.contains("https://the-api/signed-in"), "{said}");
+    let web = || -> Value {
+        serde_json::from_str(&fs::read_to_string(world.folder.join("web")).unwrap()).unwrap()
+    };
+    let first = web();
+    assert_eq!(first["client_id"], fake::CLIENT);
+    assert_eq!(first["client_secret"], fake::CLIENT_SECRET);
+    assert_eq!(
+        first["people"],
+        serde_json::json!([{ "id": 5, "login": "ann" }])
+    );
+    // Neither secret was shown, nor given to a program where others can see.
+    let signs_with = first["signs_with"].as_str().unwrap();
+    assert!(signs_with.len() >= 32);
+    for hidden in [fake::CLIENT_SECRET, signs_with] {
+        assert!(!said.contains(hidden) && !world.log().contains(hidden));
+    }
+
+    // It isn't asked for again, and whoever isn't named is taken off.
+    let (good, said) = world.web(&["--person", "bob"], "");
+    assert!(good, "{said}");
+    let second = web();
+    assert_eq!(
+        second["people"],
+        serde_json::json!([{ "id": 6, "login": "bob" }])
+    );
+    assert_eq!(second["client_secret"], first["client_secret"]);
+    assert_eq!(second["signs_with"], first["signs_with"]);
 }

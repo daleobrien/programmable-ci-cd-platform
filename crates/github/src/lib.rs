@@ -7,6 +7,7 @@
 mod archive;
 mod checks;
 mod hook;
+mod people;
 
 use std::fs::File;
 use std::path::Path;
@@ -26,6 +27,7 @@ use ureq::http::StatusCode;
 pub use archive::{part, without_top};
 pub use checks::{Button, Check, Conclusion, Delivery, State};
 pub use hook::Signature;
+pub use people::{Person, SignIn, WEB, encoded, person};
 
 pub type Result<T> = std::result::Result<T, Refused>;
 

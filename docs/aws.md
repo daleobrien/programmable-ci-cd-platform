@@ -212,6 +212,26 @@ Each job has a check on the commit, such as `ci / build`, that changes as the jo
 - One that the webhook misses is found within 5 minutes, in GitHub's record of what it sent.
 - A job runs again in the same run, with the same source. What succeeded isn't run again. Once that source has been deleted, it can't be, and only the function's log says so.
 
+### The pages
+
+The platform's address, opened in a browser, shows what GitHub can't: every run, the queue, what is in use, how a run's jobs depend on each other, and logs as they are printed. **This has been tested only against Moto and a stand-in for GitHub.**
+
+This says who may look, by their names on GitHub:
+
+```bash
+cargo run -p infrastructure -- web --account <account> --person <name>
+```
+
+The first time, it asks for two things that GitHub lets only the App's owner do. It prints the address of the page to do them on: set the App's callback URL, and generate a client secret. Paste the secret when it asks. It isn't shown, and goes straight to AWS Secrets Manager, for about $0.40 a month.
+
+- **People are kept by GitHub's number for them**, as a name can be given up and taken by someone else.
+- **To add or remove someone, run it again** and name everyone who may look. It takes effect within a minute, also for someone who is signed in.
+- **Everyone on the list sees every run and log**, whichever repository it's from. Someone who can't read a private repository on GitHub can read its logs here.
+- Signing in lasts 12 hours. GitHub says only who someone is, and what it gives us for that is not kept.
+- **The pages can only read.** The function behind them can't change a run, or read the App's key.
+- They have no scripts. A page about something still going asks for itself again every 5 seconds.
+- Runs from before the pages were added aren't in the list.
+
 ### Who can call the webhook
 
 Anyone on the internet can, so it believes only what GitHub has signed. The function behind it can read the secret that GitHub signs with, and add to one queue. It can't read the App's key, the table or any file. API Gateway passes on 10 calls a second at most, apart from the calls that machines make.
@@ -296,6 +316,7 @@ The API behind it, where every request must be signed:
 | Request | What it does |
 |---|---|
 | `POST /sources` | Gives a link to upload the source to. The body has its `sha256` |
+| `GET /runs` | Lists 50 runs, the newest first, and a `next` to give as `after` for more |
 | `POST /runs` | Starts a run. The body has `idempotency_key`, `pipeline` (from `pipe ir`), `commit`, and optionally `branch`, `source` (its SHA-256) and `parameters` |
 | `GET /runs/<run>` | Shows a run and its jobs, and what it is waiting for or was cancelled by |
 | `POST /runs/<run>/cancel` | Asks for a run to stop. It has stopped when its status is no longer `active` |

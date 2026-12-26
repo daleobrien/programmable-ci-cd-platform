@@ -4,13 +4,15 @@
 //! GitHub makes an App from a form that a browser sends it, and hands the
 //! browser back with a code. So this serves one page, to this machine only.
 
+use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use github::{App, Installed, Kept};
-use infrastructure::{GITHUB_HOOK, GITHUB_KEY};
+use github::{App, Installed, Kept, SignIn};
+use infrastructure::{GITHUB_HOOK, GITHUB_KEY, WEB_SIGN_IN};
 use limits::Repository;
 use links::Refused;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use tiny_http::{Header, Response, Server};
 
@@ -64,6 +66,95 @@ pub struct RepositoryOptions {
     leave_none_out: bool,
 }
 
+#[derive(Args)]
+pub struct WebOptions {
+    /// Someone who may look, by their name on GitHub. Give everyone, each with
+    /// an option of their own. Anyone else is taken off
+    #[arg(long = "person", required = true, value_name = "NAME")]
+    people: Vec<String>,
+    /// Ask for the App's client secret again
+    #[arg(long)]
+    new_secret: bool,
+    #[arg(long, hide = true, default_value = github::API)]
+    github_api: String,
+    #[arg(long, hide = true, default_value = github::WEB)]
+    github_web: String,
+}
+
+/// Says who may look at the platform's pages. GitHub makes a client secret only
+/// for a person who asks on its own page, so they have to bring it here.
+pub fn web(place: &Place, options: &WebOptions) -> Result<()> {
+    check_account(place)?;
+    let region = &place.region;
+    let output = |what| {
+        stack_output(region, "storage", what)
+            .map_err(|why| format!("{why}; run ./install.sh first"))
+    };
+    let (secret, key) = (output(WEB_SIGN_IN)?, output(GITHUB_KEY)?);
+    let url = stack_output(region, "control", "Url")?;
+    let kept: Option<Kept> = read(region, &key)?;
+    let kept = kept.ok_or("there is no App yet; run pipe-aws github first")?;
+    let api = &options.github_api;
+    // First, so that a wrong name is found before anyone is asked for more.
+    let people = options.people.iter();
+    let people = people.map(|name| {
+        github::person(api, name).map_err(|why| format!("{name}: {}", String::from(why)))
+    });
+    let people = people.collect::<Result<Vec<_>>>()?;
+    let client_id = App::new(api, kept.app, &kept.key)?.client_id()?;
+    let before: Option<SignIn> = read(region, &secret)?;
+    // Another App has another secret.
+    let before = before.filter(|b| b.client_id == client_id && !options.new_secret);
+    let sign_in = match before {
+        Some(before) => SignIn { people, ..before },
+        None => SignIn {
+            client_secret: client_secret(options, &kept, &url)?,
+            client_id,
+            signs_with: unguessable()?,
+            people,
+        },
+    };
+    let text = serde_json::to_string(&sign_in).map_err(|e| e.to_string())?;
+    put(region, &secret, &text)?;
+    let names: Vec<&str> = sign_in.people.iter().map(|p| p.login.as_str()).collect();
+    println!("{} can sign in at {url}/ within a minute", names.join(", "));
+    Ok(())
+}
+
+fn client_secret(options: &WebOptions, kept: &Kept, url: &str) -> Result<String> {
+    let owner = kept.installed.as_ref().and_then(|i| i.repositories.first());
+    let owner = owner.and_then(|r| r.full_name.split_once('/'));
+    let (owner, _) = owner.ok_or("the App isn't installed yet; run pipe-aws github first")?;
+    let settings = settings_of(&options.github_api, owner)?;
+    let web = &options.github_web;
+    eprintln!("open {web}/{settings}/apps/{}, then:", kept.slug);
+    eprintln!("1. set the callback URL to {url}/signed-in, and save");
+    eprintln!("2. press \"Generate a new client secret\", and copy it");
+    let given = match std::io::stdin().is_terminal() {
+        true => rpassword::prompt_password("paste it here (it won't be shown): "),
+        false => std::io::read_to_string(std::io::stdin()),
+    };
+    let given = given.map_err(|e| format!("can't read it: {e}"))?;
+    let given = given.trim();
+    // Says nothing of what it was.
+    match given.len() >= 20
+        && given
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        true => Ok(given.into()),
+        false => Err("that isn't a client secret".into()),
+    }
+}
+
+/// Where an account's settings are on GitHub.
+fn settings_of(api: &str, owner: &str) -> Result<String> {
+    Ok(match github::is_organisation(api, owner)? {
+        true => format!("organizations/{owner}/settings"),
+        false => "settings".into(),
+    })
+}
+
 /// Shows a repository's settings, after any change that was asked for.
 pub fn repository(place: &Place, options: &RepositoryOptions) -> Result<()> {
     let name = &options.name;
@@ -74,7 +165,7 @@ pub fn repository(place: &Place, options: &RepositoryOptions) -> Result<()> {
     check_account(place)?;
     let region = &place.region;
     let secret = stack_output(region, "storage", GITHUB_KEY)?;
-    let kept = read(region, &secret)?.and_then(|kept| kept.installed);
+    let kept = read(region, &secret)?.and_then(|kept: Kept| kept.installed);
     let installed = kept.ok_or("there is no App yet; run pipe-aws github first")?;
     let mut ours = installed.repositories.iter();
     let ours = ours.find(|r| r.full_name.eq_ignore_ascii_case(name));
@@ -193,7 +284,7 @@ fn owner(repositories: &[String]) -> Result<&str> {
     }
 }
 
-fn read(region: &str, secret: &str) -> Result<Option<Kept>> {
+fn read<T: DeserializeOwned>(region: &str, secret: &str) -> Result<Option<T>> {
     let one = |what: &str, query: &str| {
         let which = ["--secret-id", secret, "--query", query];
         aws(region, &[&["secretsmanager", what][..], &which].concat())
@@ -203,10 +294,10 @@ fn read(region: &str, secret: &str) -> Result<Option<Kept>> {
         return Ok(None);
     }
     let text = one("get-secret-value", "SecretString")?;
-    // The reason could have some of the key in it.
+    // The reason could have some of the secret in it.
     let kept = serde_json::from_str(&text);
     kept.map(Some)
-        .map_err(|_| "what is kept about the App can't be read; use --new".into())
+        .map_err(|_| "what is kept about the App can't be read; run pipe-aws github --new".into())
 }
 
 fn keep(region: &str, secret: &str, kept: &Kept) -> Result<()> {
@@ -234,10 +325,7 @@ fn make(
     keep: impl Fn(&Kept) -> Result<()>,
 ) -> Result<Kept> {
     let api = &options.github_api;
-    let settings = match github::is_organisation(api, owner)? {
-        true => format!("organizations/{owner}/settings"),
-        false => "settings".into(),
-    };
+    let settings = settings_of(api, owner)?;
     let server = Server::http("127.0.0.1:0").map_err(|e| format!("can't serve a page: {e}"))?;
     let port = server.server_addr().to_ip().map_or(0, |a| a.port());
     let here = format!("localhost:{port}");
@@ -249,6 +337,8 @@ fn make(
         "description": "Runs this account's pipelines on its own AWS account",
         "public": false,
         "redirect_url": format!("http://{here}/created"),
+        // For people who sign in to look at the pages.
+        "callback_urls": [format!("{platform}/signed-in")],
         // It can't be turned on later. It gets a secret of ours after this.
         "hook_attributes": { "url": hook_address(platform), "active": true },
         "default_permissions": github::PERMISSIONS.iter().copied()

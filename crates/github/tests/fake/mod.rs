@@ -17,6 +17,9 @@ pub const APP: u64 = 7;
 pub const INSTALLATION: u64 = 70;
 /// Swapped for the App's key, once.
 pub const CODE: &str = "goodcode";
+/// What the App is called when someone signs in, and what proves that it asks.
+pub const CLIENT: &str = "Iv1.pipe";
+pub const CLIENT_SECRET: &str = "0123456789abcdef0123456789abcdef01234567";
 
 pub struct GitHub {
     pub url: String,
@@ -46,6 +49,8 @@ pub struct State {
     pub hook: Value,
     /// Those who work on the repositories: name, number and what they may do.
     pub people: Vec<(String, u64, String)>,
+    /// Who has just signed in, by the code that says so. Each is good once.
+    pub codes: HashMap<String, String>,
     /// Every request, such as `GET /app/installations`.
     pub asked: Vec<String>,
     tokens: Vec<Value>,
@@ -175,7 +180,36 @@ fn answer(state: &mut State, mut request: Request, url: &str, key: &str, public:
             } else {
                 "User"
             };
-            (200, json!({ "type": kind }))
+            let people = &state.people;
+            match people.iter().find(|(login, ..)| login == name) {
+                _ if *name == "nobody" => (404, json!({ "message": "Not Found" })),
+                Some((login, id, _)) => (200, json!({ "type": kind, "login": login, "id": id })),
+                None => (200, json!({ "type": kind })),
+            }
+        }
+        ["login", "oauth", "access_token"] if !is_get => {
+            let good = body["client_id"] == CLIENT
+                && body["client_secret"] == CLIENT_SECRET
+                && body["redirect_uri"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("/signed-in");
+            let who = state.codes.remove(body["code"].as_str().unwrap());
+            // GitHub answers 200 either way.
+            (
+                200,
+                match who.filter(|_| good) {
+                    Some(login) => json!({ "access_token": format!("person-{login}") }),
+                    None => json!({ "error": "bad_verification_code" }),
+                },
+            )
+        }
+        ["user"] => {
+            let login = shown.strip_prefix("person-").unwrap_or_default();
+            match state.people.iter().find(|(name, ..)| name == login) {
+                Some((login, id, _)) => (200, json!({ "login": login, "id": id })),
+                None => (401, json!({ "message": "who?" })),
+            }
         }
         ["app-manifests", CODE, "conversions"] if !is_get && !state.code_used => {
             state.code_used = true;
@@ -185,6 +219,7 @@ fn answer(state: &mut State, mut request: Request, url: &str, key: &str, public:
             (201, made)
         }
         ["app", ..] if !is_app(&shown, public) => (401, json!({ "message": "who?" })),
+        ["app"] => (200, json!({ "id": APP, "client_id": CLIENT })),
         ["app", "installations"] => {
             let settings = "https://github.com/settings/installations/70";
             let one = json!({

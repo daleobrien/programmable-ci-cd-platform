@@ -57,14 +57,28 @@ pub async fn aws(limits: Limits) -> Aws {
         .key_schema(key("created", KeyType::Range))
         .projection(only_keys.build())
         .build();
+    let named = [
+        "status", "pipeline", "commit", "branch", "project", "ended", "origin",
+    ];
+    let some = Projection::builder().projection_type(ProjectionType::Include);
+    let some = named
+        .iter()
+        .fold(some, |some, name| some.non_key_attributes(*name));
+    let runs = GlobalSecondaryIndex::builder()
+        .index_name("runs")
+        .key_schema(key("listed", KeyType::Hash))
+        .key_schema(key("created", KeyType::Range))
+        .projection(some.build())
+        .build();
     let table = aws_sdk_dynamodb::Client::new(&config)
         .create_table()
         .table_name(&name)
         .billing_mode(BillingMode::PayPerRequest)
         .key_schema(key("pk", KeyType::Hash))
         .key_schema(key("sk", KeyType::Range))
-        .global_secondary_indexes(index.unwrap());
-    let table = ["pk", "sk", "active", "created"]
+        .global_secondary_indexes(index.unwrap())
+        .global_secondary_indexes(runs.unwrap());
+    let table = ["pk", "sk", "active", "created", "listed"]
         .iter()
         .fold(table, |table, name| {
             table.attribute_definitions(attribute(name))
@@ -112,6 +126,7 @@ pub async fn aws(limits: Limits) -> Aws {
         job_logs: name.clone(),
         github: None,
         hook_secret: String::new(),
+        web: None,
         machines: Some(Machines {
             launch_template: template
                 .launch_template

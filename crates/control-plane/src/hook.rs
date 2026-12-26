@@ -9,16 +9,14 @@
 //! every five minutes.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use aws_sdk_secretsmanager::operation::get_secret_value::GetSecretValueError;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Platform, Result, aws, presses};
+use crate::{Platform, Result, presses};
 
 /// How long a secret is used before it's read again.
 const REMEMBERED: Duration = Duration::from_secs(60);
@@ -26,10 +24,6 @@ const REMEMBERED: Duration = Duration::from_secs(60);
 /// GitHub sends word of a new App before its secret is kept. But anyone can
 /// send what doesn't fit, so it's not read each time.
 const DOUBTED: Duration = Duration::from_secs(3);
-
-/// The secret that GitHub signs with, and when it was read.
-#[derive(Default)]
-pub struct Remembered(Mutex<Option<(Instant, Option<String>)>>);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,9 +68,10 @@ async fn answer(platform: &Platform, request: Request) -> Result<(u16, &'static 
         let secret = secret.as_ref();
         secret.is_some_and(|secret| signature.is_of(&body, secret))
     };
-    let mut known = secret(platform, REMEMBERED).await?;
+    let name = &platform.settings.hook_secret;
+    let mut known = platform.secret(name, REMEMBERED).await?;
     if !fits(&known) {
-        known = secret(platform, DOUBTED).await?;
+        known = platform.secret(name, DOUBTED).await?;
     }
     if known.is_none() {
         return Ok((503, "there is no App yet"));
@@ -119,30 +114,4 @@ fn is_news(event: &str, sent: &Value) -> bool {
         ),
         _ => false,
     }
-}
-
-/// Nothing, if `pipe-aws github` hasn't made one yet. It may be this old.
-async fn secret(platform: &Platform, age: Duration) -> Result<Option<String>> {
-    let remembered = &platform.hook.0;
-    let there = remembered.lock().map_err(|e| e.to_string())?.clone();
-    if let Some((when, secret)) = there
-        && when.elapsed() < age
-    {
-        return Ok(secret);
-    }
-    let name = &platform.settings.hook_secret;
-    let get = platform.secrets.get_secret_value().secret_id(name);
-    let secret = match get.send().await {
-        // An empty one would let anyone sign.
-        Ok(secret) => secret
-            .secret_string()
-            .filter(|s| !s.is_empty())
-            .map(String::from),
-        Err(e) => match e.as_service_error() {
-            Some(GetSecretValueError::ResourceNotFoundException(_)) => None,
-            _ => return Err(aws(e)),
-        },
-    };
-    *remembered.lock().map_err(|e| e.to_string())? = Some((Instant::now(), secret.clone()));
-    Ok(secret)
 }

@@ -15,6 +15,8 @@
 //!   has them stopped or run again. Only this one can read the App's key.
 //! - **hook** is what GitHub calls when something is new. It has **github**
 //!   look at once, rather than a few minutes later.
+//! - **web** is the pages that people look at. They sign in with GitHub, and
+//!   it can only read.
 //! - **waker** runs each minute. It sends the message again for every active
 //!   run, so that a lost one delays a run rather than stopping it, and
 //!   terminates machines whose jobs are over.
@@ -35,8 +37,10 @@ mod presses;
 mod recorder;
 mod repositories;
 mod scheduler;
+mod secrets;
 mod show;
 mod store;
+mod web;
 mod worker;
 
 use std::collections::BTreeMap;
@@ -77,6 +81,19 @@ pub struct Settings {
     /// The secret that GitHub signs its webhook with. Only the function that
     /// takes that has this.
     pub hook_secret: String,
+    /// Only the function that serves pages has this.
+    pub web: Option<Web>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Web {
+    /// The secret with who may sign in, and how.
+    pub secret: String,
+    /// Where the pages are.
+    pub url: String,
+    /// GitHub's API and its own pages, but in tests.
+    pub api: String,
+    pub github: String,
 }
 
 #[derive(Clone, Debug)]
@@ -143,9 +160,18 @@ impl Settings {
                 wait: Duration::from_secs(2),
             })
         });
+        let web = text("PIPE_WEB_SECRET").ok().map(|secret| -> Result<Web> {
+            Ok(Web {
+                secret,
+                url: text("PIPE_URL")?,
+                api: ::github::API.into(),
+                github: ::github::WEB.into(),
+            })
+        });
         Ok(Self {
             machines,
             github: github.transpose()?,
+            web: web.transpose()?,
             job_logs: text("PIPE_JOB_LOGS")?,
             table: text("PIPE_TABLE")?,
             bucket: text("PIPE_BUCKET")?,
@@ -172,7 +198,7 @@ pub struct Platform {
     secrets: aws_sdk_secretsmanager::Client,
     sfn: aws_sdk_sfn::Client,
     sqs: aws_sdk_sqs::Client,
-    hook: hook::Remembered,
+    remembered: secrets::Remembered,
 }
 
 impl Platform {
@@ -193,7 +219,7 @@ impl Platform {
             secrets: aws_sdk_secretsmanager::Client::new(config),
             sfn: aws_sdk_sfn::Client::new(config),
             sqs: aws_sdk_sqs::Client::new(config),
-            hook: hook::Remembered::default(),
+            remembered: secrets::Remembered::default(),
         }
     }
 
@@ -206,6 +232,7 @@ impl Platform {
             "worker" => worker::handle(self, event).await,
             "github" => github::handle(self, event).await,
             "hook" => hook::handle(self, event).await,
+            "web" => web::handle(self, event).await,
             "recorder" => recorder::handle(self, event).await,
             "waker" => self.wake().await,
             _ => Err(format!("no function '{function}'").into()),

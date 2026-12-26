@@ -43,6 +43,9 @@ pub const MOST_JOBS: usize = 98;
 
 const QUEUE: &str = "QUEUE";
 
+/// Has every run, by when it was made.
+const RUNS: &str = "runs";
+
 /// Why a job of a run that GitHub started never runs.
 const LEFT_OUT: &str = "left out by the repository's settings";
 
@@ -150,11 +153,7 @@ pub struct Run {
 impl Run {
     /// What conditions see as the event.
     pub(crate) fn event(&self) -> &'static str {
-        match self.origin.as_ref().map(|o| o.event) {
-            Some(Happened::Push) => "push",
-            Some(Happened::PullRequest) => "pull_request",
-            Some(Happened::Evaluate) | None => "manual",
-        }
+        event(self.origin.as_ref())
     }
 
     /// The repository whose limits it counts against. Working out pipelines
@@ -169,6 +168,57 @@ impl Run {
     pub(crate) fn place(&self) -> String {
         format!("{}#{}#{}", self.priority as u8, self.created, self.id)
     }
+}
+
+fn event(origin: Option<&Origin>) -> &'static str {
+    match origin.map(|o| o.event) {
+        Some(Happened::Push) => "push",
+        Some(Happened::PullRequest) => "pull_request",
+        Some(Happened::Evaluate) | None => "manual",
+    }
+}
+
+/// What a list of runs says of one.
+#[derive(Clone, Debug)]
+pub(crate) struct Listed {
+    pub id: String,
+    pub status: RunStatus,
+    pub pipeline: String,
+    pub commit: String,
+    pub branch: String,
+    pub project: String,
+    pub created: String,
+    pub ended: Option<String>,
+    pub origin: Option<Origin>,
+}
+
+impl Listed {
+    pub fn event(&self) -> &'static str {
+        event(self.origin.as_ref())
+    }
+
+    fn read(item: &Item) -> Result<Self> {
+        let key = need(item, "pk")?;
+        Ok(Self {
+            id: key.strip_prefix("RUN#").unwrap_or_default().into(),
+            status: read_status(item)?,
+            pipeline: need(item, "pipeline")?,
+            commit: need(item, "commit")?,
+            branch: need(item, "branch")?,
+            project: get(item, "project").unwrap_or_default(),
+            created: need(item, "created")?,
+            ended: get(item, "ended"),
+            origin: read_origin(item)?,
+        })
+    }
+}
+
+/// Jobs and CPUs in use, and whether more may start.
+#[derive(Debug, Default)]
+pub(crate) struct InUse {
+    pub jobs: u64,
+    pub cpus: u64,
+    pub paused: bool,
 }
 
 /// The run that has a place in the queue.
@@ -270,6 +320,11 @@ fn read_status<T: for<'a> Deserialize<'a>>(item: &Item) -> Result<T> {
     Ok(serde_json::from_value(need(item, "status")?.into())?)
 }
 
+fn read_origin(item: &Item) -> Result<Option<Origin>> {
+    let origin = get(item, "origin").map(|origin| serde_json::from_str(&origin));
+    Ok(origin.transpose()?)
+}
+
 fn read_run(id: &str, item: &Item) -> Result<Run> {
     Ok(Run {
         id: id.into(),
@@ -295,9 +350,7 @@ fn read_run(id: &str, item: &Item) -> Result<Run> {
         group: get(item, "concurrency_group"),
         cancelled_by: get(item, "cancelled_by"),
         ended: get(item, "ended"),
-        origin: get(item, "origin")
-            .map(|origin| serde_json::from_str(&origin))
-            .transpose()?,
+        origin: read_origin(item)?,
         left_out: match get(item, "left_out") {
             Some(jobs) => serde_json::from_str(&jobs)?,
             None => Vec::new(),
@@ -327,6 +380,15 @@ fn read_job(item: &Item) -> Result<Job> {
         started: get(item, "started"),
         ended: get(item, "ended"),
     })
+}
+
+/// As `now` writes them.
+fn is_time(text: &str) -> bool {
+    text.len() <= 32 && DateTime::from_str(text, DateTimeFormat::DateTime).is_ok()
+}
+
+fn is_run(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn run_key(run: &str) -> String {
@@ -410,6 +472,7 @@ impl Platform {
             ("status".into(), status(run.status)),
             // Only while it's active, so that the index has no other runs.
             ("active".into(), text("yes")),
+            ("listed".into(), text("yes")),
             ("in_use".into(), number(0)),
             ("pipeline".into(), text(&run.pipeline)),
             ("digest".into(), text(&run.digest)),
@@ -510,6 +573,59 @@ impl Platform {
             }
         }
         Ok(run.map(|run| (run, jobs)))
+    }
+
+    /// Some runs, the newest first, and where to go on from if there are more.
+    /// Nothing, if `after` isn't such a place.
+    pub(crate) async fn runs(
+        &self,
+        after: Option<&str>,
+        most: i32,
+    ) -> Result<Option<(Vec<Listed>, Option<String>)>> {
+        let from = match after.map(|after| after.split_once('/')) {
+            None => None,
+            Some(Some((created, run))) if is_time(created) && is_run(run) => Some(HashMap::from([
+                ("pk".to_string(), text(run_key(run))),
+                ("sk".into(), text("RUN")),
+                ("listed".into(), text("yes")),
+                ("created".into(), text(created)),
+            ])),
+            Some(_) => return Ok(None),
+        };
+        let query = self.db.query().table_name(&self.settings.table);
+        let query = query
+            .index_name(RUNS)
+            .key_condition_expression("listed = :yes")
+            .expression_attribute_values(":yes", text("yes"))
+            .scan_index_forward(false)
+            .set_exclusive_start_key(from)
+            .limit(most);
+        let found = query.send().await.map_err(aws)?;
+        let runs = found.items().iter().map(Listed::read);
+        let runs: Vec<Listed> = runs.collect::<Result<_>>()?;
+        let more = found.last_evaluated_key().is_some();
+        let next = runs.last().filter(|_| more);
+        let next = next.map(|last| format!("{}/{}", last.created, last.id));
+        Ok(Some((runs, next)))
+    }
+
+    pub(crate) async fn in_use(&self) -> Result<InUse> {
+        let query = self.db.query().table_name(&self.settings.table);
+        let query = query
+            .key_condition_expression("pk = :pk")
+            .expression_attribute_values(":pk", text("PLATFORM"))
+            .consistent_read(true);
+        let found = query.send().await.map_err(aws)?;
+        // Not there until something is first counted.
+        let Some(item) = found.items().first() else {
+            return Ok(InUse::default());
+        };
+        let count = |name| get(item, name).map_or(Ok(0), |n| n.parse());
+        Ok(InUse {
+            jobs: count("jobs")?,
+            cpus: count("cpus")?,
+            paused: item.contains_key("paused"),
+        })
     }
 
     /// The runs of a group that haven't ended, oldest first. Only the first

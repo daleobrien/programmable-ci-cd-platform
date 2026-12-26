@@ -266,7 +266,7 @@ pub fn as_it_is(text: &str) -> String {
 }
 
 /// Without what colours a terminal, or moves about in it.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {

@@ -173,9 +173,51 @@ fn what_anyone_can_call_can_only_pass_a_message_on() {
     let role = role.to_string();
     assert!(role.contains("github-hook") && !role.contains("github-key"));
     let stage = &control["Resources"]["HttpStage"];
-    assert_eq!(stage["DependsOn"], "HookRoute");
-    let limit = &stage["Properties"]["RouteSettings"]["POST /github"];
-    assert_eq!(limit["ThrottlingRateLimit"], 10);
+    // What anyone can call is slowed, once there is such a route.
+    let settings = stage["Properties"]["RouteSettings"].as_object().unwrap();
+    let after = stage["DependsOn"].as_array().unwrap();
+    let mut open = 0;
+    for (name, route) in of_type(&control, "AWS::ApiGatewayV2::Route") {
+        let route = &route["Properties"];
+        let to = route["Target"]["Fn::Sub"].as_str().unwrap();
+        if to.contains("HttpToHook") || to.contains("HttpToWeb") {
+            open += 1;
+            let limit = &settings[route["RouteKey"].as_str().unwrap()];
+            assert_eq!(limit["ThrottlingRateLimit"], 10, "{name}");
+            assert!(after.iter().any(|a| a == name), "{name}");
+        }
+    }
+    assert_eq!((settings.len(), after.len()), (open, open));
+}
+
+#[test]
+fn the_pages_can_only_read() {
+    let control = control(&LIMITS);
+    let role = &control["Resources"]["WebRole"]["Properties"]["Policies"][0];
+    let may: BTreeSet<&str> = statements(role).iter().flat_map(actions).collect();
+    let expect = [
+        "dynamodb:Query",
+        "logs:CreateLogStream",
+        "logs:GetLogEvents",
+        "logs:PutLogEvents",
+        "s3:GetObject",
+        "secretsmanager:GetSecretValue",
+    ];
+    assert_eq!(may, expect.into());
+    let text = role.to_string();
+    assert!(text.contains("web-sign-in") && !text.contains("github-"));
+    for statement in statements(role) {
+        // Its own log is the only one it writes to.
+        if actions(statement).any(|a| a == "logs:PutLogEvents") {
+            assert_eq!(statement["Resource"]["Fn::GetAtt"][0], "WebLog");
+        }
+        let whole = statement["Resource"]["Fn::ImportValue"] == "pipe-table-arn";
+        if whole {
+            let keys = &statement["Condition"]["ForAllValues:StringLike"];
+            let keys = keys["dynamodb:LeadingKeys"].to_string();
+            assert!(!keys.contains("REPO"), "{keys}");
+        }
+    }
 }
 
 #[test]
@@ -194,13 +236,15 @@ fn nothing_can_reach_a_machine_or_borrow_its_credentials() {
 }
 
 #[test]
-fn only_machines_and_github_call_the_api_unsigned() {
+fn only_machines_github_and_pages_are_unsigned() {
     for (name, route) in of_type(&control(&LIMITS), "AWS::ApiGatewayV2::Route") {
         let route = &route["Properties"];
         let key = route["RouteKey"].as_str().unwrap();
         let (kind, function) = match key {
             "POST /github" => ("NONE", "HttpToHook"),
             key if key.contains(" /worker/") => ("NONE", "HttpToWorker"),
+            "GET /" | "GET /sign-in" | "GET /signed-in" | "POST /sign-out" => ("NONE", "HttpToWeb"),
+            key if key.starts_with("GET /view/") => ("NONE", "HttpToWeb"),
             _ => ("AWS_IAM", "HttpToApi"),
         };
         assert_eq!(route["AuthorizationType"], kind, "{name}");

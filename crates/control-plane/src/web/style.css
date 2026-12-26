@@ -1,0 +1,39 @@
+:root { --ink: #1c2024; --soft: #5d6570; --line: #d9dde2; --back: #fff; --raised: #f5f6f8;
+  --good: #1a7f42; --bad: #c62f2f; --going: #9a5b00; --link: #1558b0 }
+@media (prefers-color-scheme: dark) { :root { --ink: #e4e7ea; --soft: #9aa3ad; --line: #343a41;
+  --back: #15181b; --raised: #1e2226; --good: #5cc587; --bad: #f28080; --going: #e6ab4b; --link: #82b4f5 } }
+* { box-sizing: border-box }
+body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: var(--ink); background: var(--back) }
+header { display: flex; justify-content: space-between; align-items: center; padding: .6em 1.5em; border-bottom: 1px solid var(--line) }
+header > a { font-weight: 650; color: inherit; text-decoration: none }
+header form { color: var(--soft) }
+main { max-width: 68em; margin: 0 auto; padding: 1em 1.5em 3em; overflow-x: auto }
+a { color: var(--link) }
+h1 { font-size: 1.4em; margin: 1em 0 .5em }
+h2 { font-size: 1.1em; margin: 1.5em 0 .5em }
+button, .button { font: inherit; padding: .25em .8em; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); color: var(--ink); text-decoration: none; cursor: pointer }
+small, time { color: var(--soft) }
+code, pre { font: 13px/1.5 ui-monospace, Menlo, Consolas, monospace }
+table { width: 100%; border-collapse: collapse }
+th { text-align: left; font-weight: 500; color: var(--soft) }
+th, td { padding: .45em 1em .45em 0; border-bottom: 1px solid var(--line); vertical-align: top }
+td:first-child, td:nth-last-child(-n+2) { white-space: nowrap }
+.mark { font-size: .95rem; font-weight: 500; color: var(--soft); white-space: nowrap }
+.succeeded { color: var(--good) }
+.failed { color: var(--bad) }
+.active, .running, .dispatched { color: var(--going) }
+.note { padding: .6em 1em; border-radius: 6px; background: var(--raised) }
+.use { display: flex; gap: 3em; margin: 1em 0 }
+.use dt { color: var(--soft) }
+.use dd { margin: 0; font-size: 1.5em }
+.graph { overflow-x: auto; margin: 1.5em 0 }
+.graph rect { fill: var(--raised); stroke: var(--line) }
+.graph text { font-size: 13px; fill: currentColor }
+.graph g { color: var(--soft) }
+.graph g.succeeded { color: var(--good) }
+.graph g.failed { color: var(--bad) }
+.graph g.running, .graph g.dispatched { color: var(--going) }
+.graph path { fill: none; stroke: var(--soft) }
+/* Starts at its end, where the newest is, and stays there. */
+.log { display: flex; flex-direction: column-reverse; max-height: 75vh; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--raised) }
+.log pre { margin: 0; padding: .8em 1em }

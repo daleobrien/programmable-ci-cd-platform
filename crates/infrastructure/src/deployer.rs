@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::{GITHUB_HOOK, GITHUB_KEY, NAME, export};
+use crate::{GITHUB_HOOK, GITHUB_KEY, NAME, WEB_SIGN_IN, export};
 
 const GITHUB: &str = "token.actions.githubusercontent.com";
 
@@ -48,10 +48,10 @@ fn s3(path: &str) -> Value {
     sub(&format!("arn:${{AWS::Partition}}:s3:::{path}"))
 }
 
-/// The two secrets that the platform has.
+/// The secrets that the platform has.
 fn secrets() -> Value {
     let named = |name: &str| here("secretsmanager", &format!("secret:{name}-*"));
-    json!([named(GITHUB_KEY), named(GITHUB_HOOK)])
+    json!([GITHUB_KEY, GITHUB_HOOK, WEB_SIGN_IN].map(named))
 }
 
 fn allow(actions: &[&str], resources: Value) -> Value {

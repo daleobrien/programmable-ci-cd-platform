@@ -17,6 +17,9 @@ use crate::{Job, JobStatus, Platform, Result, Run, RunStatus, aws, check, hash};
 /// More than this wouldn't fit beside the rest of a run.
 const MOST_PARAMETER_BYTES: usize = 100_000;
 
+/// In one answer.
+const MOST_RUNS: i32 = 50;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Request {
@@ -88,6 +91,7 @@ pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
     let request: Request = serde_json::from_value(event)?;
     let (status, body) = match request.route_key.as_str() {
         "POST /runs" => submit(platform, &request).await?,
+        "GET /runs" => list(platform, &request).await?,
         "GET /runs/{run}" => {
             let id = request.path_parameters.get("run");
             match platform.run(id.map_or("", |id| id)).await? {
@@ -123,6 +127,30 @@ pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
         "headers": { "content-type": "application/json" },
         "body": body.to_string(),
     }))
+}
+
+async fn list(platform: &Platform, request: &Request) -> Result<(u16, Value)> {
+    let after = request.query_string_parameters.get("after");
+    let found = platform.runs(after.map(String::as_str), MOST_RUNS).await?;
+    let Some((runs, next)) = found else {
+        return Ok((400, errors(["after: isn't from an earlier answer"])));
+    };
+    let runs = runs.iter().map(|run| {
+        json!({
+            "run": run.id,
+            "status": run.status,
+            "pipeline": run.pipeline,
+            "commit": run.commit,
+            "branch": run.branch,
+            "project": run.project,
+            "created": run.created,
+            "ended": run.ended,
+            "event": run.event(),
+            "pull_request": run.origin.as_ref().and_then(|o| o.pull_request),
+        })
+    });
+    let runs: Vec<Value> = runs.collect();
+    Ok((200, json!({ "runs": runs, "next": next })))
 }
 
 /// Asks for a run to be stopped. The scheduler does it, as nothing here may

@@ -6,10 +6,19 @@ use crate::deployer::boundary;
 use crate::{DAYS_LOGS_ARE_KEPT, Limits, NAME, arn, import};
 
 const FUNCTION_SECONDS: u32 = 30;
-/// It may have to ask for many machines before it's given one.
 /// Where GitHub sends its webhook.
 const HOOK_ROUTE: &str = "POST /github";
+/// It may have to ask for many machines before it's given one.
 const LAUNCHER_SECONDS: u32 = 180;
+/// The pages, all read only. They check for themselves who is asking.
+const PAGES: [(&str, &str); 6] = [
+    ("HomeRoute", "GET /"),
+    ("RunPageRoute", "GET /view/{run}"),
+    ("JobPageRoute", "GET /view/{run}/{job}"),
+    ("SignInRoute", "GET /sign-in"),
+    ("SignedInRoute", "GET /signed-in"),
+    ("SignOutRoute", "POST /sign-out"),
+];
 /// It copies the whole source of a commit.
 const GITHUB_SECONDS: u32 = 300;
 
@@ -65,7 +74,7 @@ fn role(service: &str, statements: Vec<Value>) -> Value {
 
 /// The functions, each with what it may do. The storage names here are the
 /// ones that `control-plane` uses.
-fn functions() -> [(&'static str, Vec<Value>); 8] {
+fn functions() -> [(&'static str, Vec<Value>); 9] {
     let table = || import("table-arn");
     let pipelines = || below("bucket-arn", "/pipelines/*");
     let send = || allow(&["sqs:SendMessage"], arn("Changes"));
@@ -76,6 +85,7 @@ fn functions() -> [(&'static str, Vec<Value>); 8] {
         allow(&actions, table())
     };
     let load = || allow(&["s3:GetObject"], pipelines());
+    let runs = || allow(&["dynamodb:Query"], below("table-arn", "/index/runs"));
     let any_machine = ec2("instance/*");
     // These two can't be narrowed any further.
     let find = || allow(&["ec2:DescribeInstances"], json!("*"));
@@ -124,6 +134,7 @@ fn functions() -> [(&'static str, Vec<Value>); 8] {
             "Api",
             vec![
                 allow(&["dynamodb:Query", "dynamodb:PutItem"], table()),
+                runs(),
                 // To pause, and to put a run in its group.
                 only("dynamodb:UpdateItem", &["PLATFORM", "GROUP#*"]),
                 allow(
@@ -239,6 +250,18 @@ fn functions() -> [(&'static str, Vec<Value>); 8] {
                 look_at(),
             ],
         ),
+        // Anyone can call this too, so it can only read, and nothing about
+        // repositories.
+        (
+            "Web",
+            vec![
+                allow(&["secretsmanager:GetSecretValue"], import("web-sign-in")),
+                only("dynamodb:Query", &["RUN#*", "GROUP#*", "QUEUE", "PLATFORM"]),
+                runs(),
+                load(),
+                allow(&["logs:GetLogEvents"], arn("JobLogs")),
+            ],
+        ),
     ]
 }
 
@@ -279,6 +302,10 @@ fn function(name: &str, limits: &Limits) -> Value {
     }
     if name == "Hook" {
         environment["PIPE_HOOK_SECRET"] = import("github-hook");
+    }
+    if name == "Web" {
+        environment["PIPE_WEB_SECRET"] = import("web-sign-in");
+        environment["PIPE_URL"] = json!({ "Fn::GetAtt": ["Http", "ApiEndpoint"] });
     }
     if name == "Github" {
         environment["PIPE_GITHUB_KEY"] = import("github-key");
@@ -653,7 +680,7 @@ pub fn control(limits: &Limits) -> Value {
             "Properties": { "Name": NAME, "ProtocolType": "HTTP" },
         }),
     );
-    for function in ["Api", "Worker", "Hook"] {
+    for function in ["Api", "Worker", "Hook", "Web"] {
         add(
             format!("HttpTo{function}"),
             json!({
@@ -706,6 +733,7 @@ pub fn control(limits: &Limits) -> Value {
     for (name, route) in [
         ("SourceRoute", "POST /sources"),
         ("SubmitRoute", "POST /runs"),
+        ("ListRoute", "GET /runs"),
         ("StatusRoute", "GET /runs/{run}"),
         ("CancelRoute", "POST /runs/{run}/cancel"),
         ("LogsRoute", "GET /runs/{run}/jobs/{job}/logs"),
@@ -726,12 +754,37 @@ pub fn control(limits: &Limits) -> Value {
             }),
         );
     }
+    for (name, route) in PAGES {
+        add(
+            name.into(),
+            json!({
+                "Type": "AWS::ApiGatewayV2::Route",
+                "Properties": {
+                    "ApiId": { "Ref": "Http" },
+                    "RouteKey": route,
+                    "AuthorizationType": "NONE",
+                    "Target": { "Fn::Sub": "integrations/${HttpToWeb}" },
+                },
+            }),
+        );
+    }
+    // Anyone can call these, and they mustn't take up functions that machines
+    // wait for.
+    let slowly = json!({ "ThrottlingRateLimit": 10, "ThrottlingBurstLimit": 20 });
+    let open: Map<String, Value> = PAGES
+        .iter()
+        .map(|(_, route)| *route)
+        .chain([HOOK_ROUTE])
+        .map(|route| (route.into(), slowly.clone()))
+        .collect();
+    let mut named: Vec<&str> = PAGES.iter().map(|(name, _)| *name).collect();
+    named.push("HookRoute");
     add(
         "HttpStage".into(),
         json!({
             "Type": "AWS::ApiGatewayV2::Stage",
             // It can't say anything of a route that isn't there yet.
-            "DependsOn": "HookRoute",
+            "DependsOn": named,
             "Properties": {
                 "ApiId": { "Ref": "Http" },
                 "StageName": "$default",
@@ -741,11 +794,7 @@ pub fn control(limits: &Limits) -> Value {
                     "ThrottlingRateLimit": 50,
                     "ThrottlingBurstLimit": 100,
                 },
-                // Anyone can call this one, and it mustn't take up functions
-                // that machines wait for.
-                "RouteSettings": {
-                    HOOK_ROUTE: { "ThrottlingRateLimit": 10, "ThrottlingBurstLimit": 20 },
-                },
+                "RouteSettings": open,
             },
         }),
     );
@@ -753,7 +802,7 @@ pub fn control(limits: &Limits) -> Value {
         let arn = "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}";
         json!({ "Fn::Sub": format!("{arn}/{path}") })
     };
-    for function in ["Api", "Worker", "Hook"] {
+    for function in ["Api", "Worker", "Hook", "Web"] {
         let from_http = permission(function, "apigateway.amazonaws.com", calls("*"));
         add(format!("HttpTo{function}Permission"), from_http);
     }
@@ -771,6 +820,7 @@ pub fn control(limits: &Limits) -> Value {
                         calls("$default/POST/sources"),
                         calls("$default/POST/runs"),
                         calls("$default/POST/runs/*/cancel"),
+                        calls("$default/GET/runs"),
                         calls("$default/GET/runs/*"),
                     ]),
                 )]},

@@ -10,7 +10,7 @@ use aws_config::{BehaviorVersion, Region};
 use aws_sdk_dynamodb::config::Credentials;
 use control_plane::{Limits, Platform, Settings};
 use infrastructure::{
-    FROM_MACHINES, GITHUB_HOOK, GITHUB_KEY, control, deployer, machines, storage,
+    FROM_MACHINES, GITHUB_HOOK, GITHUB_KEY, WEB_SIGN_IN, control, deployer, machines, storage,
 };
 use pipeline_api::*;
 use serde_json::{Value, json};
@@ -201,7 +201,8 @@ async fn a_job_goes_through_what_the_templates_make() {
     // Moto can't make a secret from a template, so these are given to it.
     let mut storage = storage();
     let resources = storage["Resources"].as_object_mut().unwrap();
-    let kept = [GITHUB_KEY, GITHUB_HOOK].map(|name| (name, resources.remove(name).unwrap()));
+    let kept = [GITHUB_KEY, GITHUB_HOOK, WEB_SIGN_IN];
+    let kept = kept.map(|name| (name, resources.remove(name).unwrap()));
     for (name, made) in kept {
         assert_eq!(made["Type"], "AWS::SecretsManager::Secret");
         let secret = aws(&["secretsmanager", "create-secret", "--name", name]);
@@ -259,7 +260,7 @@ async fn a_job_goes_through_what_the_templates_make() {
     let mut control = control(&limits);
     // Moto passes over an HTTP API, and then can't give its address.
     control["Outputs"].as_object_mut().unwrap().remove("Url");
-    for name in ["Launcher", "Worker"] {
+    for name in ["Launcher", "Worker", "Web"] {
         let function = &mut control["Resources"][name]["Properties"];
         function["Environment"]["Variables"]["PIPE_URL"] = json!("https://api.test");
     }
@@ -280,7 +281,7 @@ async fn a_job_goes_through_what_the_templates_make() {
         (name, Platform::new(&config, settings))
     });
     let functions = Functions(functions.collect());
-    assert_eq!(functions.0.len(), 8);
+    assert_eq!(functions.0.len(), 9);
     // Without an App, looking does nothing.
     let every = || json!({ "look": "everywhere" });
     functions.call("github", every()).await.unwrap();
@@ -296,6 +297,8 @@ async fn a_job_goes_through_what_the_templates_make() {
     });
     let called = functions.call("hook", json!({ "headers": headers, "body": "{}" }));
     assert_eq!(called.await.unwrap()["statusCode"], 503);
+    let home = functions.call("web", json!({ "routeKey": "GET /" }));
+    assert_eq!(home.await.unwrap()["statusCode"], 503);
 
     let evaluation = Pipelines::new().add("test", |p| {
         p.on_request();
