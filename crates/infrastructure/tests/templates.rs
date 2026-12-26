@@ -518,6 +518,10 @@ fn nothing_acts_once_it_is_off() {
             assert_eq!(resource["Properties"][setting], Value::Null, "{name}");
         }
     }
+    // AWS refuses one that is over what its function may have.
+    for (name, source) in of_type(&off, "AWS::Lambda::EventSourceMapping") {
+        assert_eq!(source["Properties"]["ScalingConfig"], json!({}), "{name}");
+    }
     // Nothing goes, or it would lose what it's connected to.
     let names = |t: &Value| -> Vec<String> {
         t["Resources"]

@@ -505,7 +505,12 @@ pub fn turn_off(control: &mut Value) {
         let (setting, value) = match resource["Type"].as_str() {
             // AWS then refuses every call to it.
             Some("AWS::Lambda::Function") => ("ReservedConcurrentExecutions", json!(0)),
-            Some("AWS::Lambda::EventSourceMapping") => ("Enabled", json!(false)),
+            Some("AWS::Lambda::EventSourceMapping") => {
+                // AWS takes no more here than the function may have. Left out,
+                // it would stay as it was.
+                resource["Properties"]["ScalingConfig"] = json!({});
+                ("Enabled", json!(false))
+            }
             Some("AWS::Events::Rule") => ("State", json!("DISABLED")),
             _ => continue,
         };
