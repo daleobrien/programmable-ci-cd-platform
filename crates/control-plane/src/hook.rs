@@ -20,9 +20,12 @@ use serde_json::{Value, json};
 
 use crate::{Platform, Result, aws, presses};
 
-/// How long a secret is used before it's read again. A new one can take this
-/// long to work.
+/// How long a secret is used before it's read again.
 const REMEMBERED: Duration = Duration::from_secs(60);
+/// The same, for one that a call doesn't fit. There may be a new one, as
+/// GitHub sends word of a new App before its secret is kept. But anyone can
+/// send what doesn't fit, so it's not read each time.
+const DOUBTED: Duration = Duration::from_secs(3);
 
 /// The secret that GitHub signs with, and when it was read.
 #[derive(Default)]
@@ -67,10 +70,18 @@ async fn answer(platform: &Platform, request: Request) -> Result<(u16, &'static 
     let Some(body) = body else {
         return Ok((400, "the body can't be read"));
     };
-    let Some(secret) = secret(platform).await? else {
-        return Ok((503, "there is no App yet"));
+    let fits = |secret: &Option<String>| {
+        let secret = secret.as_ref();
+        secret.is_some_and(|secret| signature.is_of(&body, secret))
     };
-    if !signature.is_of(&body, &secret) {
+    let mut known = secret(platform, REMEMBERED).await?;
+    if !fits(&known) {
+        known = secret(platform, DOUBTED).await?;
+    }
+    if known.is_none() {
+        return Ok((503, "there is no App yet"));
+    }
+    if !fits(&known) {
         return Ok((401, "this is only for GitHub"));
     }
     let Ok(sent) = serde_json::from_slice::<Value>(&body) else {
@@ -110,12 +121,12 @@ fn is_news(event: &str, sent: &Value) -> bool {
     }
 }
 
-/// Nothing, if `pipe-aws github` hasn't made one yet.
-async fn secret(platform: &Platform) -> Result<Option<String>> {
+/// Nothing, if `pipe-aws github` hasn't made one yet. It may be this old.
+async fn secret(platform: &Platform, age: Duration) -> Result<Option<String>> {
     let remembered = &platform.hook.0;
     let there = remembered.lock().map_err(|e| e.to_string())?.clone();
     if let Some((when, secret)) = there
-        && when.elapsed() < REMEMBERED
+        && when.elapsed() < age
     {
         return Ok(secret);
     }

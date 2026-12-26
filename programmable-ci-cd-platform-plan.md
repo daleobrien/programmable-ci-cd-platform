@@ -1294,7 +1294,7 @@ Everything here is built, and Phase 6 is done but for what has only been tried a
 
 ### Phase 7 — Runs started by GitHub
 
-**Status:** planned on 26 December 2026. Step 0 is done. Steps 1 and 2 are deployed, but no App has been connected. Steps 3 to 5 are built, and not yet deployed. It replaces an earlier plan for this phase, in which our machines ran GitHub's own runner.
+**Status:** planned on 26 December 2026. Step 0 is done. Steps 1 to 5 are deployed, and work with a small private repository. The buttons have yet to be pressed there. It replaces an earlier plan for this phase, in which our machines ran GitHub's own runner.
 
 **What it is for**
 

@@ -182,7 +182,7 @@ It prints an address to open. GitHub then asks you to approve the App, and where
 
 ### Runs started by a push
 
-GitHub calls the platform's webhook, `POST /github`, when something is pushed or a pull request changes. The platform then asks GitHub for that repository's branches and open pull requests. Any that has a new commit starts the pipelines that are [triggered by it](writing-pipelines.md#starting-a-run). **This has been tested only against Moto and a stand-in for GitHub.**
+GitHub calls the platform's webhook, `POST /github`, when something is pushed or a pull request changes. The platform then asks GitHub for that repository's branches and open pull requests. Any that has a new commit starts the pipelines that are [triggered by it](writing-pipelines.md#starting-a-run). **It works on real GitHub** with a small private repository: a push to `main` and one to a pull request, on 26 December 2026.
 
 - **A webhook that is lost only delays things.** GitHub doesn't send one again, so every repository is looked at every 5 minutes as well.
 - **What is there when a repository is first seen starts nothing.** Only what comes after does.
@@ -196,7 +196,7 @@ GitHub calls the platform's webhook, `POST /github`, when something is pushed or
 
 ### Results on GitHub
 
-Each job has a check on the commit, such as `ci / build`, that changes as the job goes. A pull request's say `(pull request)` after that. Another, `pipe`, says which pipelines were started, or why none could be. **This has been tested only against Moto and a stand-in for GitHub.**
+Each job has a check on the commit, such as `ci / build`, that changes as the job goes. A pull request's say `(pull request)` after that. Another, `pipe`, says which pipelines were started, or why none could be. **The checks work on real GitHub.** The buttons have been tested only against a stand-in.
 
 - **A job that failed shows the end of its log**, up to 60,000 characters. On a public repository, anyone can read that.
 - A job that may fail, and does, is shown as neutral.

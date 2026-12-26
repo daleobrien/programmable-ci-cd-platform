@@ -832,6 +832,21 @@ async fn without_a_secret_nobody_can_sign() {
     let hook = control_plane::Platform::new(&all.aws.config, settings);
     let body = pushed("refs/heads/main").to_string();
     let event = connected::signed("", "push", "a", &body);
-    let answer = hook.handle("hook", event).await.unwrap();
-    assert_eq!(answer["statusCode"], 503);
+    let status = async |event: &Value| {
+        let answer = hook.handle("hook", event.clone()).await.unwrap();
+        answer["statusCode"].as_u64().unwrap()
+    };
+    assert_eq!(status(&event).await, 503);
+
+    // That isn't remembered for long, nor is a secret that has been replaced.
+    for (n, new) in ["one", "two"].iter().enumerate() {
+        let put = secrets.put_secret_value();
+        let put = put.secret_id(format!("{}-none", all.aws.settings.bucket));
+        put.secret_string(*new).send().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
+        let event = connected::signed(new, "push", "a", &body);
+        assert_eq!(status(&event).await, 202, "{n}");
+    }
+    let old = connected::signed("one", "push", "a", &body);
+    assert_eq!(status(&old).await, 401);
 }
