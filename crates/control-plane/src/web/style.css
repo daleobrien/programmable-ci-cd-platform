@@ -37,3 +37,8 @@ td:first-child, td:nth-last-child(-n+2) { white-space: nowrap }
 /* Starts at its end, where the newest is, and stays there. */
 .log { display: flex; flex-direction: column-reverse; max-height: 75vh; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--raised) }
 .log pre { margin: 0; padding: .8em 1em }
+.buttons { display: flex; gap: .6em; align-items: center; margin: 1em 0 }
+.wide { margin: 1.5em 0; padding: 0 1em 1em; border: 1px solid var(--line); border-radius: 6px }
+.wide label { display: block; margin: .8em 0 }
+input, select { font: inherit; color: var(--ink); background: var(--back); border: 1px solid var(--line); border-radius: 6px; padding: .25em .5em }
+.given { padding-left: 1.2em }

@@ -7,6 +7,7 @@ use pipeline_ir::{Ended, Id, Next, Pipeline, Start};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::files::source_key;
 use crate::launcher::SPARE_SECONDS;
 use crate::recorder::Tries;
 use crate::store::{Admission, run_at};
@@ -25,6 +26,8 @@ struct Record {
 
 #[derive(Deserialize)]
 struct Message {
+    /// Nothing, for what is about the whole platform.
+    #[serde(default)]
     run: String,
     /// Who wants it cancelled, if someone does.
     #[serde(default)]
@@ -35,12 +38,28 @@ struct Message {
     /// The only job that either is about, if it isn't the whole run.
     #[serde(default)]
     job: Option<Id>,
+    /// Whether to let no more jobs start, or to let them again.
+    #[serde(default)]
+    pause: Option<Pause>,
+}
+
+#[derive(Deserialize)]
+struct Pause {
+    paused: bool,
+    by: String,
 }
 
 pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
     let event: Event = serde_json::from_value(event)?;
     for record in event.records {
         let message: Message = serde_json::from_str(&record.body)?;
+        if let Some(Pause { paused, by }) = &message.pause {
+            platform.pause(*paused).await?;
+            let what = if *paused { "paused" } else { "resumed" };
+            println!("{what} by {by}");
+            // The waker sees to the rest.
+            continue;
+        }
         let (run, job) = (&message.run, message.job.as_ref());
         match (&message.cancel, job) {
             (Some(by), None) if platform.cancel(run, by).await? => {
@@ -81,6 +100,10 @@ async fn again(platform: &Platform, id: &str, job: Option<&Id>, by: &str) -> Res
     // One that is being stopped has to end first, and nobody presses a button
     // for a job that it could be waiting for.
     if run.cancelled_by.is_some() && run.status == RunStatus::Active {
+        return Ok(());
+    }
+    if !run.source.is_empty() && !platform.is_there(source_key(&run.source)).await? {
+        println!("{id} can't run again, as its source has been deleted");
         return Ok(());
     }
     let pipeline = platform.load_pipeline(&run.digest).await?;

@@ -9,7 +9,6 @@ use links::Refused;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::files::source_key;
 use crate::github::{Hub, blocking};
 use crate::look;
 use crate::show::{AGAIN, CANCEL};
@@ -158,7 +157,7 @@ pub async fn act(
                     looks = look::again(platform, id, named, &by).await?;
                 }
                 Some((run, job)) if *button == CANCEL.identifier => {
-                    if is_ours(platform, id, run).await?.is_some() {
+                    if is_ours(platform, id, run).await? {
                         let message = json!({ "run": run, "cancel": by, "job": job });
                         platform.tell_scheduler(message).await?;
                     }
@@ -185,14 +184,10 @@ pub async fn act(
     Ok(())
 }
 
-/// The source of a run, if it came from this repository.
-async fn is_ours(platform: &Platform, repository: u64, run: &str) -> Result<Option<String>> {
-    let run = platform.run(run).await?.map(|(run, _)| run);
-    let ours = run.filter(|run| {
-        let origin = run.origin.as_ref();
-        origin.is_some_and(|origin| origin.repository == repository)
-    });
-    Ok(ours.map(|run| run.source))
+/// Whether a run came from this repository.
+async fn is_ours(platform: &Platform, repository: u64, run: &str) -> Result<bool> {
+    let origin = platform.run(run).await?.and_then(|(run, _)| run.origin);
+    Ok(origin.is_some_and(|origin| origin.repository == repository))
 }
 
 /// Has a run's jobs that didn't succeed run again, or one of them.
@@ -203,11 +198,7 @@ async fn again(
     job: Option<&str>,
     by: &str,
 ) -> Result<()> {
-    let Some(source) = is_ours(platform, repository, run).await? else {
-        return Ok(());
-    };
-    if !platform.is_there(source_key(&source)).await? {
-        println!("{run} can't run again, as its source has been deleted");
+    if !is_ours(platform, repository, run).await? {
         return Ok(());
     }
     let message = json!({ "run": run, "again": by, "job": job });

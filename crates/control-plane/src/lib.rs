@@ -25,6 +25,7 @@
 //! and be run again, so every change states what must be true beforehand.
 
 mod api;
+mod by_hand;
 mod check;
 mod evaluate;
 mod files;
@@ -53,7 +54,9 @@ use pipeline_ir::{Id, Pipeline};
 use serde_json::{Value, json};
 
 pub use check::check;
-pub use limits::{KEPT_DAYS, Limits, MOST_RETRIES, Repository, repository_key};
+pub use limits::{
+    DAYS_SOURCES_ARE_KEPT, KEPT_DAYS, Limits, MOST_RETRIES, Repository, repository_key,
+};
 pub use store::{Job, JobStatus, Priority, Run, RunStatus};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

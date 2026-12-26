@@ -10,14 +10,22 @@ const FUNCTION_SECONDS: u32 = 30;
 const HOOK_ROUTE: &str = "POST /github";
 /// It may have to ask for many machines before it's given one.
 const LAUNCHER_SECONDS: u32 = 180;
-/// The pages, all read only. They check for themselves who is asking.
-const PAGES: [(&str, &str); 6] = [
+/// The pages, and what is pressed on them. They check for themselves who is
+/// asking.
+const PAGES: [(&str, &str); 13] = [
     ("HomeRoute", "GET /"),
     ("RunPageRoute", "GET /view/{run}"),
     ("JobPageRoute", "GET /view/{run}/{job}"),
     ("SignInRoute", "GET /sign-in"),
     ("SignedInRoute", "GET /signed-in"),
     ("SignOutRoute", "POST /sign-out"),
+    ("StartPageRoute", "GET /start"),
+    ("OfferPageRoute", "GET /start/{repository}/{offer}"),
+    ("PressRoute", "POST /"),
+    ("PressRunRoute", "POST /view/{run}"),
+    ("PressJobRoute", "POST /view/{run}/{job}"),
+    ("ChooseRoute", "POST /start"),
+    ("StartRoute", "POST /start/{repository}/{offer}"),
 ];
 /// It copies the whole source of a commit.
 const GITHUB_SECONDS: u32 = 300;
@@ -150,7 +158,11 @@ fn functions() -> [(&'static str, Vec<Value>); 9] {
             "Scheduler",
             vec![
                 allow(&["dynamodb:Query", "dynamodb:UpdateItem"], table()),
-                allow(&["s3:GetObject"], pipelines()),
+                allow(
+                    &["s3:GetObject"],
+                    // Whether a source is there, for a run to be run again.
+                    json!([pipelines(), below("bucket-arn", "/sources/*")]),
+                ),
                 look_at(),
                 allow(&["states:StartExecution"], json!({ "Ref": "Job" })),
                 allow(
@@ -250,16 +262,29 @@ fn functions() -> [(&'static str, Vec<Value>); 9] {
                 look_at(),
             ],
         ),
-        // Anyone can call this too, so it can only read, and nothing about
-        // repositories.
+        // Anyone can call this too, so it can only read. What someone presses
+        // goes to the functions that they can't call, which look again at
+        // whether it can be done.
         (
             "Web",
             vec![
                 allow(&["secretsmanager:GetSecretValue"], import("web-sign-in")),
-                only("dynamodb:Query", &["RUN#*", "GROUP#*", "QUEUE", "PLATFORM"]),
+                only(
+                    "dynamodb:Query",
+                    &[
+                        "RUN#*",
+                        "GROUP#*",
+                        "QUEUE",
+                        "PLATFORM",
+                        "REPO#*",
+                        "REPOSITORIES",
+                    ],
+                ),
                 runs(),
                 load(),
                 allow(&["logs:GetLogEvents"], arn("JobLogs")),
+                send(),
+                look_at(),
             ],
         ),
     ]
@@ -297,7 +322,7 @@ fn function(name: &str, limits: &Limits) -> Value {
             .expect("just made")
             .extend(given);
     }
-    if ["Scheduler", "Github", "Hook"].contains(&name) {
+    if ["Scheduler", "Github", "Hook", "Web"].contains(&name) {
         environment["PIPE_LOOKS"] = json!({ "Ref": "Looks" });
     }
     if name == "Hook" {

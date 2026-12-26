@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::by_hand::{self, ByHand};
 use crate::evaluate::{Answer, evaluate};
 use crate::files::source_key;
 use crate::look::{self, look};
@@ -62,6 +63,8 @@ struct Message {
     run: Option<String>,
     #[serde(default)]
     press: Option<Press>,
+    #[serde(default)]
+    by_hand: Option<ByHand>,
 }
 
 #[derive(Deserialize)]
@@ -88,8 +91,10 @@ pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
             look: Everything::Everywhere,
         } => {
             if let Some(hub) = &hub {
+                let all = &hub.installed.repositories;
+                platform.note_repositories(all).await?;
                 presses::missed(platform, hub).await?;
-                for repository in &hub.installed.repositories {
+                for repository in all {
                     platform.tell_github(repository.id, None).await?;
                 }
             }
@@ -119,6 +124,9 @@ async fn told(platform: &Platform, hub: &Hub, message: Message) -> Result<()> {
     };
     if let Some(press) = message.press {
         return presses::act(platform, hub, repository, press).await;
+    }
+    if let Some(asked) = message.by_hand {
+        return by_hand::act(platform, hub, repository, asked).await;
     }
     if let Some(id) = &message.run {
         let Some((run, jobs)) = platform.run(id).await? else {

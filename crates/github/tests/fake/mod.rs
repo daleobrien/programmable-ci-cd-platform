@@ -236,6 +236,10 @@ fn answer(state: &mut State, mut request: Request, url: &str, key: &str, public:
             let all = all.map(|(id, name)| json!({ "id": id, "full_name": name }));
             (200, json!({ "repositories": page(all.collect()) }))
         }
+        ["repositories", id] if is_get && may(id, "contents") => (
+            200,
+            json!({ "id": id.parse::<u64>().unwrap(), "default_branch": "main" }),
+        ),
         ["repositories", id, "branches"] if may(id, "contents") => {
             let all = state.branches.get(&id.parse().unwrap()).cloned();
             (200, page(all.unwrap_or_default()).into())

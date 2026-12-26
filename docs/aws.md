@@ -124,7 +124,7 @@ A job can still use the internet, on ports 80 and 443.
 | CPUs at once, counting the whole of each machine | 128 |
 | Retries of a job | 5 for each reason |
 | Longest job timeout | 30 hours |
-| Stop starting jobs | `POST /pause`, until `POST /resume` |
+| Stop starting jobs | "Pause" on [the pages](#the-pages) or `POST /pause`, until "Resume" or `POST /resume` |
 | Logs, sources and stored pipelines | Deleted after 30, 30 and 90 days |
 | Caches | Deleted 14 days after a job last left one there, and never over 2 GB each |
 | Checkpoints | Deleted after 7 days, and never over 5 GB each |
@@ -210,27 +210,44 @@ Each job has a check on the commit, such as `ci / build`, that changes as the jo
 
 - **Only someone who can push to the repository can do these.** The platform asks GitHub each time.
 - One that the webhook misses is found within 5 minutes, in GitHub's record of what it sent.
-- A job runs again in the same run, with the same source. What succeeded isn't run again. Once that source has been deleted, it can't be, and only the function's log says so.
+- A job runs again in the same run, with the same source. What succeeded isn't run again. Its source is kept for 30 days. After that it can't be, and only the function's log says so.
 
 ### The pages
 
 The platform's address, opened in a browser, shows what GitHub can't: every run, the queue, what is in use, how a run's jobs depend on each other, and logs as they are printed. Signing in works on the real GitHub. **What a run looks like while it goes has been tested only against Moto.**
 
-This says who may look, by their names on GitHub:
+This says who may use them, by their names on GitHub:
 
 ```bash
-cargo run -p infrastructure -- web --account <account> --person <name>
+cargo run -p infrastructure -- web --account <account> --operator <name> --person <name>
 ```
+
+| Option | They may |
+|---|---|
+| `--person` | Look, at everything |
+| `--operator` | Also start pipelines, cancel, run again, pause and resume. **What they start runs on machines that you pay for** |
 
 The first time, it asks for two things that GitHub lets only the App's owner do. It prints the address of the page to do them on: set the App's callback URL, which GitHub may call a redirect URI, and generate a client secret. Copy the secret before leaving the page, as GitHub shows all of it only once, and paste it when asked. The command checks it with GitHub before keeping it. It goes straight to AWS Secrets Manager, but stays on your screen until you clear the terminal. Keeping it costs about $0.40 a month.
 
 - **People are kept by GitHub's number for them**, as a name can be given up and taken by someone else.
-- **To add or remove someone, run it again** and name everyone who may look. It takes effect within a minute, also for someone who is signed in.
+- **To add or remove someone, run it again** and name everyone, each with their option. It takes effect within a minute, also for someone who is signed in.
 - **Everyone on the list sees every run and log**, whichever repository it's from. Someone who can't read a private repository on GitHub can read its logs here.
 - Signing in lasts 12 hours. GitHub says only who someone is, and what it gives us for that is not kept.
-- **The pages can only read.** The function behind them can't change a run, or read the App's key.
+- **The function behind the pages can only read.** It can't start a machine, change a run, or read the App's key or any source. It passes what an operator presses to functions that nobody outside can call, and those look again at whether it can be done.
+- **Another site can't press a button for you.** Every form has a code in it that is only good with your own sign-in.
 - They have no scripts. A page about something still going asks for itself again every 5 seconds.
 - Runs from before the pages were added aren't in the list.
+
+### Starting a pipeline by hand
+
+An operator chooses "Start a pipeline", a repository and a branch. The platform asks GitHub for that branch's newest commit, and shows the pipelines there that call [`on_request`](writing-pipelines.md), each with its parameters. If nobody has asked about that `.pipe` before, a machine works them out first, which takes a minute or so.
+
+- It runs the commit that was shown, even if the branch has moved since. The choice is good for a day.
+- The repository's [settings](#what-a-repository-may-do) hold here too, and nothing starts in one that is turned off.
+- Pressing twice with the same parameters starts one run. To start another, choose the branch again.
+- The result is shown on that commit on GitHub, as for a push.
+
+**This has been tested only against Moto and a stand-in for GitHub.**
 
 ### Who can call the webhook
 

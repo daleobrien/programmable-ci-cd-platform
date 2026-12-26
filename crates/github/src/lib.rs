@@ -347,6 +347,16 @@ impl Token {
         Ok(all.into_iter().map(branch).collect())
     }
 
+    /// The one that the repository's owner has made its main one.
+    pub fn default_branch(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Itself {
+            default_branch: String,
+        }
+        let itself: Itself = read(self.server.get(&self.path, &self.token)?)?;
+        Ok(itself.default_branch)
+    }
+
     /// Those that are open.
     pub fn pull_requests(&self) -> Result<Vec<PullRequest>> {
         let path = format!("{}/pulls?state=open", self.path);

@@ -39,7 +39,6 @@ pub const BUDGET_REGION: &str = "us-east-1";
 const DAYS_LOGS_ARE_KEPT: u32 = 30;
 const DAYS_PIPELINES_ARE_KEPT: u64 = 90;
 /// A run needs its source only until its last job starts.
-const DAYS_SOURCES_ARE_KEPT: u64 = 30;
 const DAYS_CACHES_ARE_KEPT: u64 = 14;
 /// Longer than a job can run. The next attempt reads it soon after that.
 const DAYS_CHECKPOINTS_ARE_KEPT: u64 = 7;

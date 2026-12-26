@@ -27,6 +27,10 @@ pub struct SignIn {
     /// What we sign our own cookies with.
     pub signs_with: String,
     pub people: Vec<Person>,
+    /// The numbers of those who may also change things. Nobody, if it was
+    /// written before there was anything to press.
+    #[serde(default)]
+    pub operators: Vec<u64>,
 }
 
 impl SignIn {
@@ -126,6 +130,7 @@ mod tests {
             client_secret: "hidden".into(),
             signs_with: "hidden".into(),
             people: Vec::new(),
+            operators: Vec::new(),
         };
         let to = sign_in.address(WEB, "a&b=c", "https://here/signed-in");
         assert_eq!(

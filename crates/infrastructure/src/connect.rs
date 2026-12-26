@@ -67,10 +67,18 @@ pub struct RepositoryOptions {
 
 #[derive(Args)]
 pub struct WebOptions {
-    /// Someone who may look, by their name on GitHub. Give everyone, each with
-    /// an option of their own. Anyone else is taken off
-    #[arg(long = "person", required = true, value_name = "NAME")]
+    /// Someone who may only look, by their name on GitHub. Give everyone, each
+    /// with an option of their own. Anyone else is taken off
+    #[arg(long = "person", value_name = "NAME")]
     people: Vec<String>,
+    /// Someone who may also start pipelines, cancel and pause. What they start
+    /// costs you money
+    #[arg(
+        long = "operator",
+        value_name = "NAME",
+        required_unless_present = "people"
+    )]
+    operators: Vec<String>,
     /// Ask for the App's client secret again
     #[arg(long)]
     new_secret: bool,
@@ -95,11 +103,16 @@ pub fn web(place: &Place, options: &WebOptions) -> Result<()> {
     let kept = kept.ok_or("there is no App yet; run pipe-aws github first")?;
     let api = &options.github_api;
     // First, so that a wrong name is found before anyone is asked for more.
-    let people = options.people.iter();
-    let people = people.map(|name| {
-        github::person(api, name).map_err(|why| format!("{name}: {}", String::from(why)))
-    });
-    let people = people.collect::<Result<Vec<_>>>()?;
+    let find = |names: &[String]| {
+        let names = names.iter().map(|name| {
+            github::person(api, name).map_err(|why| format!("{name}: {}", String::from(why)))
+        });
+        names.collect::<Result<Vec<_>>>()
+    };
+    let (looks, operates) = (find(&options.people)?, find(&options.operators)?);
+    let operators: Vec<u64> = operates.iter().map(|person| person.id).collect();
+    let mut people = operates.clone();
+    people.extend(looks.into_iter().filter(|p| !operators.contains(&p.id)));
     let client_id = App::new(api, kept.app, &kept.key)?.client_id()?;
     let before: Option<SignIn> = read(region, &secret)?;
     // Another App has another secret, and one can be deleted on GitHub.
@@ -108,7 +121,11 @@ pub fn web(place: &Place, options: &WebOptions) -> Result<()> {
         |sign_in: &SignIn| -> Result<bool> { Ok(sign_in.is_right(&options.github_web, &back)?) };
     let sign_in = match before {
         Some(before) if before.client_id == client_id && !options.new_secret && right(&before)? => {
-            SignIn { people, ..before }
+            SignIn {
+                people,
+                operators,
+                ..before
+            }
         }
         _ => {
             say_where(options, &kept, &client_id, &back)?;
@@ -117,6 +134,7 @@ pub fn web(place: &Place, options: &WebOptions) -> Result<()> {
                 client_id,
                 signs_with: unguessable()?,
                 people,
+                operators,
             };
             let mut lines = std::io::stdin().lines();
             loop {
@@ -139,6 +157,11 @@ pub fn web(place: &Place, options: &WebOptions) -> Result<()> {
     put(region, &secret, &text)?;
     let names: Vec<&str> = sign_in.people.iter().map(|p| p.login.as_str()).collect();
     println!("{} can sign in at {url}/ within a minute", names.join(", "));
+    let names: Vec<&str> = operates.iter().map(|p| p.login.as_str()).collect();
+    match names.is_empty() {
+        true => println!("none of them can press anything; --operator is for that"),
+        false => println!("{} can also start, cancel and pause", names.join(", ")),
+    }
     Ok(())
 }
 

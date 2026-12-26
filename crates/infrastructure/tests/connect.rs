@@ -411,6 +411,18 @@ fn only_those_named_can_look_at_the_pages() {
     assert_eq!(second["client_secret"], first["client_secret"]);
     assert_eq!(second["signs_with"], first["signs_with"]);
 
+    // Looking is all that they may do, unless it's said that they may more.
+    assert_eq!(second["operators"], serde_json::json!([]));
+    assert!(said.contains("none of them can press anything"), "{said}");
+    let both = ["--person", "bob", "--person", "ann", "--operator", "ann"];
+    let (good, said) = world.web(&both, "");
+    assert!(good && said.contains("ann can also start"), "{said}");
+    let third = web();
+    assert_eq!(third["operators"], serde_json::json!([5]));
+    assert_eq!(third["people"].as_array().unwrap().len(), 2);
+    let (good, _) = world.web(&[], "");
+    assert!(!good);
+
     // One that has been deleted on GitHub is asked for again.
     let mut deleted = second;
     deleted["client_secret"] = "b".repeat(40).into();

@@ -13,8 +13,9 @@ use links::Refused;
 use pipeline_ir::{Id, Pipeline, Source, Trigger};
 use serde::{Deserialize, Serialize};
 
+use crate::by_hand;
 use crate::evaluate::{self, Answer, evaluate};
-use crate::github::{Fetched, Hub, blocking, project};
+use crate::github::{Hub, blocking, project};
 use crate::show::{self, Board, Shown, as_it_is};
 use crate::store::{Happened, Origin, group_key, now};
 use crate::{Limits, Platform, Priority, Repository, Result, Run, RunStatus, check, hash};
@@ -133,6 +134,7 @@ pub(crate) async fn look(platform: &Platform, hub: &Hub, repository: &Named) -> 
             show::run(platform, hub, repository, &run, &jobs).await?;
         }
     }
+    by_hand::go_on(platform, hub, repository).await?;
     let settings = platform.repository(repository.id).await?;
     // What arrives meanwhile is found when that's over, the newest only.
     if !settings.enabled || platform.is_paused().await? {
@@ -210,7 +212,7 @@ pub(crate) async fn look(platform: &Platform, hub: &Hub, repository: &Named) -> 
 }
 
 /// Nothing, if GitHub can't say for now: the next look asks again.
-fn now_or_later<T>(asked: ::github::Result<T>) -> Result<Option<T>> {
+pub(crate) fn now_or_later<T>(asked: ::github::Result<T>) -> Result<Option<T>> {
     match asked {
         Ok(answer) => Ok(Some(answer)),
         Err(Refused::ForNow(why)) => {
@@ -335,7 +337,7 @@ impl New<'_> {
             pull_request: target.pull_request,
         };
         let project = project(repository);
-        let pipelines = match evaluate(platform, origin, &project, commit, pipe).await? {
+        let pipelines = match evaluate(platform, origin.clone(), &project, commit, pipe).await? {
             Answer::Waiting(run) => {
                 seen.evaluation = Some(run);
                 return Ok(Got::Waiting);
@@ -351,7 +353,31 @@ impl New<'_> {
         };
         let mut wrong = Vec::new();
         for pipeline in pipelines.iter().filter(|p| target.starts(p)) {
-            let refused = self.submit(target, commit, &fetched, pipeline).await?;
+            let number = repository.id.to_string();
+            let wanted = Wanted {
+                run: hash(&[
+                    "github",
+                    &number,
+                    commit,
+                    &target.name,
+                    &pipeline.name.to_string(),
+                ])[..32]
+                    .into(),
+                commit,
+                source: &fetched.source,
+                branch: &target.branch,
+                // Nobody is there to give any.
+                parameters: &BTreeMap::new(),
+                by: "github".into(),
+                origin: Origin {
+                    event: match target.pull_request {
+                        Some(_) => Happened::PullRequest,
+                        None => Happened::Push,
+                    },
+                    ..origin.clone()
+                },
+            };
+            let refused = submit(platform, repository, self.settings, wanted, pipeline).await?;
             if refused.is_empty() {
                 seen.started.push(pipeline.name.to_string());
             }
@@ -366,112 +392,120 @@ impl New<'_> {
             false => Ok(Got::Trouble(wrong.join("\n"))),
         }
     }
+}
 
-    /// Starts a pipeline, or gives every reason that it can't be.
-    async fn submit(
-        &self,
-        target: &Target,
-        commit: &str,
-        fetched: &Fetched,
-        pipeline: &Pipeline,
-    ) -> Result<Vec<String>> {
-        let most = self.settings;
-        let left_out = |id: &Id| {
-            let name = format!("{}.{id}", pipeline.name);
-            most.leave_out.contains(&name)
-        };
-        let mut kept = pipeline.clone();
-        kept.jobs.retain(|id, _| !left_out(id));
-        if kept.jobs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ours = &self.platform.settings.limits;
-        let limits = Limits {
-            cpus: ours.cpus.min(most.cpus),
-            job_hours: ours.job_hours.min(most.job_hours),
-            ..ours.clone()
-        };
-        let mut wrong: Vec<String> = check(&kept, &limits)
-            .iter()
-            .map(|problem| problem.to_string())
-            .collect();
-        for (id, source) in &pipeline.sources {
-            if matches!(source, Source::Triggering { keep_git: true }) {
-                wrong.push(format!(
-                    "sources.{id}: asks for .git, which isn't in what GitHub gives"
-                ));
-            }
-        }
-        // Nobody is there to give any.
-        let parameters = match pipeline.values(&BTreeMap::new()) {
-            Ok(values) => values,
-            Err(why) => {
-                wrong.extend(why.lines().map(String::from));
-                BTreeMap::new()
-            }
-        };
-        if !wrong.is_empty() {
-            return Ok(wrong);
-        }
+/// What to start a pipeline for.
+pub(crate) struct Wanted<'a> {
+    pub run: String,
+    pub commit: &'a str,
+    /// The archive of its source.
+    pub source: &'a str,
+    pub branch: &'a str,
+    pub parameters: &'a BTreeMap<String, String>,
+    pub by: String,
+    pub origin: Origin,
+}
 
-        let project = project(self.repository);
-        // No branch has a space in its name, so this can't be one's.
-        let apart = match target.pull_request {
-            Some(number) => format!("pull request {number}"),
-            None => target.branch.clone(),
-        };
-        let group = pipeline.concurrency.as_ref();
-        let digest = pipeline_ir::digest(pipeline);
-        let repository = self.repository.id.to_string();
-        let name = pipeline.name.to_string();
-        let run = Run {
-            id: hash(&["github", &repository, commit, &target.name, &name])[..32].into(),
-            status: RunStatus::Active,
-            pipeline: name,
-            request: hash(&[&digest, commit, &fetched.source]),
-            digest,
-            commit: commit.into(),
-            branch: target.branch.clone(),
-            project: project.clone(),
-            uncommitted: false,
-            use_caches: true,
-            priority: Priority::Normal,
-            source: fetched.source.clone(),
-            parameters,
-            submitted_by: "github".into(),
-            created: now(),
-            group: group.map(|c| group_key(&project, c, &apart)),
-            cancelled_by: None,
-            ended: None,
-            origin: Some(Origin {
-                repository: self.repository.id,
-                head: target.head.clone(),
-                event: match target.pull_request {
-                    Some(_) => Happened::PullRequest,
-                    None => Happened::Push,
-                },
-                pull_request: target.pull_request,
-            }),
-            left_out: pipeline
-                .jobs
-                .keys()
-                .filter(|id| left_out(id))
-                .cloned()
-                .collect(),
-        };
-        // To be shown, even if this gets no further than starting it. What is
-        // there already, from an earlier try, says what has been.
-        let id = self.repository.id;
-        let note = show::commit_note(&target.head, &run.id);
-        if self.platform.notes::<Shows>(id, &note).await?.is_empty() {
-            self.platform.note(id, &note, &Shows::new()).await?;
-        }
-        let open = format!("OPEN#{}", run.id);
-        self.platform.note(id, &open, &true).await?;
-        self.platform.begin(&run, pipeline).await?;
-        println!("{project} {commit}: {} is run {}", run.pipeline, run.id);
-        Ok(Vec::new())
+/// Starts a pipeline, or gives every reason that it can't be.
+pub(crate) async fn submit(
+    platform: &Platform,
+    repository: &Named,
+    most: &Repository,
+    wanted: Wanted<'_>,
+    pipeline: &Pipeline,
+) -> Result<Vec<String>> {
+    let left_out = |id: &Id| {
+        let name = format!("{}.{id}", pipeline.name);
+        most.leave_out.contains(&name)
+    };
+    let mut kept = pipeline.clone();
+    kept.jobs.retain(|id, _| !left_out(id));
+    if kept.jobs.is_empty() {
+        return Ok(Vec::new());
     }
+    let ours = &platform.settings.limits;
+    let limits = Limits {
+        cpus: ours.cpus.min(most.cpus),
+        job_hours: ours.job_hours.min(most.job_hours),
+        ..ours.clone()
+    };
+    let mut wrong: Vec<String> = check(&kept, &limits)
+        .iter()
+        .map(|problem| problem.to_string())
+        .collect();
+    for (id, source) in &pipeline.sources {
+        if matches!(source, Source::Triggering { keep_git: true }) {
+            wrong.push(format!(
+                "sources.{id}: asks for .git, which isn't in what GitHub gives"
+            ));
+        }
+    }
+    let parameters = match pipeline.values(wanted.parameters) {
+        Ok(values) => values,
+        Err(why) => {
+            wrong.extend(why.lines().map(String::from));
+            BTreeMap::new()
+        }
+    };
+    if !wrong.is_empty() {
+        return Ok(wrong);
+    }
+
+    let project = project(repository);
+    // No branch has a space in its name, so this can't be one's.
+    let apart = match wanted.origin.pull_request {
+        Some(number) => format!("pull request {number}"),
+        None => wanted.branch.to_string(),
+    };
+    let group = pipeline.concurrency.as_ref();
+    let digest = pipeline_ir::digest(pipeline);
+    let run = Run {
+        id: wanted.run,
+        status: RunStatus::Active,
+        pipeline: pipeline.name.to_string(),
+        request: hash(&[
+            &digest,
+            wanted.commit,
+            wanted.source,
+            &serde_json::to_string(&parameters)?,
+        ]),
+        digest,
+        commit: wanted.commit.into(),
+        branch: wanted.branch.into(),
+        project: project.clone(),
+        uncommitted: false,
+        use_caches: true,
+        priority: Priority::Normal,
+        source: wanted.source.into(),
+        parameters,
+        submitted_by: wanted.by,
+        created: now(),
+        group: group.map(|c| group_key(&project, c, &apart)),
+        cancelled_by: None,
+        ended: None,
+        origin: Some(wanted.origin.clone()),
+        left_out: pipeline
+            .jobs
+            .keys()
+            .filter(|id| left_out(id))
+            .cloned()
+            .collect(),
+    };
+    // To be shown, even if this gets no further than starting it. What is
+    // there already, from an earlier try, says what has been.
+    let id = repository.id;
+    let note = show::commit_note(&wanted.origin.head, &run.id);
+    if platform.notes::<Shows>(id, &note).await?.is_empty() {
+        platform.note(id, &note, &Shows::new()).await?;
+    }
+    let open = format!("OPEN#{}", run.id);
+    platform.note(id, &open, &true).await?;
+    platform.begin(&run, pipeline).await?;
+    println!(
+        "{project} {}: {} is run {}, for {}",
+        run.commit, run.pipeline, run.id, run.submitted_by
+    );
+    Ok(Vec::new())
 }
 
 type Shows = BTreeMap<String, Shown>;

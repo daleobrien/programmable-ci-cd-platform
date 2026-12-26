@@ -100,6 +100,8 @@ pub enum Priority {
 pub enum Happened {
     Push,
     PullRequest,
+    /// Someone chose it on our pages.
+    Manual,
     /// Nothing yet: this run works out which pipelines there are.
     Evaluate,
 }
@@ -174,7 +176,7 @@ fn event(origin: Option<&Origin>) -> &'static str {
     match origin.map(|o| o.event) {
         Some(Happened::Push) => "push",
         Some(Happened::PullRequest) => "pull_request",
-        Some(Happened::Evaluate) | None => "manual",
+        Some(Happened::Manual | Happened::Evaluate) | None => "manual",
     }
 }
 

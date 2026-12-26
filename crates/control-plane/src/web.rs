@@ -1,14 +1,16 @@
-//! The pages that people look at. They only read, and so does the role that
-//! this runs with.
+//! The pages that people look at, and the buttons on them. This can only read.
+//! What someone presses is passed on, through a queue, to the functions that
+//! do such things, which nobody outside can call.
 //!
 //! Anyone on the internet can call this. Someone signs in with GitHub, which
 //! says who they are, and gets a cookie that we have signed. Who may is a list
 //! of GitHub's numbers for people, looked at for every page, so taking someone
-//! off it works within a minute.
+//! off it works within a minute. Those who may press anything are named apart.
 
 mod cookies;
 mod html;
 mod pages;
+mod presses;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -26,6 +28,8 @@ use html::Html;
 /// How long the secret is used before it's read again.
 const REMEMBERED: Duration = Duration::from_secs(60);
 
+const LOOK_ONLY: &str = "You can look, but not change anything.";
+
 /// Nothing from anywhere else, and no scripts at all.
 const POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
                       frame-ancestors 'none'; base-uri 'none'";
@@ -42,6 +46,16 @@ struct Request {
     path_parameters: BTreeMap<String, String>,
     #[serde(default)]
     query_string_parameters: BTreeMap<String, String>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    is_base64_encoded: bool,
+}
+
+/// Who is looking. The token goes in their forms, if they may press anything.
+pub struct Viewer<'a> {
+    pub person: &'a Person,
+    pub token: Option<String>,
 }
 
 impl Request {
@@ -102,13 +116,39 @@ async fn answer(platform: &Platform, request: &Request) -> Result<Answer> {
         let why = "This is for the people who run this platform.";
         return Ok(Answer::Page(401, pages::notice("Sign in", why, Some(&to))));
     };
+    let operates = door.operators.contains(&person.id);
+    if request.route_key.starts_with("POST ") {
+        return match operates {
+            true => presses::act(platform, &door, person, request).await,
+            false => Ok(Answer::Page(
+                403,
+                pages::notice("Not allowed", LOOK_ONLY, None),
+            )),
+        };
+    }
+    let token = cookies::token(&request.cookies, &door.signs_with);
+    let person = &Viewer {
+        person,
+        token: token.filter(|_| operates),
+    };
+    let asked = request.given("asked").is_some();
     let page = match request.route_key.as_str() {
-        "GET /" => pages::home(platform, person, request.given("after")).await?,
-        "GET /view/{run}" => pages::run(platform, person, request.part("run")).await?,
+        "GET /" => pages::home(platform, person, request.given("after"), asked).await?,
+        "GET /start" if operates => Some(pages::start(platform, person).await?),
+        "GET /start/{repository}/{offer}" if operates => {
+            match pages::offer(platform, person, request).await? {
+                Some(pages::Offered::Page(page)) => Some(page),
+                Some(pages::Offered::Run(run)) => {
+                    return Ok(Answer::To(format!("/view/{run}"), Vec::new()));
+                }
+                None => None,
+            }
+        }
+        "GET /view/{run}" => pages::run(platform, person, request.part("run"), asked).await?,
         "GET /view/{run}/{job}" => match Id::try_from(request.part("job").to_string()) {
             Ok(job) => {
                 let before = request.given("before");
-                pages::job(platform, person, request.part("run"), &job, before).await?
+                pages::job(platform, person, request.part("run"), &job, before, asked).await?
             }
             Err(_) => None,
         },

@@ -61,6 +61,30 @@ fn content(kind: &Kind, value: &str, until: u64, secret: &str) -> String {
     )
 }
 
+/// What a form of ours has in it, so that another site can't send one for
+/// whoever is signed in. It is only good with their cookie.
+pub fn token(cookies: &[String], secret: &str) -> Option<String> {
+    let tag = hmac::sign(&key(secret), for_forms(cookies)?.as_bytes());
+    Some(URL_SAFE_NO_PAD.encode(tag))
+}
+
+pub fn is_token(token: &str, cookies: &[String], secret: &str) -> bool {
+    let (Some(text), Ok(tag)) = (for_forms(cookies), URL_SAFE_NO_PAD.decode(token)) else {
+        return false;
+    };
+    hmac::verify(&key(secret), text.as_bytes(), &tag).is_ok()
+}
+
+fn for_forms(cookies: &[String]) -> Option<String> {
+    Some(format!("form {}", found(cookies, SIGNED_IN)?))
+}
+
+fn found<'a>(cookies: &'a [String], kind: &Kind) -> Option<&'a str> {
+    let mut ours = cookies.iter().filter_map(|cookie| cookie.split_once('='));
+    ours.find(|(name, _)| *name == kind.name)
+        .map(|(_, content)| content)
+}
+
 /// Has the browser drop one.
 pub fn none(kind: &Kind) -> String {
     set(kind, "", 0)
@@ -73,9 +97,7 @@ fn set(kind: &Kind, content: &str, seconds: u64) -> String {
 
 /// What is in one, if we signed it and it isn't too old.
 pub fn read(cookies: &[String], kind: &Kind, secret: &str) -> Option<String> {
-    let mut ours = cookies.iter().filter_map(|cookie| cookie.split_once('='));
-    let (_, content) = ours.find(|(name, _)| *name == kind.name)?;
-    let mut parts = content.split('.');
+    let mut parts = found(cookies, kind)?.split('.');
     let (value, until, tag) = (parts.next()?, parts.next()?, parts.next()?);
     let decoded = |part: &str| URL_SAFE_NO_PAD.decode(part).ok();
     let value = String::from_utf8(decoded(value)?).ok()?;
@@ -120,6 +142,19 @@ mod tests {
         let unsigned = content(SIGNED_IN, "5", now() + 60, "");
         let unsigned = format!("{}={unsigned}", SIGNED_IN.name);
         assert_eq!(read(&sent(&unsigned), SIGNED_IN, ""), None);
+    }
+
+    #[test]
+    fn a_form_is_good_only_with_its_cookie() {
+        let [ann, bob] = ["5", "6"].map(|id| sent(&made(SIGNED_IN, id, "key").unwrap()));
+        let token = token(&ann, "key").unwrap();
+        assert!(is_token(&token, &ann, "key"));
+        assert!(!is_token(&token, &bob, "key"));
+        assert!(!is_token(&token, &[], "key"));
+        assert!(!is_token(&token, &ann, "another"));
+        assert!(!is_token("", &ann, "key"));
+        // Nor is a cookie's own tag one.
+        assert!(!is_token(ann[1].rsplit('.').next().unwrap(), &ann, "key"));
     }
 
     #[test]

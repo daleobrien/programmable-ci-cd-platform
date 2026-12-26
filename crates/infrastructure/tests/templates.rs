@@ -191,7 +191,7 @@ fn what_anyone_can_call_can_only_pass_a_message_on() {
 }
 
 #[test]
-fn the_pages_can_only_read() {
+fn the_pages_can_only_read_and_ask() {
     let control = control(&LIMITS);
     let role = &control["Resources"]["WebRole"]["Properties"]["Policies"][0];
     let may: BTreeSet<&str> = statements(role).iter().flat_map(actions).collect();
@@ -202,10 +202,13 @@ fn the_pages_can_only_read() {
         "logs:PutLogEvents",
         "s3:GetObject",
         "secretsmanager:GetSecretValue",
+        "sqs:SendMessage",
     ];
     assert_eq!(may, expect.into());
     let text = role.to_string();
     assert!(text.contains("web-sign-in") && !text.contains("github-"));
+    // Nor can it start a machine, or read anyone's source.
+    assert!(!text.contains("ec2") && !text.contains("sources"));
     for statement in statements(role) {
         // Its own log is the only one it writes to.
         if actions(statement).any(|a| a == "logs:PutLogEvents") {
@@ -215,7 +218,7 @@ fn the_pages_can_only_read() {
         if whole {
             let keys = &statement["Condition"]["ForAllValues:StringLike"];
             let keys = keys["dynamodb:LeadingKeys"].to_string();
-            assert!(!keys.contains("REPO"), "{keys}");
+            assert!(keys.contains("RUN#*") && !keys.contains("\"*\""), "{keys}");
         }
     }
 }
@@ -243,8 +246,10 @@ fn only_machines_github_and_pages_are_unsigned() {
         let (kind, function) = match key {
             "POST /github" => ("NONE", "HttpToHook"),
             key if key.contains(" /worker/") => ("NONE", "HttpToWorker"),
-            "GET /" | "GET /sign-in" | "GET /signed-in" | "POST /sign-out" => ("NONE", "HttpToWeb"),
-            key if key.starts_with("GET /view/") => ("NONE", "HttpToWeb"),
+            "GET /" | "POST /" | "GET /sign-in" | "GET /signed-in" | "POST /sign-out" => {
+                ("NONE", "HttpToWeb")
+            }
+            key if key.contains(" /view/") || key.contains(" /start") => ("NONE", "HttpToWeb"),
             _ => ("AWS_IAM", "HttpToApi"),
         };
         assert_eq!(route["AuthorizationType"], kind, "{name}");

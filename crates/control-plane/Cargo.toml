@@ -26,6 +26,7 @@ lambda_runtime = "1"
 pipeline-api = { path = "../pipeline-api" }
 pipeline-ir = { path = "../pipeline-ir" }
 ring = "0.17"
+form_urlencoded = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"

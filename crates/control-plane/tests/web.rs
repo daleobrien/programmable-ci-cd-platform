@@ -69,8 +69,6 @@ impl Pages {
     fn fresh(&self) -> Platform {
         let mut settings = self.all.aws.settings.clone();
         settings.machines = None;
-        settings.queue = String::new();
-        settings.looks = String::new();
         settings.web = Some(Web {
             secret: self.secret.clone(),
             url: URL.into(),
@@ -81,9 +79,14 @@ impl Pages {
     }
 
     async fn allow(&mut self, people: Value) {
+        self.allow_to_press(people, json!([])).await;
+    }
+
+    async fn allow_to_press(&mut self, people: Value, operators: Value) {
         let secret = json!({
             "client_id": fake::CLIENT, "client_secret": fake::CLIENT_SECRET,
             "signs_with": "only we know this", "people": people,
+            "operators": operators,
         });
         let secrets = aws_sdk_secretsmanager::Client::new(&self.all.aws.config);
         let put = secrets.put_secret_value().secret_id(&self.secret);
@@ -91,8 +94,12 @@ impl Pages {
         self.function = self.fresh();
     }
 
-    /// As API Gateway would pass it on.
     async fn ask(&self, route: &str, path: &str, cookies: &[String]) -> Got {
+        self.send(route, path, cookies, "").await
+    }
+
+    /// As API Gateway would pass it on.
+    async fn send(&self, route: &str, path: &str, cookies: &[String], form: &str) -> Got {
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let decoded = |text: &str| text.replace("%2F", "/").replace("%3A", ":");
         let query: serde_json::Map<String, Value> = query
@@ -101,12 +108,19 @@ impl Pages {
             .map(|(name, value)| (name.into(), decoded(value).into()))
             .collect();
         let mut parts = path.split('/').skip(2);
+        let (first, second) = (parts.next(), parts.next().unwrap_or(""));
+        use base64::Engine;
+        let form = base64::engine::general_purpose::STANDARD.encode(form);
         let event = json!({
             "routeKey": route,
             "rawPath": path,
             "cookies": cookies,
             "queryStringParameters": query,
-            "pathParameters": { "run": parts.next(), "job": parts.next().unwrap_or("") },
+            "pathParameters": {
+                "run": first, "job": second, "repository": first, "offer": second,
+            },
+            "body": form,
+            "isBase64Encoded": true,
         });
         let mut event = event;
         if event["pathParameters"]["run"].is_null() {
@@ -150,11 +164,48 @@ impl Pages {
 
     async fn view(&self, path: &str, cookies: &[String]) -> Got {
         let route = match path.split('?').next().unwrap().matches('/').count() {
+            _ if path == "/start" => "GET /start",
+            _ if path.starts_with("/start/") => "GET /start/{repository}/{offer}",
             1 => "GET /",
             2 => "GET /view/{run}",
             _ => "GET /view/{run}/{job}",
         };
         self.ask(route, path, cookies).await
+    }
+}
+
+impl Pages {
+    /// Presses a button that a page has, with whatever else its form has.
+    async fn press(&self, path: &str, button: &str, more: &str, cookies: &[String]) -> Got {
+        let page = self.view(path, cookies).await.body;
+        let end = page
+            .find(button)
+            .unwrap_or_else(|| panic!("{button}: {page}"));
+        let form = &page[page[..end].rfind("<form").unwrap()..];
+        let form = &form[..form.find("</form>").unwrap()];
+        let value = |before: &str| {
+            let after = form.split(before).nth(1)?;
+            Some(after.split('"').next().unwrap().to_string())
+        };
+        let to = value("action=\"").unwrap();
+        let mut sent = format!("token={}", value("name=\"token\" value=\"").unwrap());
+        for name in ["repository", "pipeline"] {
+            if let Some(value) = value(&format!("name=\"{name}\" value=\"")) {
+                sent += &format!("&{name}={value}");
+            }
+        }
+        if let Some(what) = value("name=\"do\" value=\"") {
+            sent += &format!("&do={what}");
+        }
+        let route = match to.matches('/').count() {
+            _ if to == "/start" => "POST /start",
+            _ if to.starts_with("/start/") => "POST /start/{repository}/{offer}",
+            1 => "POST /",
+            2 => "POST /view/{run}",
+            _ => "POST /view/{run}/{job}",
+        };
+        self.send(route, &to, cookies, &format!("{sent}{more}"))
+            .await
     }
 }
 
@@ -394,4 +445,285 @@ async fn every_run_is_listed_the_newest_first() {
     let older = pages.view(&format!("/?after={next}"), &ann).await;
     assert_eq!(older.body.matches("<tr><td>").count(), 23);
     assert_eq!(pages.view("/?after=nonsense", &ann).await.status, 404);
+}
+
+/// Ann may press things, and Bob may only look.
+async fn pressed() -> (Pages, Vec<String>, Vec<String>) {
+    let mut pages = pages().await;
+    let bob = ("bob".into(), 7, "admin".into());
+    pages.all.github.state().people.push(bob);
+    let people = json!([{ "id": 5, "login": "ann" }, { "id": 7, "login": "bob" }]);
+    pages.allow_to_press(people, json!([5])).await;
+    let ann = pages.ann().await;
+    let bob = sent(&pages.sign_in("bob", "").await.cookies);
+    (pages, ann, bob)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn only_an_operator_can_press_anything() {
+    let (pages, ann, bob) = pressed().await;
+    let all = &pages.all;
+    all.look().await;
+    all.push("main", &all.commit("1", &[ci()]));
+    all.look().await;
+    let run = all.runs().await[0]["run"].as_str().unwrap().to_string();
+    let (of_run, of_job) = (format!("/view/{run}"), format!("/view/{run}/build"));
+
+    // Bob sees everything but the buttons, and can't make up for that.
+    for path in ["/", &of_run, &of_job] {
+        let page = pages.view(path, &bob).await;
+        assert_eq!(page.status, 200);
+        assert!(!page.body.contains("name=\"token\""), "{}", page.body);
+        assert!(!page.body.contains("/start"));
+    }
+    assert_eq!(pages.view("/start", &bob).await.status, 404);
+    let page = pages.view(&of_run, &ann).await.body;
+    let token = page.split("name=\"token\" value=\"").nth(1).unwrap();
+    let token = token.split('"').next().unwrap();
+    let posts = [
+        ("POST /", "/", "do=pause"),
+        ("POST /view/{run}", of_run.as_str(), "do=cancel"),
+        ("POST /view/{run}/{job}", &of_job, "do=cancel"),
+        ("POST /start", "/start", "repository=1&branch="),
+        (
+            "POST /start/{repository}/{offer}",
+            "/start/1/a",
+            "pipeline=ci",
+        ),
+    ];
+    for (route, path, form) in posts {
+        let theirs = format!("{form}&token={token}");
+        for (cookies, form, status) in [
+            (&[][..], theirs.as_str(), 401),
+            (&bob, &theirs, 403),
+            // As another site would send it: her cookie, and no token of hers.
+            (&ann, form, 403),
+            (&ann, &format!("{form}&token=AAAA"), 403),
+        ] {
+            let got = pages.send(route, path, cookies, form).await;
+            assert_eq!(got.status, status, "{route} {form}");
+        }
+    }
+    all.settle().await;
+    assert_eq!(all.run(&run).await["cancelled_by"], Value::Null);
+    let odd = format!("do=delete&token={token}");
+    assert_eq!(pages.send("POST /", "/", &ann, &odd).await.status, 400);
+
+    // It is hers to press.
+    let got = pages.press("/", "Pause", "", &ann).await;
+    assert_eq!((got.status, got.to.as_str()), (303, "/?asked=1"));
+    all.settle().await;
+    let home = pages.view("/?asked=1", &ann).await.body;
+    assert!(
+        home.contains("Paused.") && home.contains("Resume"),
+        "{home}"
+    );
+    assert!(home.contains("content=\"2; url=/\""), "{home}");
+    pages.press("/", "Resume", "", &ann).await;
+    all.settle().await;
+    assert!(!pages.view("/", &ann).await.body.contains("Paused."));
+
+    // Taken off the list of those who may, while signed in.
+    let mut pages = pages;
+    let people = json!([{ "id": 5, "login": "ann" }]);
+    pages.allow_to_press(people, json!([])).await;
+    let pause = format!("do=pause&token={token}");
+    assert_eq!(pages.send("POST /", "/", &ann, &pause).await.status, 403);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_run_is_cancelled_and_run_again_from_its_page() {
+    let (pages, ann, _) = pressed().await;
+    let all = &pages.all;
+    all.look().await;
+    all.push("main", &all.commit("1", &[ci()]));
+    all.look().await;
+    let run = all.runs().await[0]["run"].as_str().unwrap().to_string();
+    let (of_run, of_job) = (format!("/view/{run}"), format!("/view/{run}/build"));
+
+    all.end(&run, "build", "failed").await;
+    all.settle().await;
+    assert_eq!(all.run(&run).await["status"], "failed");
+    let got = pages.press(&of_job, "Run again", "", &ann).await;
+    assert_eq!(got.to, format!("{of_job}?asked=1"));
+    all.settle().await;
+    let there = all.run(&run).await;
+    assert_eq!(there["status"], "active");
+    assert_eq!(there["jobs"]["build"]["status"], "dispatched");
+    assert_eq!(there["jobs"]["test"]["status"], "pending");
+
+    pages.press(&of_run, "Cancel the run", "", &ann).await;
+    all.settle().await;
+    assert_eq!(all.run(&run).await["cancelled_by"], "ann on GitHub");
+    let page = pages.view(&of_run, &ann).await.body;
+    assert!(page.contains("Cancelled by ann on GitHub"), "{page}");
+    assert!(!page.contains("Cancel the run"), "{page}");
+
+    // Nothing starts again without its source.
+    all.end(&run, "build", "failed").await;
+    all.settle().await;
+    assert_eq!(all.run(&run).await["status"], "cancelled");
+    let list = all.s3().list_objects_v2().bucket(&all.aws.settings.bucket);
+    let list = list.prefix("sources/").send().await.unwrap();
+    for object in list.contents() {
+        let delete = all.s3().delete_object().bucket(&all.aws.settings.bucket);
+        delete.key(object.key().unwrap()).send().await.unwrap();
+    }
+    pages.press(&of_run, "Run again", "", &ann).await;
+    all.settle().await;
+    assert_eq!(all.run(&run).await["status"], "cancelled");
+}
+
+/// One to start by hand, with something to choose.
+fn release() -> Value {
+    let mut made = pipeline(|p| {
+        p.on_request();
+        let to = p.text_parameter("to", "Where to").choices(["test", "live"]);
+        let many = p.integer_parameter("many", "How many").default(2);
+        let job = p.job("send", Machine::linux(Arch::Any).cpus(4));
+        job.timeout(minutes(10));
+        job.run("a", "true").env("TO", &to).env("MANY", &many);
+    });
+    made["name"] = "release".into();
+    made
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_pipeline_is_started_by_hand() {
+    let (pages, ann, bob) = pressed().await;
+    let all = &pages.all;
+    all.push("main", &all.commit("1", &[ci(), release()]));
+    all.push("bare", &all.commit_with("2", &[("which", "2")]));
+    // What is there already starts nothing.
+    all.look().await;
+    assert!(all.runs().await.is_empty());
+
+    let got = pages
+        .press("/start", "See its pipelines", "&branch=", &ann)
+        .await;
+    let offer = got.to.clone();
+    assert!(offer.starts_with("/start/1/"), "{offer}");
+    assert_eq!(pages.view(&offer, &bob).await.status, 404);
+    assert!(
+        pages
+            .view(&offer, &ann)
+            .await
+            .body
+            .contains("Asking GitHub")
+    );
+    all.settle().await;
+    let page = pages.view(&offer, &ann).await.body;
+    for there in [
+        "main <code>1111111",
+        "Where to",
+        "<option>live</option>",
+        "value=\"2\"",
+        "choose one",
+    ] {
+        assert!(page.contains(there), "{there}: {page}");
+    }
+    // `ci` is only for a push.
+    assert!(!page.contains("Start ci"), "{page}");
+
+    // What is wrong is said at once, and nothing starts.
+    for (more, why) in [
+        ("&parameter.to=", "has no default"),
+        ("&parameter.to=moon", "must be one of"),
+        ("&parameter.to=live&parameter.many=x", "whole number"),
+        ("&parameter.to=live&parameter.other=1", "no parameter"),
+    ] {
+        let got = pages.press(&offer, "Start release", more, &ann).await;
+        assert!(
+            got.status == 400 && got.body.contains(why),
+            "{more}: {}",
+            got.body
+        );
+    }
+    all.settle().await;
+    assert!(all.runs().await.is_empty());
+
+    // Another commit since then isn't what she was shown.
+    all.push("main", &all.commit("3", &[]));
+    let more = "&parameter.to=live&parameter.many=";
+    let got = pages.press(&offer, "Start release", more, &ann).await;
+    assert!(pages.view(&got.to, &ann).await.body.contains("Starting"));
+    // Pressed twice, it's one run.
+    let twice = pages.press(&offer, "Start release", more, &ann).await;
+    assert_eq!(got.to, twice.to);
+    all.settle().await;
+    let runs = all.runs().await;
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    assert_eq!(run["commit"], "1".repeat(40));
+    assert_eq!(run["parameters"], json!({ "to": "live", "many": 2 }));
+    assert_eq!(run["submitted_by"], "ann on GitHub");
+    assert_eq!(
+        (&run["event"], &run["branch"]),
+        (&json!("manual"), &json!("main"))
+    );
+    let there = pages.view(&got.to, &ann).await;
+    let id = run["run"].as_str().unwrap();
+    assert_eq!((there.status, there.to), (303, format!("/view/{id}")));
+    let page = pages.view(&format!("/view/{id}"), &ann).await.body;
+    assert!(page.contains("<li>to <code>live</code>"), "{page}");
+    // GitHub shows it too.
+    assert!(
+        all.shows(&"1".repeat(40))
+            .iter()
+            .any(|c| c.contains("release"))
+    );
+
+    // Branches with nothing to start say so.
+    for (branch, why) in [("bare", "no .pipe folder"), ("nope", "no such branch")] {
+        let more = format!("&branch={branch}");
+        let got = pages
+            .press("/start", "See its pipelines", &more, &ann)
+            .await;
+        all.settle().await;
+        let page = pages.view(&got.to, &ann).await.body;
+        assert!(page.contains(why), "{page}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_repositorys_limits_hold_for_what_is_started_by_hand() {
+    let (pages, ann, _) = pressed().await;
+    let all = &pages.all;
+    all.push("main", &all.commit("1", &[release()]));
+    all.look().await;
+    let got = pages
+        .press("/start", "See its pipelines", "&branch=main", &ann)
+        .await;
+    all.settle().await;
+    let offer = got.to;
+    all.allow(json!({ "cpus": 2 })).await;
+    let more = "&parameter.to=live";
+    let got = pages.press(&offer, "Start release", more, &ann).await;
+    all.settle().await;
+    let page = pages.view(&got.to, &ann).await.body;
+    assert!(page.contains("the limit is 2"), "{page}");
+    // Or once it's turned off.
+    all.allow(json!({ "enabled": false })).await;
+    let more = "&parameter.to=test";
+    let got = pages.press(&offer, "Start release", more, &ann).await;
+    all.settle().await;
+    let page = pages.view(&got.to, &ann).await.body;
+    assert!(page.contains("turned off"), "{page}");
+    assert!(
+        !pages
+            .view("/start", &ann)
+            .await
+            .body
+            .contains("someone/thing")
+    );
+    // One that isn't connected can't be chosen at all.
+    let start = pages
+        .view(&offer.replace("/start/1/", "/start/2/"), &ann)
+        .await;
+    assert_eq!(start.status, 404);
+    assert!(all.runs().await.is_empty());
 }

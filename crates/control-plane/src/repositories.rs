@@ -9,11 +9,14 @@
 //! REPO#<id>   COMMIT#<c>#<r>  a run for a commit, and the checks that show it
 //! REPO#<id>   OPEN#<run>      there while those checks have more to say
 //! REPO#<id>   PRESS#<t>#<id>  a button that was pressed, and dealt with
+//! REPO#<id>   OFFER#<id>      what someone can start by hand, in `by_hand.rs`
+//! REPOSITORIES                the names of them all
 //! ```
 //!
 //! Only the function for GitHub writes these, but for the first two, and one
 //! at a time for a repository.
 
+use ::github::Repository as Named;
 use aws_sdk_dynamodb::types::AttributeValue;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -21,7 +24,22 @@ use serde::de::DeserializeOwned;
 use crate::store::{get, text};
 use crate::{Platform, Repository, Result, aws, repository_key};
 
+const ALL: &str = "REPOSITORIES";
+
 impl Platform {
+    /// Notes which there are, for the pages, which can't ask the App.
+    pub(crate) async fn note_repositories(&self, all: &[Named]) -> Result<()> {
+        if self.repositories().await? == all {
+            return Ok(());
+        }
+        self.put_note(ALL.into(), ALL, &all).await
+    }
+
+    pub(crate) async fn repositories(&self) -> Result<Vec<Named>> {
+        let there = self.notes_at(ALL.into(), ALL).await?.pop();
+        Ok(there.map(|(_, all)| all).unwrap_or_default())
+    }
+
     pub(crate) async fn repository(&self, id: u64) -> Result<Repository> {
         let there = self.notes(id, "SETTINGS").await?.pop();
         Ok(there.map(|(_, settings)| settings).unwrap_or_default())
@@ -34,10 +52,18 @@ impl Platform {
         id: u64,
         prefix: &str,
     ) -> Result<Vec<(String, T)>> {
+        self.notes_at(repository_key(id), prefix).await
+    }
+
+    async fn notes_at<T: DeserializeOwned>(
+        &self,
+        key: String,
+        prefix: &str,
+    ) -> Result<Vec<(String, T)>> {
         let query = self.db.query().table_name(&self.settings.table);
         let mut pages = query
             .key_condition_expression("pk = :pk AND begins_with(sk, :prefix)")
-            .expression_attribute_values(":pk", text(repository_key(id)))
+            .expression_attribute_values(":pk", text(key))
             .expression_attribute_values(":prefix", text(prefix))
             .consistent_read(true)
             .into_paginator()
@@ -55,9 +81,13 @@ impl Platform {
     }
 
     pub(crate) async fn note(&self, id: u64, name: &str, note: &impl Serialize) -> Result<()> {
+        self.put_note(repository_key(id), name, note).await
+    }
+
+    async fn put_note(&self, key: String, name: &str, note: &impl Serialize) -> Result<()> {
         let put = self.db.put_item().table_name(&self.settings.table);
         let put = put
-            .item("pk", text(repository_key(id)))
+            .item("pk", text(key))
             .item("sk", text(name))
             .item("note", text(serde_json::to_string(note)?));
         put.send().await.map(drop).map_err(aws)

@@ -1364,7 +1364,7 @@ Each is useful, tested and committed before the next.
 5. **Add the webhook**, to take the wait away. *[Built](docs/aws.md#who-can-call-the-webhook) on 26 December 2026, and works on real GitHub.*
 6. **Use it for eCad's Linux jobs**, beside its workflow until both agree. *Started on 26 December 2026. eCad's [first pull request](https://github.com/daleobrien/eCad/pull/1) and its merge each ran `core-x86`, `core-arm` and `web`, and all passed, with nobody's help. With empty caches the core jobs took 3 to 4 minutes and `web` 7, against 5 to 6 for `web` on GitHub. `routing-cases` was left out: it only reports, and the core tests hold the drawn cases to their known results.*
 7. **Add the web pages**, to read only: runs, a run's graph and jobs, logs, the queue, and what is in use. Sign in with GitHub. The API must first be able to list runs. *[Built](docs/aws.md#the-pages) and deployed on 26 December 2026. Signing in works on the real GitHub; watching a run there is still to be tried.*
-8. **Add buttons to them:** cancel, run again, pause, and start a pipeline by hand with its parameters.
+8. **Add buttons to them:** cancel, run again, pause, and start a pipeline by hand with its parameters. *[Built](docs/aws.md#starting-a-pipeline-by-hand) on 26 December 2026, and tested only against Moto. Only people named as operators may press anything, and nobody is one until named.*
 9. **Add secrets**, so that `ecad-publish-web` can move here. A machine is given only what its job names, and only for a run of the default branch.
 
 **What trying the App showed**
