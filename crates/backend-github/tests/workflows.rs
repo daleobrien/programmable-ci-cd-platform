@@ -109,6 +109,13 @@ fn what_github_cannot_do_is_refused_all_at_once() {
             job(p, "job").extension("github", json!({"id_token": "write"}));
         },
     );
+    assert_refused(
+        &["jobs.job: github's 'older_caches' must be true or false"],
+        |p| {
+            p.on_request();
+            job(p, "job").extension("github", json!({"older_caches": "yes"}));
+        },
+    );
     assert_refused(&["jobs.mac: GitHub runs containers only on Linux"], |p| {
         p.on_request();
         let mac = p.job("mac", Machine::macos(Arch::Any));
@@ -132,6 +139,29 @@ fn only_a_job_that_asks_can_prove_who_it_is() {
     }
     let expect = json!({"contents": "read", "id-token": "write"});
     assert_eq!(permissions(&made["jobs"]["yes"]), expect);
+}
+
+#[test]
+fn only_a_job_that_asks_starts_from_an_older_cache() {
+    let made = workflow(|p| {
+        p.on_request();
+        let kept = || DependencyCache::new().home_path("a").key_file("lock");
+        job(p, "plain").cache("deps", kept());
+        let older = job(p, "older");
+        older.extension("github", json!({"older_caches": true}));
+        older.cache("deps", kept());
+    });
+    let cache = |name: &str| {
+        let steps = made["jobs"][name]["steps"].as_sequence().unwrap();
+        let step = steps.iter().find(|s| s["name"] == "Bring back deps");
+        serde_json::to_value(&step.unwrap()["with"]).unwrap()
+    };
+    assert_eq!(cache("plain")["restore-keys"], json!(null));
+    let (key, start) = (&cache("older")["key"], &cache("older")["restore-keys"]);
+    let (key, start) = (key.as_str().unwrap(), start.as_str().unwrap());
+    // All but the hash, so that no other job's or machine's cache is taken.
+    assert_eq!(key, format!("{start}${{{{ hashFiles('lock') }}}}"));
+    assert!(start.ends_with(".older.deps-${{ runner.os }}-${{ runner.arch }}-"));
 }
 
 #[test]

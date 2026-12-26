@@ -118,6 +118,9 @@ cargo test --locked --workspace -- --ignored --skip installing"#,
 fn build(p: &Pipeline, source: &Source) -> Output {
     let job = p.job("build", Machine::linux(Arch::X86_64));
     job.description("Build the programs that run on AWS, and the one that deploys them");
+    // From nothing it takes over 20 minutes, nearly all of it on dependencies
+    // that a change to Cargo.lock leaves as they were.
+    job.extension("github", json!({ "older_caches": true }));
     rust(&job, source);
     job.run(
         "tools",

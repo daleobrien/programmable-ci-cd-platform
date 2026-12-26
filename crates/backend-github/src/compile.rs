@@ -40,6 +40,10 @@ const SHELL: &str = "bash --noprofile --norc -euo pipefail {0}";
 /// from. It then needs no stored key.
 const ID_TOKEN: &str = "id_token";
 
+/// A job's setting for starting from its last caches when their key files have
+/// changed, rather than from nothing. What is no longer used stays in them.
+const OLDER_CACHES: &str = "older_caches";
+
 const LONGEST_MINUTES: u64 = 6 * 60;
 const LONGEST_KEPT_DAYS: u64 = 90;
 const MOST_INPUTS: usize = 25;
@@ -141,8 +145,10 @@ impl Compiler<'_> {
             for (backend, settings) in &job.extensions {
                 for (key, value) in settings.iter().filter(|_| backend.as_str() == "github") {
                     let why = match (key.as_str(), value.is_boolean()) {
-                        (ID_TOKEN, true) => continue,
-                        (ID_TOKEN, false) => format!("github's '{ID_TOKEN}' must be true or false"),
+                        (ID_TOKEN | OLDER_CACHES, true) => continue,
+                        (ID_TOKEN | OLDER_CACHES, false) => {
+                            format!("github's '{key}' must be true or false")
+                        }
                         _ => format!("github has no setting '{key}' for a job"),
                     };
                     self.refuse(&format!("jobs.{id}"), why);
@@ -327,7 +333,7 @@ impl Compiler<'_> {
             self.warn(Some(id), "the image must have bash, git and tar in it");
             parts.push(("container".into(), image.as_str().into()));
         }
-        if wants_token(job) {
+        if is_set(job, ID_TOKEN) {
             // These replace the workflow's, so what it has is said again.
             let permissions = [("contents", "read".into()), ("id-token", "write".into())];
             parts.push(("permissions".into(), map(permissions)));
@@ -627,21 +633,22 @@ COPYFILE_DISABLE=1 tar -C \"$(dirname -- \"$FROM\")\" -czf \"$RUNNER_TEMP/$PACKE
             .iter()
             .map(|f| format!("'{}'", f.as_str().replace('\'', "''")))
             .collect();
-        let key = format!(
-            "{}.{job}.{name}-{}-{}-{}",
+        let any = format!(
+            "{}.{job}.{name}-{}-{}-",
             self.pipeline.name,
             wrap("runner.os"),
             wrap("runner.arch"),
-            wrap(&format!("hashFiles({})", files.join(", ")))
         );
-        uses(
-            &format!("Bring back {name}"),
-            CACHE,
-            [
-                ("path", literal(&paths.join("\n")).into()),
-                ("key", key.into()),
-            ],
-        )
+        let files = wrap(&format!("hashFiles({})", files.join(", ")));
+        let mut with = vec![
+            ("path", literal(&paths.join("\n")).into()),
+            ("key", format!("{any}{files}").into()),
+        ];
+        if is_set(&self.pipeline.jobs[job], OLDER_CACHES) {
+            // GitHub takes the newest whose key starts with this.
+            with.push(("restore-keys", any.into()));
+        }
+        uses(&format!("Bring back {name}"), CACHE, with)
     }
 
     fn action(&self, job: &Id, action: &Action, minutes: u64) -> Yaml {
@@ -684,10 +691,11 @@ COPYFILE_DISABLE=1 tar -C \"$(dirname -- \"$FROM\")\" -czf \"$RUNNER_TEMP/$PACKE
     }
 }
 
-fn wants_token(job: &Job) -> bool {
+/// Whether a job has turned on one of our settings.
+fn is_set(job: &Job, setting: &str) -> bool {
     let mut settings = job.extensions.iter();
     settings.any(|(backend, all)| {
-        backend.as_str() == "github" && all.get(ID_TOKEN).is_some_and(|v| v.as_bool() == Some(true))
+        backend.as_str() == "github" && all.get(setting).is_some_and(|v| v.as_bool() == Some(true))
     })
 }
 
@@ -695,10 +703,11 @@ fn named(name: &str) -> Vec<(String, Yaml)> {
     vec![("name".into(), name.into())]
 }
 
-fn uses<const N: usize>(name: &str, action: Yaml, with: [(&str, Yaml); N]) -> Yaml {
+fn uses<'a>(name: &str, action: Yaml, with: impl IntoIterator<Item = (&'a str, Yaml)>) -> Yaml {
     let mut step = named(name);
     step.push(("uses".into(), action));
-    step.push(("with".into(), map(with)));
+    let with = with.into_iter().map(|(k, v)| (k.to_string(), v));
+    step.push(("with".into(), Yaml::Map(with.collect())));
     Yaml::Map(step)
 }
 

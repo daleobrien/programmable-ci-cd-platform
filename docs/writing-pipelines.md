@@ -148,6 +148,11 @@ job.cache(
 
 A job's result must be the same without its caches.
 
+On GitHub, a job with `extension("github", json!({ "older_caches": true }))`
+starts from its newest cache when its key files have changed, not from nothing.
+That suits a slow build that a changed `Cargo.lock` leaves mostly as it was.
+Nothing removes what is no longer used, so the cache grows with each change.
+
 Files that a job is given normally count as new, so Cargo and Make build all
 that depends on them. With a cache, a file that is the same as when the cache
 was kept gets back the time it had then, so only what changed is built again.

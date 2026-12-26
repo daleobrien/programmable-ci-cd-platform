@@ -1,6 +1,6 @@
 # Made by pipe from the pipeline 'deploy'.
 # To change it, change .pipe and run: pipe compile --target github
-# sha256:da9cc94d1d2648282ab3cb8c3c92a47f9fe56795718e7bd602b1f84544c58b9d
+# sha256:0f55ddbbcead8156a6851c060a751b49568b439b40a0398f955322c9c8464085
 
 name: deploy
 
@@ -45,6 +45,7 @@ jobs:
             ~/.cargo/registry
             pipe/target
           key: 'deploy.build.cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''pipe/Cargo.lock'', ''pipe/rust-toolchain.toml'') }}'
+          restore-keys: 'deploy.build.cargo-${{ runner.os }}-${{ runner.arch }}-'
       - name: tools
         timeout-minutes: 60
         working-directory: pipe
