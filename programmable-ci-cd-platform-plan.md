@@ -1293,7 +1293,7 @@ Everything here is built, and Phase 6 is done but for what has only been tried a
 
 ### Phase 7 — Runs started by GitHub
 
-**Status:** planned on 26 December 2026, not started. It replaces an earlier plan for this phase, in which our machines ran GitHub's own runner.
+**Status:** planned on 26 December 2026. Step 0 is done, and nothing is built. It replaces an earlier plan for this phase, in which our machines ran GitHub's own runner.
 
 **What it is for**
 
@@ -1355,20 +1355,33 @@ What is given up:
 
 Each is useful, tested and committed before the next.
 
-0. **Try the App by hand.** Find out what GitHub's documentation does not say. *Needs the owner's approval, to create the App and use a private repository.*
-   - Who can press "Re-run", and whether the webhook says who did.
-   - What a pull request from a fork sends.
-   - How soon GitHub has the merge commit of a pull request.
-   - How far back missed webhooks can be listed.
-1. **Create the App and a client for GitHub.** `pipe-aws github` prints what to approve, and stores the keys without showing them. The client makes tokens, lists branches and pull requests, and fetches source.
+0. **Try the App by hand.** *Done on 26 December 2026, but for a pull request from a fork, which needs a second account. What it showed is below.*
+1. **Create the App and a client for GitHub.** `pipe-aws github` prints what to approve, and stores the keys without showing them. It goes no further if the App can see a repository that was not named, as GitHub's page offers all of them. The client makes tokens, lists branches and pull requests, and fetches source.
 2. **Evaluate `.pipe` on a machine**, and keep the answer. eCad's names `pipeline-api` by its path on disk, so it must name a commit of this repository instead.
 3. **Start runs by looking every 5 minutes**, with a repository's settings and limits. *From here a push starts a run, up to 5 minutes late.*
-4. **Show results on GitHub**, with "Re-run" and a button to cancel. *From here it can be used without a web page.*
+4. **Show results on GitHub**, with "Re-run", and buttons to cancel a job and to run one again. Before acting on a press, ask GitHub whether that person can write to the repository. *From here it can be used without a web page.*
 5. **Add the webhook**, to take the wait away.
 6. **Use it for eCad's Linux jobs**, beside its workflow until both agree. *Needs the owner's approval, as it changes eCad's repository.*
 7. **Add the web pages**, to read only: runs, a run's graph and jobs, logs, the queue, and what is in use. Sign in with GitHub. The API must first be able to list runs.
 8. **Add buttons to them:** cancel, run again, pause, and start a pipeline by hand with its parameters.
 9. **Add secrets**, so that `ecad-publish-web` can move here. A machine is given only what its job names, and only for a run of the default branch.
+
+**What trying the App showed**
+
+In a private repository, with the four permissions above. Its webhooks went to an address that answers "not found", and were read from GitHub's own record of them.
+
+| Question | Answer |
+|---|---|
+| How soon does a push's webhook come? | In a second or two |
+| When does GitHub have a pull request's merge commit? | 2 to 3.5 seconds after it is opened or pushed to |
+| Is the one in the webhook any good? | **No.** It is empty for a new pull request, and after a push it is still the old one |
+| And if it can't be merged? | GitHub says so in about 2 seconds, and gives no merge commit |
+| Can a missed webhook be had again? | Yes, by asking, for 3 days by GitHub's documentation. It has the same ID |
+| Do buttons say who pressed them? | Yes, with the account's number. The App can ask what that person may do |
+| What does "Re-run" on one job send? | **Only that the whole commit should run again**, not which job |
+| When is "Re-run" there? | It was missing while another job of that commit was running, and there once all had ended |
+
+So the last two make a "Run again" button of our own needed on each failed job. "Re-run" runs again every job of that commit that did not succeed. GitHub's documentation does not say who can press it.
 
 **Limits**
 
