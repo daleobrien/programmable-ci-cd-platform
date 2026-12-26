@@ -102,16 +102,38 @@ pub fn web(place: &Place, options: &WebOptions) -> Result<()> {
     let people = people.collect::<Result<Vec<_>>>()?;
     let client_id = App::new(api, kept.app, &kept.key)?.client_id()?;
     let before: Option<SignIn> = read(region, &secret)?;
-    // Another App has another secret.
-    let before = before.filter(|b| b.client_id == client_id && !options.new_secret);
+    // Another App has another secret, and one can be deleted on GitHub.
+    let back = format!("{url}/signed-in");
+    let right =
+        |sign_in: &SignIn| -> Result<bool> { Ok(sign_in.is_right(&options.github_web, &back)?) };
     let sign_in = match before {
-        Some(before) => SignIn { people, ..before },
-        None => SignIn {
-            client_secret: client_secret(options, &kept, &url)?,
-            client_id,
-            signs_with: unguessable()?,
-            people,
-        },
+        Some(before) if before.client_id == client_id && !options.new_secret && right(&before)? => {
+            SignIn { people, ..before }
+        }
+        _ => {
+            say_where(options, &kept, &back)?;
+            let mut asked = SignIn {
+                client_secret: String::new(),
+                client_id,
+                signs_with: unguessable()?,
+                people,
+            };
+            let mut lines = std::io::stdin().lines();
+            loop {
+                let line = lines.next().ok_or("no client secret was given")?;
+                let why = match checked(&line.map_err(|e| format!("can't read it: {e}"))?) {
+                    Err(why) => why,
+                    Ok(secret) => {
+                        asked.client_secret = secret;
+                        if right(&asked)? {
+                            break asked;
+                        }
+                        "GitHub says that isn't a client secret of this App".into()
+                    }
+                };
+                eprintln!("{why}; try again:");
+            }
+        }
     };
     let text = serde_json::to_string(&sign_in).map_err(|e| e.to_string())?;
     put(region, &secret, &text)?;
@@ -120,23 +142,18 @@ pub fn web(place: &Place, options: &WebOptions) -> Result<()> {
     Ok(())
 }
 
-fn client_secret(options: &WebOptions, kept: &Kept, url: &str) -> Result<String> {
+/// Says how to get a client secret, which only the App's owner can.
+fn say_where(options: &WebOptions, kept: &Kept, back: &str) -> Result<()> {
     let owner = kept.installed.as_ref().and_then(|i| i.repositories.first());
     let owner = owner.and_then(|r| r.full_name.split_once('/'));
     let (owner, _) = owner.ok_or("the App isn't installed yet; run pipe-aws github first")?;
     let settings = settings_of(&options.github_api, owner)?;
     let web = &options.github_web;
     eprintln!("open {web}/{settings}/apps/{}, then:", kept.slug);
-    eprintln!("1. set the callback URL to {url}/signed-in, and save");
+    eprintln!("1. set the callback URL (or redirect URI) to {back}, and save");
     eprintln!("2. press \"Generate a new client secret\", and copy it");
     eprintln!("3. paste it here, and press Enter:");
-    for line in std::io::stdin().lines() {
-        match checked(&line.map_err(|e| format!("can't read it: {e}"))?) {
-            Ok(secret) => return Ok(secret),
-            Err(why) => eprintln!("{why}; try again:"),
-        }
-    }
-    Err("no client secret was given".into())
+    Ok(())
 }
 
 /// A client secret, or what is wrong with it.

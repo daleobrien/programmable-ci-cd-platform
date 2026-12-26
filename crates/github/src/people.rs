@@ -44,6 +44,30 @@ impl SignIn {
     /// Who GitHub gave a code for. What it gives in exchange could do more
     /// than say that, so it goes no further than here.
     pub fn who(&self, web: &str, api: &str, code: &str, back: &str) -> Result<Person> {
+        let given = self.exchange(web, code, back)?;
+        // GitHub says that it's fine even when it isn't.
+        let Some(token) = given["access_token"].as_str() else {
+            let why = given["error"].as_str().unwrap_or("it gave no token");
+            return Err(Refused::Final(format!("GitHub: {why}")));
+        };
+        understand(read(Server::new(api).get("/user", token)?)?)
+    }
+
+    /// Whether GitHub takes the client secret as this App's. Nobody has to sign
+    /// in to find out: it says so before it looks at the code.
+    pub fn is_right(&self, web: &str, back: &str) -> Result<bool> {
+        let given = self.exchange(web, "none", back)?;
+        match given["error"].as_str() {
+            Some("incorrect_client_credentials") => Ok(false),
+            Some("bad_verification_code") => Ok(true),
+            other => {
+                let why = other.unwrap_or("it didn't say what was wrong");
+                Err(Refused::Final(format!("GitHub: {why}")))
+            }
+        }
+    }
+
+    fn exchange(&self, web: &str, code: &str, back: &str) -> Result<Value> {
         let ask = json!({
             "client_id": self.client_id, "client_secret": self.client_secret,
             "code": code, "redirect_uri": back,
@@ -54,13 +78,7 @@ impl SignIn {
             .header("accept", "application/json")
             .header("content-type", "application/json")
             .header("user-agent", "pipe");
-        let given: Value = read(check(post.send(ask.to_string()))?.into_body())?;
-        // GitHub says that it's fine even when it isn't.
-        let Some(token) = given["access_token"].as_str() else {
-            let why = given["error"].as_str().unwrap_or("it gave no token");
-            return Err(Refused::Final(format!("GitHub: {why}")));
-        };
-        understand(read(Server::new(api).get("/user", token)?)?)
+        read(check(post.send(ask.to_string()))?.into_body())
     }
 }
 

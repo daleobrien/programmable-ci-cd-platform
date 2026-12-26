@@ -367,11 +367,19 @@ fn only_those_named_can_look_at_the_pages() {
 
     let (good, said) = world.web(
         &["--person", "ann"],
-        &format!("\n*****1234567\n{}\n", fake::CLIENT_SECRET),
+        &format!(
+            "\n*****1234567\n{}\n{}\n",
+            "a".repeat(40),
+            fake::CLIENT_SECRET
+        ),
     );
     assert!(good, "{said}");
     // A mistake is explained, and can be put right.
     assert!(said.contains("generate a new one; try again"), "{said}");
+    assert!(
+        said.contains("GitHub says that isn't a client secret of this App; try again"),
+        "{said}"
+    );
     assert!(said.contains("settings/apps/pipe-someone"), "{said}");
     assert!(said.contains("https://the-api/signed-in"), "{said}");
     let web = || -> Value {
@@ -401,4 +409,12 @@ fn only_those_named_can_look_at_the_pages() {
     );
     assert_eq!(second["client_secret"], first["client_secret"]);
     assert_eq!(second["signs_with"], first["signs_with"]);
+
+    // One that has been deleted on GitHub is asked for again.
+    let mut deleted = second;
+    deleted["client_secret"] = "b".repeat(40).into();
+    fs::write(world.folder.join("web"), deleted.to_string()).unwrap();
+    let (good, said) = world.web(&["--person", "ann"], fake::CLIENT_SECRET);
+    assert!(good, "{said}");
+    assert_eq!(web()["client_secret"], fake::CLIENT_SECRET);
 }

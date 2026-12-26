@@ -188,17 +188,15 @@ fn answer(state: &mut State, mut request: Request, url: &str, key: &str, public:
             }
         }
         ["login", "oauth", "access_token"] if !is_get => {
-            let good = body["client_id"] == CLIENT
-                && body["client_secret"] == CLIENT_SECRET
-                && body["redirect_uri"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with("/signed-in");
+            let known = body["client_id"] == CLIENT && body["client_secret"] == CLIENT_SECRET;
+            let back = body["redirect_uri"].as_str().unwrap();
+            assert!(back.ends_with("/signed-in"), "{back}");
             let who = state.codes.remove(body["code"].as_str().unwrap());
             // GitHub answers 200 either way.
             (
                 200,
-                match who.filter(|_| good) {
+                match who {
+                    _ if !known => json!({ "error": "incorrect_client_credentials" }),
                     Some(login) => json!({ "access_token": format!("person-{login}") }),
                     None => json!({ "error": "bad_verification_code" }),
                 },
