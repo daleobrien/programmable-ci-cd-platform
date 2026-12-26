@@ -64,7 +64,7 @@ The platform should preserve portability where practical, while exposing provide
 - Running untrusted multi-tenant workloads in shared containers without a stronger isolation boundary.
 - Reimplementing all provider-specific features in a lowest-common-denominator abstraction.
 - Running macOS jobs on AWS. EC2 Mac needs a dedicated host with a 24-hour minimum and has no Spot; macOS jobs run locally or on GitHub-hosted runners.
-- Building a large web UI before the compiler and runtime are proven.
+- Building a large web UI. Phase 7 adds a few pages, now that the compiler and runtime work.
 
 ### 2.3 Why build this
 
@@ -196,6 +196,7 @@ flowchart TD
 | Executor/agent | Prepare and execute work on a worker |
 | Cache service | Resolve and store reusable action results |
 | Artifact service | Store and retrieve inputs, outputs and logs |
+| GitHub App | Learn of pushes and pull requests, fetch source and show results |
 | Provider adapters | Implement provider-specific submission and status handling |
 
 ---
@@ -473,14 +474,12 @@ Generate:
 - Timeouts and supported retry wrappers.
 - Required helper actions or scripts.
 
-For jobs targeting the platform's own AWS runner fleet, generate labels that route jobs to the appropriate runner class.
-
 For example:
 
 ```yaml
 jobs:
   build:
-    runs-on: [self-hosted, ephemeral-aws, rust, arm64]
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7   # generated output pins a full commit SHA
       - run: cargo build --release
@@ -733,32 +732,23 @@ AMI provenance and version should be recorded in job metadata to support reprodu
 
 ## 10. GitHub Actions integration
 
-GitHub integration has two distinct roles.
+GitHub integration has three distinct roles.
 
 ### 10.1 GitHub Actions as a generated target
 
-The compiler emits native GitHub workflow files. GitHub manages the workflow and schedules jobs on its own runners or on the platform's self-hosted runner fleet.
+The compiler emits native GitHub workflow files. GitHub manages the workflow and schedules jobs on its own runners.
 
 ### 10.2 GitHub Actions as a client of the AWS platform
 
 A generated workflow or reusable action can submit a pipeline/job to the platform API and wait for its completion.
 
-This allows GitHub Actions to delegate expensive or specialised work to AWS without requiring every job to be represented as a GitHub runner job.
+This allows GitHub Actions to delegate expensive or specialised work to AWS without running a whole pipeline there.
 
-### 10.3 Ephemeral self-hosted runner integration
+### 10.3 GitHub as what starts a run
 
-For jobs that need to appear as normal GitHub Actions jobs, there are two ways to learn about demand:
+A push or a pull request starts a run on this platform, and GitHub shows the results. GitHub Actions takes no part. Phase 7 has the design.
 
-- **Runner scale set client:** GitHub's standalone Go client (`actions/scaleset`, public preview since February 2026) polls for jobs and needs no webhook endpoint. It needs a long-running process and adds Go to the stack.
-- **`workflow_job` webhooks:** Fits the serverless design, but depends on timely delivery and needs a reconciler for missed events.
-
-**Decided on 26 December 2026: neither at first.** The control plane asks GitHub every minute, which any reconciler would have to do. Webhooks are added after that, to be quicker. The client is still a public preview. Phase 7 has the design.
-
-GitHub may assign a runner to any queued job with matching labels, not necessarily the one that triggered the launch. Track runner capacity per label set, not a fixed job-to-instance pairing.
-
-**Pricing risk:** GitHub announced a $0.002 per minute charge for self-hosted runner use in December 2025, then postponed it without a new date. On 26 December 2026 GitHub's billing page still lists self-hosted runners as free. Check again before starting Phase 7. Direct execution (section 3.2) avoids it.
-
-Use GitHub's documented ephemeral runner approach. Never treat a normal long-lived registration token as a durable credential.
+**Decided on 26 December 2026: our machines will not run GitHub's own runner.** It was planned, and tried by hand. It needs an App that can change a repository's settings, can't safely serve public repositories, and runs GitHub's workflows rather than this project's pipelines.
 
 ### 10.4 Security
 
@@ -767,9 +757,9 @@ Use GitHub's documented ephemeral runner approach. Never treat a normal long-liv
 - Store private keys in Secrets Manager.
 - Use short-lived credentials where supported.
 - Do not place GitHub credentials in AMIs or logs.
-- Give GitHub runner workers no AWS credentials by default. Jobs that need AWS should use GitHub's OIDC federation.
+- Give workers no GitHub credentials, and no AWS credentials by default.
 - Avoid sharing a writable workspace between unrelated jobs.
-- Do not run pull requests from forks on this fleet until the trust levels in section 12 are enforced.
+- Do not run pull requests from forks until the trust levels in section 12 are enforced.
 
 ---
 
@@ -1042,11 +1032,11 @@ The plan deliberately validates the language and IR before investing heavily in 
 |---|---|---|---|
 | R1: Compiler | 0–3 | eCad's CI runs locally and on GitHub Actions from one definition | Is this better than eCad's current YAML and Makefile? |
 | R2: AWS runtime | 4–6 | eCad's Linux jobs and routing eval run on Spot workers | Does it replace `eval_ec2.sh`, and meet the targets? |
-| R3: GitHub runners | 7 | Existing workflows can use the AWS fleet | Is there a private repository that needs it? |
+| R3: Runs from GitHub | 7 | A push runs a pipeline here, and GitHub shows the results | Is it better than GitHub Actions for eCad's Linux jobs? |
 | R4: Caching | 8 | Unchanged jobs are skipped safely | Which providers or features come next? |
 | Later | 9–10 | More providers and advanced features | — |
 
-R3 and R4 both depend on R2 but not on each other. **Do R4 first unless another project needs R3:** eCad already has free GitHub-hosted runners, and GitHub advises against self-hosted runners on public repositories. Estimate each release when its predecessor is finished; the plan gives no dates because team size is not yet known.
+R3 and R4 both depend on R2 but not on each other. R4's dependency caches came first, and its result cache waits for a job that qualifies, so **R3 is next**. Estimate each release when its predecessor is finished; the plan gives no dates because team size is not yet known.
 
 ### Phase 0 — Research and architecture decisions
 
@@ -1301,97 +1291,112 @@ Started:
 
 Everything here is built, and Phase 6 is done but for what has only been tried against Moto: queue priorities, and a checkpoint on AWS's own notice.
 
-### Phase 7 — GitHub ephemeral runner integration
+### Phase 7 — Runs started by GitHub
 
-**Status:** planned on 26 December 2026, not started. Build it when the first of these is true:
-
-- Private repositories use most of GitHub's free allowance, which is $12 a month on the Free plan, or 2,000 minutes of a 2-CPU x86 machine.
-- A job needs more than a standard runner has: more CPUs, memory or disk, or over 6 hours.
-
-None is true yet, so Phase 8 comes first, as section 17 says. A runner here starts more slowly than GitHub's own, and costs money where theirs is free.
+**Status:** planned on 26 December 2026, not started. It replaces an earlier plan for this phase, in which our machines ran GitHub's own runner.
 
 **What it is for**
 
-A private repository changes one line of an ordinary workflow, and that job runs on a machine of ours:
+A push or a pull request starts a pipeline on this platform, with no GitHub Actions workflow. GitHub shows each job's result on the commit, with a button to run it again. A few web pages show what GitHub can't: logs as they happen, earlier runs, and the queue.
 
-```yaml
-runs-on: pipe-arm64-8cpu
-```
+**Why not GitHub's runners**
 
-Only private repositories, only Linux, and only those that the GitHub App is installed on.
+| | GitHub's runners | Webhooks and our own runs |
+|---|---|---|
+| What the App may do | Change a repository's settings (`Administration: write`) | Read code and pull requests, and write results |
+| Public repositories, such as eCad | Refused: a stranger's job could take a runner started for another | Allowed, as we choose what runs. Forks are ignored |
+| What a run can use | One job at a time | Whole pipelines, with checkpoints, caches and priorities |
+| Upkeep | A new runner at least every 63 days | None |
+
+It was tried by hand on 26 December 2026, in an empty private repository. It worked: a job started 38 seconds after it was queued. But when a machine was terminated, GitHub took 10 minutes to fail the job, and had not started it again when the check ended 15 seconds later. This platform noticed in about 4 minutes, and can start another machine by itself.
+
+What is given up:
+
+- **Existing workflows and Marketplace actions.** Each repository needs a pipeline in `.pipe`.
+- **macOS.** eCad's `mac-app` stays on GitHub Actions.
+- **Free machines for public repositories.** A core test job costs under a cent here. eCad had 477 commits in 60 days. If each were pushed alone and ran five jobs at a cent each, that would be about $12 a month. The cost of `web` here has not been measured.
 
 **Decisions**
 
 | Question | Decision | Why |
 |---|---|---|
-| How do we learn of waiting jobs? | Ask GitHub every minute. Later, a webhook that only says "look now" | GitHub does not resend a webhook that failed, so asking is needed anyway. With it, a lost, repeated or forged webhook can do no harm |
-| Why not the scale set client? | No | Still a public preview. It is Go, and needs a process that is always running |
-| What is a runner to the platform? | A run with one job, made by us | Limits, Spot, heartbeats, logs, cancelling and clean-up all work already |
-| How does the machine get its runner configuration? | The worker is given it when it registers | It is made for a machine that exists, is used at once, and is never stored |
-| Spot or On-Demand? | On-Demand, or Spot with `pipe-arm64-8cpu-spot` | We don't expect GitHub to rerun a job whose runner went away. Step 0 checks |
-| What does a retry do? | Nothing. The run ends, and the next look starts another if the job is still waiting | The list of waiting jobs at GitHub is the only truth |
-| Which image? | The one we have, plus GitHub's runner | Jobs get no `sudo` or Docker. Add them on an image of their own when a workflow needs them |
+| What does a push's webhook do? | It only says "look at this repository now" | We then ask GitHub what is there, so a lost, repeated or late webhook does no harm |
+| What if one never comes? | Every 5 minutes, compare each repository's branches and pull requests with what was last seen | GitHub does not send a failed webhook again |
+| Which commit runs? | The newest on the branch. For a pull request, the merge that GitHub makes, with its result shown on the head commit | The same as GitHub Actions, except that commits pushed close together may be run as one |
+| Where is `.pipe` evaluated? | On a machine of its own, as a run with one job | It is code from the repository, so it must never run in the control plane |
+| Must that happen for every push? | No. The answer is kept under a hash of `.pipe`, the machine image and what was asked for | Most pushes don't change it, and it would add a machine's start to each |
+| What may `.pipe` read? | Only itself. The machine is given nothing else | Otherwise the hash would miss something |
+| Which pipelines and jobs? | Those whose triggers match. A repository's settings here can leave jobs out | `ecad-ci` has `mac-app`, which AWS refuses. The run is marked partial, and GitHub shows which jobs were left out |
+| Who fetches the source? | The control plane, through the App, into S3 | Machines never hold a credential for GitHub |
+| Where are results shown? | One check for each job, and one for evaluating `.pipe` | They work with GitHub's own rules for merging |
+| What are the web pages made with? | Rust, which writes plain HTML. Pages refresh themselves | No Node, and no second program to build |
+| Who can sign in? | GitHub accounts on a list, by their number | A name can be given up and taken by someone else |
 
-**How a job gets its machine**
+**How a push becomes a run**
 
-1. Every minute, a function lists each repository's unfinished runs and their waiting jobs.
-2. It counts those with a label of ours, by repository and label, less the runners that are starting or idle. It submits a run for each one that is missing.
-3. The scheduler and launcher do as they do now, within the same limits.
-4. The worker registers. The control plane asks GitHub for a just-in-time configuration, with the job's label, and hands it over.
-5. The worker runs GitHub's runner as the job's one command. The runner takes one job, then ends, and the machine is terminated.
-6. The next look removes any runner that GitHub still lists and we have no machine for.
-
-GitHub gives a runner any waiting job with its label, not always the one it was started for. Counting by label allows for that. If a job is cancelled first, its runner is left over: after five minutes idle it is removed from GitHub, and only then stopped, so that it can't be given a job in between.
+1. GitHub sends a webhook. A function checks its signature, puts the repository on a queue, and answers. GitHub allows 10 seconds.
+2. Another function asks GitHub for the repository's branches and pull requests, and finds commits it has not seen.
+3. It fetches the source into S3. If this `.pipe` has not been seen, it starts the run that evaluates it.
+4. The resulting IR is checked as any submission is. Pipelines whose triggers match are submitted, under an ID made from the repository, commit, event and pipeline, so that doing it twice starts one run.
+5. The scheduler and launcher do as they do now, within the same limits.
+6. When a job changes state, its check on GitHub is updated. If GitHub is down, that is tried again, and the run is not held up.
 
 **Security**
 
-- **Public repositories are refused**, whatever the App is installed on. GitHub says self-hosted runners should almost never be used for them. Each look checks again, in case one has been made public.
-- **Workflows from forks must be off** in the repository's settings, which is checked too. Refusing to start a machine for a fork's job is not enough, as it could take a runner that was started for another job.
-- **The App's key is powerful.** On a personal account, making a runner needs the repository permission `Administration: write`, which also allows changing its settings. An organisation has a narrower one, `Self-hosted runners: write`. So move the repositories to an organisation first if that is acceptable. Either way, one function can read the key, that function cannot be reached from the internet, and it asks for a token for one repository at a time.
-- **The webhook's function has only the webhook's own secret.** It checks the signature, puts the repository's name on a queue, and trusts nothing else it was sent.
-- A machine still has no AWS credentials. A job that needs AWS uses GitHub's OIDC.
+- **Forks are ignored.** A pull request runs only if its branch is in the same repository, so only those who can write to it can start anything. That is asked of GitHub, not taken from the webhook.
+- **The App has four permissions:** `Contents: read`, `Pull requests: read`, `Checks: write`, and `Metadata: read`, which every App has. Tokens last an hour, and are asked for one repository at a time.
+- **The function that GitHub calls has only the webhook's own secret.** Another, which can't be reached from the internet, reads the App's key.
+- **What `.pipe` produces is not trusted.** It passes the same checks as any submission, and a repository has its own limits on CPUs, jobs at once and time. So a push can't start a 96-CPU machine unless the repository's settings allow it.
+- **The project and branch come from GitHub's answer**, not from the caller. This is the proof that Phase 8 asks for before pull requests share its caches.
+- **The end of a failed job's log is shown on GitHub**, so for a public repository anyone can read it. Secrets are removed first.
+- **The web pages can only read**, with a role of their own. Cancelling and the like go through the same API as `pipe`. Logs can contain anything, so they are always escaped, and pages allow no scripts.
 
 **Steps**
 
 Each is useful, tested and committed before the next.
 
-0. **Try it by hand, before building anything.** In an empty private repository, start one runner on a machine of ours, and find out what GitHub's documentation does not say. *Costs a few cents, and needs the owner's approval.*
-   - Which `runner_group_id` a personal account's repository uses.
-   - How long an unused configuration lasts, and when GitHub removes a runner that never came.
-   - Whether a busy runner can be removed.
-   - What happens to a job whose machine is taken away, and how soon.
-   - Whether the runner updates itself first, and how long it takes from waiting to started.
-1. **Put the runner on the images**, pinned by version and SHA-256. GitHub stops giving jobs to a runner 63 days after a newer version comes out, so an alarm goes off at 45.
-2. **Create the App and a client for GitHub.** `pipe-aws github` prints what to approve, and stores the key without showing it. The client makes tokens, lists jobs, and makes and removes runners.
-3. **Match runners to waiting jobs.** The function above, labels, the idle limit, and `pipe-aws github` listing what is served and why not. *From here it works, up to a minute late.*
-4. **Add the webhook**, to take most of that minute away.
-5. **Use it for one real private repository**, then write the guide.
+0. **Try the App by hand.** Find out what GitHub's documentation does not say. *Needs the owner's approval, to create the App and use a private repository.*
+   - Who can press "Re-run", and whether the webhook says who did.
+   - What a pull request from a fork sends.
+   - How soon GitHub has the merge commit of a pull request.
+   - How far back missed webhooks can be listed.
+1. **Create the App and a client for GitHub.** `pipe-aws github` prints what to approve, and stores the keys without showing them. The client makes tokens, lists branches and pull requests, and fetches source.
+2. **Evaluate `.pipe` on a machine**, and keep the answer. eCad's names `pipeline-api` by its path on disk, so it must name a commit of this repository instead.
+3. **Start runs by looking every 5 minutes**, with a repository's settings and limits. *From here a push starts a run, up to 5 minutes late.*
+4. **Show results on GitHub**, with "Re-run" and a button to cancel. *From here it can be used without a web page.*
+5. **Add the webhook**, to take the wait away.
+6. **Use it for eCad's Linux jobs**, beside its workflow until both agree. *Needs the owner's approval, as it changes eCad's repository.*
+7. **Add the web pages**, to read only: runs, a run's graph and jobs, logs, the queue, and what is in use. Sign in with GitHub. The API must first be able to list runs.
+8. **Add buttons to them:** cancel, run again, pause, and start a pipeline by hand with its parameters.
+9. **Add secrets**, so that `ecad-publish-web` can move here. A machine is given only what its job names, and only for a run of the default branch.
 
 **Limits**
 
-- A runner's machine lasts 6 hours at most, unless a setting says otherwise. GitHub does not tell us the job's own `timeout-minutes`.
-- A job that waits 24 hours fails at GitHub. An alarm goes off when one has waited 10 minutes and has no machine.
-- Three machines in a row that end without taking a job stop that label, with an alarm, so that a mistake can't start them for ever.
-- `POST /pause` stops new runners as well.
+- A pipeline that asks for `.git` in the source that started it is refused at first, as GitHub's archives leave it out.
+- Other sources must be public, or in a repository that has the App.
+- Schedules are not part of this phase.
+- A check holds 65,535 characters of text, so a long log is cut to its end. The whole of it is on the web page.
+- `POST /pause` stops these runs as well. The commits that arrive meanwhile are run after it is lifted, the newest of each branch only.
 
 **Tests**
 
 The control plane's own code against Moto, with a small server that acts like GitHub. It covers:
 
-- one runner for each waiting job, and none for other labels
-- a runner that takes another's job, and a job cancelled before its runner arrives
-- a machine lost before and after taking a job
-- a repository that is public, turns public, or allows forks
-- a webhook that is forged, repeated, or never comes
-- GitHub being down, slow, or over its rate limit
+- a webhook that is forged, repeated, out of order, too large, or never comes
+- several pushes close together, a new branch, a deleted one, and one that was force-pushed
+- a pull request from a fork, one that can't be merged, and one that changes `.pipe`
+- a `.pipe` that does not compile, never ends, or asks for more than its repository may have
+- GitHub being down, slow, or over its rate limit, before a run and while results are sent
+- a web page asked for without signing in, by someone not on the list, or with HTML in a log
+- a secret that a pull request asks for, or that a job prints
 
 **Exit criteria**
 
-- A normal GitHub Actions workflow can request an AWS-hosted ephemeral runner.
-- One runner executes one job.
-- The instance is terminated after the job.
-- Failures and interruption do not leave orphaned capacity, on AWS or in GitHub's list of runners.
-- With the webhook turned off, a waiting job still gets a machine.
+- A push to eCad runs its Linux jobs here, and GitHub shows each result, with nobody's help.
+- With the webhook turned off, that still happens.
+- A pull request from a fork starts nothing.
+- No code from a repository runs in the control plane, and no machine holds a credential for GitHub.
+- A run can be watched, cancelled and run again from a browser, without an AWS account.
 
 ### Phase 8 — Caching and reproducibility
 
@@ -1548,7 +1553,7 @@ Potential later work:
 - Cross-run incremental execution.
 - Cost-aware scheduling.
 - Predictive capacity management.
-- Web UI and organisation management.
+- Organisation management.
 - Multi-account and multi-tenant operation.
 
 ---
@@ -1581,7 +1586,7 @@ Potential later work:
 
 - Local execution.
 - GitHub Actions generated workflow.
-- GitHub ephemeral runner.
+- A push and a pull request on GitHub, to results shown there.
 - AWS Spot worker lifecycle.
 - ARM64 and x86-64 execution.
 - Cache reuse across instances.
@@ -1590,6 +1595,8 @@ Potential later work:
 
 - Invalid webhook signatures.
 - Duplicate webhook delivery.
+- Pull requests from forks.
+- Web pages without sign-in, and HTML in logs.
 - Expired credentials.
 - IAM privilege boundaries.
 - Untrusted repository commands.
@@ -1673,6 +1680,8 @@ No single backend runs everything. GitHub runs `ecad-ci`, including macOS. Only 
 2. Replace `build.yml` once both have agreed for a period of normal work.
 3. Run the Linux jobs on AWS to prove the runtime.
 4. Move the routing eval, keeping `eval_ec2.sh` until results and cost match.
+5. Start the Linux jobs from GitHub (Phase 7), and leave `mac-app` on GitHub Actions.
+6. Move `publish-web`, once the platform has secrets.
 
 Do not make the first proof of concept depend on a complete distributed cache or sophisticated scheduler.
 
@@ -1702,10 +1711,12 @@ Do not make the first proof of concept depend on a complete distributed cache or
 - [ ] Job code cannot access another job's data or control-plane credentials.
 - [ ] Startup time and cost are measured against section 2.4. Startup is; the cost target needs the routing eval.
 
-### R3: GitHub runners
+### R3: Runs from GitHub
 
-- [ ] A normal GitHub Actions job runs on a single-use AWS runner.
-- [ ] A missed event does not leave a job queued indefinitely.
+- [ ] A push runs eCad's Linux jobs here, and GitHub shows each result.
+- [ ] A missed webhook delays a run by 5 minutes at most.
+- [ ] A pull request from a fork starts nothing.
+- [ ] A run can be watched, cancelled and run again from a browser.
 
 ### Throughout
 
@@ -1734,7 +1745,7 @@ Some decisions are expensive to change later. Resolve these early:
 |---|---|---|
 | Who will use this besides eCad? | Phase 0 | One organisation, trusted contributors |
 | How many people will build it, and is there a deadline? | Phase 0 | Small team, no fixed date |
-| Should fork pull requests to eCad, which is public, ever use AWS? | Phase 7 | No. Phase 7 refuses public repositories altogether |
+| Should fork pull requests to eCad, which is public, ever use AWS? | Phase 7 | No. Phase 7 runs its own branches, and ignores forks |
 | Should Linux jobs run locally on a Mac, through containers? | Undecided | Phase 2 leaves them out; add containers if that slows development |
 | Which AWS region and account will host the platform? | Phase 4 | Melbourne (`ap-southeast-4`), as eCad's script prefers, where every service in section 8.1 is available, except budgets, which go in `us-east-1`. The trial uses an existing account; move to a dedicated one before others use it |
 | How should a job ask for tools such as Node or Python? | Phase 3 | The machine image supplies them |
