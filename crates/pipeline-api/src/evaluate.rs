@@ -1,10 +1,12 @@
 //! Running a pipeline crate, and what it hands back to `pipe`.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::panic::Location;
 use std::process::ExitCode;
 
+use pipeline_ir as ir;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::pipeline::{At, Pipeline};
 
@@ -26,7 +28,7 @@ pub struct Evaluation {
 pub struct Evaluated {
     pub name: String,
     /// The pipeline's IR, unless there are mistakes in it.
-    pub document: Option<serde_json::Value>,
+    pub document: Option<Value>,
     pub mistakes: Vec<Mistake>,
 }
 
@@ -112,5 +114,47 @@ impl Pipelines {
                 ExitCode::FAILURE
             }
         }
+    }
+}
+
+/// Reads what a pipeline crate wrote, and checks it again: the crate may use
+/// another version of this one, or none. `folder` is where to say it is.
+pub fn read(written: &str, folder: &str) -> Result<Vec<ir::Pipeline>, String> {
+    let unreadable = |e| format!("error: can't read what the pipeline crate wrote: {e}");
+    let value: Value = serde_json::from_str(written).map_err(unreadable)?;
+    if value["format"] != FORMAT {
+        return Err(format!(
+            "error: this pipe reads evaluation format {FORMAT}, but the project's pipeline-api writes {}",
+            value["format"]
+        ));
+    }
+    let evaluation: Evaluation = serde_json::from_value(value).map_err(unreadable)?;
+    if evaluation.pipelines.is_empty() {
+        return Err("error: the pipeline crate describes no pipelines".into());
+    }
+    let mut pipelines = Vec::new();
+    let mut errors = String::new();
+    for pipeline in evaluation.pipelines {
+        for mistake in &pipeline.mistakes {
+            let _ = writeln!(
+                errors,
+                "error: {}: {}: {}",
+                pipeline.name, mistake.at, mistake.message
+            );
+            if let Some(place) = &mistake.place {
+                let _ = writeln!(errors, "  --> {folder}/{place}");
+            }
+        }
+        match pipeline.document.map(|d| ir::parse(&d.to_string())) {
+            Some(Ok(parsed)) => pipelines.push(parsed),
+            Some(Err(e)) => {
+                let _ = writeln!(errors, "error: {}: {e}", pipeline.name);
+            }
+            None => {}
+        }
+    }
+    match errors.is_empty() {
+        true => Ok(pipelines),
+        false => Err(errors.trim_end().into()),
     }
 }

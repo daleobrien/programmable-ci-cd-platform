@@ -8,6 +8,8 @@ use crate::{DAYS_LOGS_ARE_KEPT, Limits, NAME, arn, import};
 const FUNCTION_SECONDS: u32 = 30;
 /// It may have to ask for many machines before it's given one.
 const LAUNCHER_SECONDS: u32 = 180;
+/// It copies the whole source of a commit.
+const GITHUB_SECONDS: u32 = 300;
 
 /// A machine that says nothing for this long is lost. It starts to talk
 /// within a minute or two, and then does so every 30 seconds.
@@ -61,7 +63,7 @@ fn role(service: &str, statements: Vec<Value>) -> Value {
 
 /// The functions, each with what it may do. The storage names here are the
 /// ones that `control-plane` uses.
-fn functions() -> [(&'static str, Vec<Value>); 6] {
+fn functions() -> [(&'static str, Vec<Value>); 7] {
     let table = || import("table-arn");
     let pipelines = || below("bucket-arn", "/pipelines/*");
     let send = || allow(&["sqs:SendMessage"], arn("Changes"));
@@ -196,6 +198,20 @@ fn functions() -> [(&'static str, Vec<Value>); 6] {
                 send(),
             ],
         ),
+        // Nothing calls this from outside, and only it can read the key.
+        (
+            "Github",
+            vec![
+                allow(&["secretsmanager:GetSecretValue"], import("github-key")),
+                allow(&["dynamodb:Query", "dynamodb:PutItem"], table()),
+                allow(
+                    &["s3:GetObject", "s3:PutObject"],
+                    json!([pipelines(), below("bucket-arn", "/sources/*")]),
+                ),
+                allow(&["s3:GetObject"], below("bucket-arn", "/outputs/*")),
+                send(),
+            ],
+        ),
     ]
 }
 
@@ -231,9 +247,15 @@ fn function(name: &str, limits: &Limits) -> Value {
             .expect("just made")
             .extend(given);
     }
-    let seconds = match name {
-        "Launcher" => LAUNCHER_SECONDS,
-        _ => FUNCTION_SECONDS,
+    if name == "Github" {
+        environment["PIPE_GITHUB_KEY"] = import("github-key");
+        environment["PIPE_IMAGE_AARCH64"] = json!({ "Ref": "ImageArm" });
+    }
+    // More memory is also more of a CPU, and packing a source needs that.
+    let (seconds, memory, disk) = match name {
+        "Launcher" => (LAUNCHER_SECONDS, 256, 512),
+        "Github" => (GITHUB_SECONDS, 1024, 4096),
+        _ => (FUNCTION_SECONDS, 256, 512),
     };
     json!({
         "Type": "AWS::Lambda::Function",
@@ -242,7 +264,8 @@ fn function(name: &str, limits: &Limits) -> Value {
             "Architectures": ["arm64"],
             "Handler": "bootstrap",
             "Code": { "S3Bucket": import("bucket"), "S3Key": { "Ref": "Program" } },
-            "MemorySize": 256,
+            "MemorySize": memory,
+            "EphemeralStorage": { "Size": disk },
             "Timeout": seconds,
             "Role": arn(&format!("{name}Role")),
             "LoggingConfig": { "LogGroup": { "Ref": format!("{name}Log") } },

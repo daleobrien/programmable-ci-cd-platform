@@ -410,6 +410,10 @@ fn most_a_role_can_do() -> Vec<Value> {
         allow(&["s3:GetObject", "s3:PutObject"], s3(&format!("{kept}/*"))),
         allow(&["s3:GetObject"], s3("ec2imagebuilder*")),
         allow(
+            &["secretsmanager:GetSecretValue"],
+            here("secretsmanager", &format!("secret:{GITHUB_KEY}-*")),
+        ),
+        allow(
             &[
                 "sqs:DeleteMessage",
                 "sqs:GetQueueAttributes",

@@ -176,7 +176,7 @@ pub fn storage() -> Value {
         "Outputs": {
             "Table": export("table", json!({ "Ref": "Table" })),
             "TableArn": export("table-arn", json!({ "Fn::GetAtt": ["Table", "Arn"] })),
-            GITHUB_KEY: { "Value": { "Ref": GITHUB_KEY } },
+            GITHUB_KEY: export("github-key", json!({ "Ref": GITHUB_KEY })),
             "Bucket": export("bucket", json!({ "Ref": "Bucket" })),
             "BucketArn": export("bucket-arn", json!({ "Fn::GetAtt": ["Bucket", "Arn"] })),
         },

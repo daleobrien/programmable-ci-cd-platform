@@ -1294,7 +1294,7 @@ Everything here is built, and Phase 6 is done but for what has only been tried a
 
 ### Phase 7 — Runs started by GitHub
 
-**Status:** planned on 26 December 2026. Steps 0 and 1 are done, and not yet deployed. It replaces an earlier plan for this phase, in which our machines ran GitHub's own runner.
+**Status:** planned on 26 December 2026. Step 0 is done. Steps 1 and 2 are built, and not yet deployed. It replaces an earlier plan for this phase, in which our machines ran GitHub's own runner.
 
 **What it is for**
 
@@ -1358,7 +1358,7 @@ Each is useful, tested and committed before the next.
 
 0. **Try the App by hand.** *Done on 26 December 2026, but for a pull request from a fork, which needs a second account. What it showed is below.*
 1. **Create the App and a client for GitHub.** *Built on 26 December 2026. The client has read the trial repository. The command has made an App only from a stand-in for GitHub.* `pipe-aws github` prints what to approve, and stores the keys without showing them. It goes no further if the App can see a repository that was not named, as GitHub's page offers all of them. The client makes tokens, lists branches and pull requests, and fetches source.
-2. **Evaluate `.pipe` on a machine**, and keep the answer. eCad's names `pipeline-api` by its path on disk, so it must name a commit of this repository instead.
+2. **Evaluate `.pipe` on a machine**, and keep the answer. *[Built](docs/aws.md#which-pipelines-a-commit-has) on 26 December 2026, and tested only against Moto. Nothing asks for it yet.* eCad's names `pipeline-api` by its path on disk, so it must name a commit of this repository instead.
 3. **Start runs by looking every 5 minutes**, with a repository's settings and limits. *From here a push starts a run, up to 5 minutes late.*
 4. **Show results on GitHub**, with "Re-run", and buttons to cancel a job and to run one again. Before acting on a press, ask GitHub whether that person can write to the repository. *From here it can be used without a web page.*
 5. **Add the webhook**, to take the wait away.

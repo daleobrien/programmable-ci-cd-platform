@@ -318,18 +318,10 @@ async fn submit(platform: &Platform, request: &Request) -> Result<(u16, Value)> 
         created: now(),
         ended: None,
     };
-    platform.store_pipeline(&run.digest, &pipeline).await?;
-    let created = platform.create_run(&run, &pipeline).await?;
-    let Some((there, jobs)) = platform.run(&run.id).await? else {
-        return Err(format!("run {} was made, and isn't there", run.id).into());
-    };
+    let (created, there, jobs) = platform.begin(&run, &pipeline).await?;
     if there.request != run.request {
         let why = "idempotency_key: was used for a different run";
         return Ok((409, errors([why])));
-    }
-    // Also for a repeat, in case the first request got no further than this.
-    if there.status == RunStatus::Active {
-        platform.run_changed(&run.id).await?;
     }
     Ok((
         if created { 201 } else { 200 },

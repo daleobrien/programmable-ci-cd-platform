@@ -45,7 +45,9 @@ mod job;
 mod pipeline;
 
 pub use condition::{Condition, Event, Operand, Param, branch, event};
-pub use evaluate::{Evaluated, Evaluation, FORMAT, Mistake, OUTPUT_VARIABLE, Pipelines, Place};
+pub use evaluate::{
+    Evaluated, Evaluation, FORMAT, Mistake, OUTPUT_VARIABLE, Pipelines, Place, read,
+};
 pub use job::{Action, DependencyCache, EnvValue, Input, Job, Machine, Output};
 pub use pipeline::{Concurrency, Pipeline, Secret, Source};
 

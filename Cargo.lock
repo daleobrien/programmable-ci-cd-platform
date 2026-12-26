@@ -334,6 +334,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-secretsmanager"
+version = "1.134.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36373256a8f25d0494416b770710231d40c4d28f9920d2b2b85311382f13aa34"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-sfn"
 version = "1.133.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -954,16 +977,21 @@ dependencies = [
  "aws-sdk-dynamodb",
  "aws-sdk-ec2",
  "aws-sdk-s3",
+ "aws-sdk-secretsmanager",
  "aws-sdk-sfn",
  "aws-sdk-sqs",
  "aws-smithy-types",
+ "flate2",
  "getrandom 0.3.4",
+ "github",
  "lambda_runtime",
+ "links",
  "pipeline-api",
  "pipeline-ir",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tokio",
 ]
 
@@ -3486,19 +3514,25 @@ dependencies = [
  "aws-sdk-dynamodb",
  "aws-sdk-ec2",
  "aws-sdk-s3",
+ "aws-sdk-secretsmanager",
  "aws-sdk-sfn",
  "aws-sdk-sqs",
  "aws-smithy-types",
+ "base64 0.22.1",
  "clap",
  "control-plane",
  "executor-local",
+ "flate2",
  "getrandom 0.3.4",
+ "github",
  "links",
  "pipeline-api",
  "pipeline-ir",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tiny_http",
  "tokio",
  "ureq",

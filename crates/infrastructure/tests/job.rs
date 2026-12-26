@@ -9,7 +9,7 @@ use std::process::Command;
 use aws_config::{BehaviorVersion, Region};
 use aws_sdk_dynamodb::config::Credentials;
 use control_plane::{Limits, Platform, Settings};
-use infrastructure::{FROM_MACHINES, control, deployer, machines, storage};
+use infrastructure::{FROM_MACHINES, GITHUB_KEY, control, deployer, machines, storage};
 use pipeline_api::*;
 use serde_json::{Value, json};
 
@@ -196,7 +196,14 @@ async fn a_job_goes_through_what_the_templates_make() {
         job_hours: 30,
     };
     create("pipe-deployer", &deployer("repo:a@1/b@2", "{}", true), &[]);
-    create("pipe-storage", &storage(), &[]);
+    // Moto can't make a secret from a template, so this is given to it.
+    let secret = aws(&["secretsmanager", "create-secret", "--name", GITHUB_KEY]);
+    let mut storage = storage();
+    let resources = storage["Resources"].as_object_mut().unwrap();
+    let made = resources.remove(GITHUB_KEY).unwrap();
+    assert_eq!(made["Type"], "AWS::SecretsManager::Secret");
+    storage["Outputs"][GITHUB_KEY]["Value"] = secret["ARN"].clone();
+    create("pipe-storage", &storage, &[]);
     let bucket = stack_outputs("pipe-storage")["Bucket"].clone();
     // Moto wants there to be a program, and never runs it.
     let program = std::env::temp_dir().join(format!("pipe-program-{}", std::process::id()));
@@ -269,7 +276,11 @@ async fn a_job_goes_through_what_the_templates_make() {
         (name, Platform::new(&config, settings))
     });
     let functions = Functions(functions.collect());
-    assert_eq!(functions.0.len(), 6);
+    assert_eq!(functions.0.len(), 7);
+    // It has the key's name, and there is no key yet.
+    let event = json!({ "repository": "a/b", "commit": "0".repeat(40) });
+    let why = functions.call("github", event).await.unwrap_err();
+    assert!(why.to_string().contains("AWSCURRENT"), "{why}");
 
     let evaluation = Pipelines::new().add("test", |p| {
         p.on_request();

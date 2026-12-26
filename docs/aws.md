@@ -132,7 +132,7 @@ A job can still use the internet, on ports 80 and 443.
 
 A budget only sends emails, and can be hours behind. Use the pause switch to stop spending. It does not stop jobs that have already started; [`pipe cancel`](#stopping-a-run) does. The budget covers the whole account, not just this platform.
 
-With nothing running, expect one or two dollars a month: nine alarms at about $0.10 each, and storage for two images. That is an estimate from US prices, not a bill. Machines are nearly all of the cost of anything more.
+With nothing running, expect one or two dollars a month: ten alarms at about $0.10 each, $0.40 for a secret, and storage for two images. That is an estimate from US prices, not a bill. Machines are nearly all of the cost of anything more.
 
 ## Deploying
 
@@ -180,7 +180,24 @@ It prints an address to open. GitHub then asks you to approve the App, and where
 - Run it again to change the repositories, or with `--new` to replace an App that has been deleted.
 - Deleting the platform deletes the key, and leaves the App on GitHub for you to delete.
 
-**Nothing uses the App yet.** Its webhooks go to an address that answers "not found" until Phase 7's step 5.
+**A push starts nothing yet.** The App's webhooks go to an address that answers "not found" until Phase 7's step 5.
+
+### Which pipelines a commit has
+
+A function called `Github` answers this, for a repository that the App is installed on. Nothing on the internet can call it, and nothing in the platform does yet. To ask by hand:
+
+```bash
+aws lambda invoke --function-name <its name> --cli-binary-format raw-in-base64-out --payload '{"repository":"owner/name","commit":"<full commit ID>"}' /dev/stdout
+```
+
+The first time, a machine builds and runs the commit's `.pipe`, as a run called `evaluate-pipe`. The answer is `waiting`, with the run, until that ends. Ask again for the pipelines, or for what is wrong with them. **This has been tested only against Moto.**
+
+- **The machine gets `.pipe` and nothing else**: not the rest of the source, nor any credential. So `.pipe` must not use a path outside itself. It must name `pipeline-api` by a commit of this repository, and have its own `Cargo.lock`. A toolchain file must be in `.pipe` too.
+- **The answer is kept for 90 days**, and used for every commit with the same `.pipe`, unless the machine image changes. So most commits need no machine.
+- **It runs twice**, and fails if the two differ.
+- **If it doesn't build or run, that stands for the commit.** Another commit gets another try. A lost machine is replaced up to three times.
+- **What it says is checked again**, as any run that is submitted is.
+- Files that `.gitattributes` marks `export-ignore` are missing, as GitHub leaves them out.
 
 ### What the pipeline can do
 

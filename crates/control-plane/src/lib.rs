@@ -9,6 +9,8 @@
 //! - **launcher** starts a machine for a job, and terminates it afterwards.
 //! - **worker** is what the program on that machine talks to.
 //! - **recorder** writes down how a job ended. Its state machine calls it.
+//! - **github** fetches source from GitHub, and has a machine work out which
+//!   pipelines it has. Only this one can read the App's key.
 //! - **waker** runs each minute. It sends the message again for every active
 //!   run, so that a lost one delays a run rather than stopping it, and
 //!   terminates machines whose jobs are over.
@@ -18,7 +20,9 @@
 
 mod api;
 mod check;
+mod evaluate;
 mod files;
+mod github;
 mod launcher;
 mod machines;
 mod recorder;
@@ -26,9 +30,12 @@ mod scheduler;
 mod store;
 mod worker;
 
+use std::collections::BTreeMap;
+
 use aws_config::SdkConfig;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_s3::config::RequestChecksumCalculation;
+use pipeline_ir::{Id, Pipeline};
 use serde_json::{Value, json};
 
 pub use check::MOST_RETRIES;
@@ -64,6 +71,18 @@ pub struct Settings {
     pub job_logs: String,
     /// Only the launcher and the worker API have these.
     pub machines: Option<Machines>,
+    /// Only the function that talks to GitHub has this.
+    pub github: Option<GitHub>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GitHub {
+    /// The secret with the App's key.
+    pub key: String,
+    /// Where to ask, which is GitHub itself but in tests.
+    pub api: String,
+    /// The AMI of ARM machines, which is part of what an answer depends on.
+    pub image: String,
 }
 
 /// What it takes to start a machine.
@@ -109,8 +128,17 @@ impl Settings {
                 x86_64: image("X86_64")?,
             }),
         };
+        let github = text("PIPE_GITHUB_KEY").ok();
+        let github = github.map(|key| -> Result<GitHub> {
+            Ok(GitHub {
+                key,
+                api: ::github::API.into(),
+                image: text("PIPE_IMAGE_AARCH64")?,
+            })
+        });
         Ok(Self {
             machines,
+            github: github.transpose()?,
             job_logs: text("PIPE_JOB_LOGS")?,
             table: text("PIPE_TABLE")?,
             bucket: text("PIPE_BUCKET")?,
@@ -132,6 +160,7 @@ pub struct Platform {
     ec2: aws_sdk_ec2::Client,
     logs: aws_sdk_cloudwatchlogs::Client,
     s3: aws_sdk_s3::Client,
+    secrets: aws_sdk_secretsmanager::Client,
     sfn: aws_sdk_sfn::Client,
     sqs: aws_sdk_sqs::Client,
 }
@@ -151,6 +180,7 @@ impl Platform {
             ec2: aws_sdk_ec2::Client::new(config),
             logs: aws_sdk_cloudwatchlogs::Client::new(config),
             s3: aws_sdk_s3::Client::from_conf(s3),
+            secrets: aws_sdk_secretsmanager::Client::new(config),
             sfn: aws_sdk_sfn::Client::new(config),
             sqs: aws_sdk_sqs::Client::new(config),
         }
@@ -163,6 +193,7 @@ impl Platform {
             "scheduler" => scheduler::handle(self, event).await,
             "launcher" => launcher::handle(self, event).await,
             "worker" => worker::handle(self, event).await,
+            "github" => github::handle(self, event).await,
             "recorder" => recorder::handle(self, event).await,
             "waker" => self.wake().await,
             _ => Err(format!("no function '{function}'").into()),
@@ -175,6 +206,25 @@ impl Platform {
         }
         launcher::reap(self).await?;
         Ok(Value::Null)
+    }
+
+    /// Makes a run, unless there is one with its ID, and has it start. Gives
+    /// whether it was made, and what is there.
+    async fn begin(
+        &self,
+        run: &Run,
+        pipeline: &Pipeline,
+    ) -> Result<(bool, Run, BTreeMap<Id, Job>)> {
+        self.store_pipeline(&run.digest, pipeline).await?;
+        let created = self.create_run(run, pipeline).await?;
+        let Some((there, jobs)) = self.run(&run.id).await? else {
+            return Err(format!("run {} was made, and isn't there", run.id).into());
+        };
+        // Also for a repeat, in case the first got no further than this.
+        if there.status == RunStatus::Active {
+            self.run_changed(&run.id).await?;
+        }
+        Ok((created, there, jobs))
     }
 
     /// Has the scheduler look at a run.

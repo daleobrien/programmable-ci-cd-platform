@@ -12,16 +12,19 @@ aws-sdk-cloudwatchlogs = "1"
 aws-sdk-dynamodb = "1"
 aws-sdk-ec2 = "1"
 aws-sdk-s3 = "1"
+aws-sdk-secretsmanager = "1"
 aws-sdk-sfn = "1"
 aws-sdk-sqs = "1"
 aws-smithy-types = "1"
+flate2 = "1"
 getrandom = "0.3"
+github = { path = "../github" }
+links = { path = "../links" }
 lambda_runtime = "1"
+pipeline-api = { path = "../pipeline-api" }
 pipeline-ir = { path = "../pipeline-ir" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
-tokio = { version = "1", features = ["macros", "time"] }
-
-[dev-dependencies]
-pipeline-api = { path = "../pipeline-api" }
+tar = "0.4"
+tokio = { version = "1", features = ["macros", "rt", "time"] }

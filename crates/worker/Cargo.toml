@@ -27,10 +27,16 @@ aws-sdk-cloudwatchlogs = "1"
 aws-sdk-dynamodb = "1"
 aws-sdk-ec2 = "1"
 aws-sdk-s3 = "1"
+aws-sdk-secretsmanager = "1"
 aws-sdk-sfn = "1"
 aws-sdk-sqs = "1"
 aws-smithy-types = "1"
+base64 = "0.22"
 control-plane = { path = "../control-plane" }
+flate2 = "1"
+github = { path = "../github" }
 pipeline-api = { path = "../pipeline-api" }
+ring = "0.17"
+tar = "0.4"
 tiny_http = "0.12"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

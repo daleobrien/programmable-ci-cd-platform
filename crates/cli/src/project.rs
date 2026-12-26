@@ -1,12 +1,11 @@
 //! Finding, building and running a project's pipeline crate.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use pipeline_api::{Evaluation, FORMAT, OUTPUT_VARIABLE};
+use pipeline_api::{OUTPUT_VARIABLE, read};
 use pipeline_ir::Pipeline;
 use serde_json::Value;
 
@@ -101,52 +100,7 @@ impl Project {
         let written = written.map_err(
             |_| "error: the pipeline crate wrote nothing; main must end with Pipelines::write",
         )?;
-        self.read(&written)
-    }
-
-    fn read(&self, written: &str) -> Result<Vec<Pipeline>, String> {
-        let unreadable = |e| format!("error: can't read what the pipeline crate wrote: {e}");
-        let value: Value = serde_json::from_str(written).map_err(unreadable)?;
-        if value["format"] != FORMAT {
-            return Err(format!(
-                "error: this pipe reads evaluation format {FORMAT}, but the project's pipeline-api writes {}",
-                value["format"]
-            ));
-        }
-        let evaluation: Evaluation = serde_json::from_value(value).map_err(unreadable)?;
-        if evaluation.pipelines.is_empty() {
-            return Err("error: the pipeline crate describes no pipelines".into());
-        }
-        let mut pipelines = Vec::new();
-        let mut errors = String::new();
-        for pipeline in evaluation.pipelines {
-            for mistake in &pipeline.mistakes {
-                let _ = writeln!(
-                    errors,
-                    "error: {}: {}: {}",
-                    pipeline.name, mistake.at, mistake.message
-                );
-                if let Some(place) = &mistake.place {
-                    let _ = writeln!(errors, "  --> {}/{place}", self.shown_folder());
-                }
-            }
-            // Checked again: the crate may use another version of the IR.
-            match pipeline
-                .document
-                .map(|d| pipeline_ir::parse(&d.to_string()))
-            {
-                Some(Ok(parsed)) => pipelines.push(parsed),
-                Some(Err(e)) => {
-                    let _ = writeln!(errors, "error: {}: {e}", pipeline.name);
-                }
-                None => {}
-            }
-        }
-        if errors.is_empty() {
-            Ok(pipelines)
-        } else {
-            Err(errors.trim_end().into())
-        }
+        read(&written, &self.shown_folder())
     }
 
     /// The crate's folder as seen from here, so a terminal can open it.
