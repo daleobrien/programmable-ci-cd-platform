@@ -1470,6 +1470,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "github"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "links",
+ "ring",
+ "serde",
+ "serde_json",
+ "tar",
+ "tiny_http",
+ "ureq",
+]
+
+[[package]]
 name = "group"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1777,12 +1792,21 @@ version = "0.1.0"
 dependencies = [
  "aws-config",
  "aws-sdk-dynamodb",
+ "base64 0.22.1",
  "clap",
  "control-plane",
+ "flate2",
+ "getrandom 0.3.4",
+ "github",
+ "links",
  "pipeline-api",
+ "ring",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
+ "tiny_http",
  "tokio",
+ "ureq",
  "zip",
 ]
 

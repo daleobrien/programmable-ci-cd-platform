@@ -26,6 +26,8 @@ pub use storage::{budget, storage};
 
 /// Everything is named or tagged with this.
 pub const NAME: &str = "pipe";
+/// The secret that has the key of our GitHub App, in the storage stack.
+pub const GITHUB_KEY: &str = "PipeGitHubKey";
 pub const BUDGET_REGION: &str = "us-east-1";
 
 const DAYS_LOGS_ARE_KEPT: u32 = 30;

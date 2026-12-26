@@ -6,7 +6,7 @@ use control_plane::KEPT_DAYS;
 
 use crate::{
     DAYS_CACHES_ARE_KEPT, DAYS_CHECKPOINTS_ARE_KEPT, DAYS_PIPELINES_ARE_KEPT,
-    DAYS_SOURCES_ARE_KEPT, NAME, export,
+    DAYS_SOURCES_ARE_KEPT, GITHUB_KEY, NAME, export,
 };
 
 pub fn budget() -> Value {
@@ -125,6 +125,14 @@ pub fn storage() -> Value {
                     "LifecycleConfiguration": { "Rules": rules },
                 },
             },
+            // Empty until `pipe-aws github` puts a key in it. The name starts
+            // with this one, which is how roles are held to it.
+            GITHUB_KEY: {
+                "Type": "AWS::SecretsManager::Secret",
+                "DeletionPolicy": "Delete",
+                "UpdateReplacePolicy": "Retain",
+                "Properties": { "Description": "pipe: the key of its GitHub App" },
+            },
             "BucketPolicy": {
                 "Type": "AWS::S3::BucketPolicy",
                 "Properties": {
@@ -168,6 +176,7 @@ pub fn storage() -> Value {
         "Outputs": {
             "Table": export("table", json!({ "Ref": "Table" })),
             "TableArn": export("table-arn", json!({ "Fn::GetAtt": ["Table", "Arn"] })),
+            GITHUB_KEY: { "Value": { "Ref": GITHUB_KEY } },
             "Bucket": export("bucket", json!({ "Ref": "Bucket" })),
             "BucketArn": export("bucket-arn", json!({ "Fn::GetAtt": ["Bucket", "Arn"] })),
         },

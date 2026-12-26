@@ -10,6 +10,7 @@ use serde_json::Value;
 use ureq::Agent;
 
 /// Why something wasn't done.
+#[derive(Debug)]
 pub enum Refused {
     /// Asking again could help.
     ForNow(String),

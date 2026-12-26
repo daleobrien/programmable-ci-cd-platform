@@ -157,13 +157,30 @@ Every push to `main` deploys, once it passes the checks. The pipeline is in [`.p
 Run `./install.sh` again:
 
 - **To change a setting**, such as `./install.sh --max-jobs 4`. Settings that are not given stay as they were. The pipeline uses the limits kept in `pipe-deployer`, and leaves the email and monthly amount as they are on the stacks.
-- **After changing [`deployer.rs`](../crates/infrastructure/src/deployer.rs)**, which a new kind of AWS resource may need. The pipeline cannot change its own role.
+- **After changing [`deployer.rs`](../crates/infrastructure/src/deployer.rs)**, which a new kind of AWS resource may need. The pipeline cannot change its own role. Do this before pushing, or the deployment fails.
 
 This deploys what is in the working folder, with the same settings as the pipeline:
 
 ```bash
 cargo run -p infrastructure -- deploy --account <account>
 ```
+
+### Connecting it to GitHub
+
+This makes a GitHub App of your own, for the repositories that you name. Give each with an option of its own:
+
+```bash
+cargo run -p infrastructure -- github --account <account> --repository <owner/name>
+```
+
+It prints an address to open. GitHub then asks you to approve the App, and where to install it. **GitHub's page starts with every repository chosen**, so change that to the ones you named. The command waits, and says what is wrong, until the App can see those and no others.
+
+- The App can read code and pull requests, and write check results. It can't change code or settings.
+- Its key goes straight to AWS Secrets Manager, and is never shown. The secret costs about $0.40 a month, whether it is used or not.
+- Run it again to change the repositories, or with `--new` to replace an App that has been deleted.
+- Deleting the platform deletes the key, and leaves the App on GitHub for you to delete.
+
+**Nothing uses the App yet.** Its webhooks go to an address that answers "not found" until Phase 7's step 5.
 
 ### What the pipeline can do
 

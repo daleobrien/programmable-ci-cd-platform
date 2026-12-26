@@ -1,0 +1,252 @@
+//! Connecting to GitHub, with stand-ins for it, a browser and the `aws`
+//! command.
+
+#[path = "../../github/tests/fake/mod.rs"]
+mod fake;
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Child, ChildStderr, Command, Stdio};
+
+use fake::GitHub;
+use serde_json::Value;
+
+struct World {
+    github: GitHub,
+    folder: PathBuf,
+}
+
+/// An `aws` that keeps the secret in a file, and notes what it's asked.
+const AWS: &str = r#"#!/bin/sh
+cd "$(dirname "$0")"
+echo "$*" >> log
+case "$*" in
+    sts*) echo 111122223333;;
+    *OutputKey*PipeGitHubKey*) echo the-secret;;
+    *OutputKey*Url*) echo https://the-api;;
+    *describe-secret*) if [ -e secret ]; then echo '{"1":["AWSCURRENT"]}'; else echo None; fi;;
+    *get-secret-value*) cat secret;;
+    *put-secret-value*) cat > secret; echo 1;;
+esac
+"#;
+
+impl World {
+    fn new(name: &str) -> Self {
+        let folder =
+            std::env::temp_dir().join(format!("pipe-connect-{}-{name}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("aws"), AWS).unwrap();
+        fs::set_permissions(folder.join("aws"), fs::Permissions::from_mode(0o755)).unwrap();
+        let github = GitHub::new();
+        github.state().repositories = vec![(1, "someone/thing".into())];
+        Self { github, folder }
+    }
+
+    fn start(&self, arguments: &[&str]) -> (Child, BufReader<ChildStderr>) {
+        let path = std::env::var("PATH").unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pipe-aws"))
+            .args(["github", "--account", "111122223333"])
+            .args([
+                "--github-api",
+                &self.github.url,
+                "--github-web",
+                &self.github.url,
+            ])
+            .args(arguments)
+            .env("PATH", format!("{}:{path}", self.folder.display()))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = BufReader::new(child.stderr.take().unwrap());
+        (child, said)
+    }
+
+    fn secret(&self) -> Value {
+        serde_json::from_str(&fs::read_to_string(self.folder.join("secret")).unwrap()).unwrap()
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.folder.join("log")).unwrap_or_default()
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn line(said: &mut impl BufRead) -> String {
+    let mut line = String::new();
+    said.read_line(&mut line).unwrap();
+    line
+}
+
+/// Whether it worked, and what it printed at the end.
+fn end(child: Child, said: &mut impl BufRead) -> (bool, String) {
+    let mut rest = String::new();
+    said.read_to_string(&mut rest).unwrap();
+    let ended = child.wait_with_output().unwrap();
+    rest += &String::from_utf8(ended.stdout).unwrap();
+    (ended.status.success(), rest)
+}
+
+/// Asks for a page as a browser would, but goes nowhere by itself.
+fn get(url: &str, host: Option<&str>) -> (u16, String, Option<String>) {
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .build()
+        .new_agent();
+    let mut get = agent.get(url);
+    if let Some(host) = host {
+        get = get.header("host", host);
+    }
+    let mut answer = get.call().unwrap();
+    let to = answer.headers().get("location");
+    let to = to.map(|to| to.to_str().unwrap().to_string());
+    let status = answer.status().as_u16();
+    (status, answer.body_mut().read_to_string().unwrap(), to)
+}
+
+#[test]
+fn an_app_is_approved_and_its_key_kept_out_of_sight() {
+    let world = World::new("new");
+    // As GitHub's page suggests: everything.
+    let two = vec![(1, "someone/thing".into()), (2, "someone/private".into())];
+    world.github.state().repositories = two;
+    let (child, mut said) = world.start(&["--repository", "Someone/Thing"]);
+    let first = line(&mut said);
+    let page = first.split_whitespace().nth(1).unwrap().to_string();
+    assert!(page.starts_with("http://localhost:"), "{first}");
+
+    // Another site can't use the browser to get at it.
+    assert_eq!(get(&page, Some("evil.example")).0, 403);
+    let (status, text, _) = get(&page, None);
+    assert_eq!(status, 200);
+    assert!(text.contains("<li><b>Someone/Thing</b></li>"));
+    let state = text.split("apps/new?state=").nth(1).unwrap();
+    let state = state.split('"').next().unwrap();
+    let manifest = text.split("name=\"manifest\" value=\"").nth(1).unwrap();
+    let manifest = manifest.split('"').next().unwrap().replace("&quot;", "\"");
+    let manifest: Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(manifest["public"], false);
+    assert_eq!(manifest["hook_attributes"]["url"], "https://the-api/github");
+    let mut writes = manifest["default_permissions"].as_object().unwrap().iter();
+    assert!(writes.all(|(what, may)| may == "read" || what == "checks"));
+
+    assert_eq!(
+        get(&format!("{page}/created?code=goodcode&state=no"), None).0,
+        403
+    );
+    assert_eq!(get(&format!("{page}/created?code=goodcode"), None).0, 403);
+    let back = format!("{page}/created?code={}&state={state}", fake::CODE);
+    let (status, _, to) = get(&back, None);
+    assert_eq!(status, 302);
+    let to = to.unwrap();
+    assert!(to.ends_with("/apps/pipe-someone/installations/new"), "{to}");
+
+    assert_eq!(
+        line(&mut said),
+        "made pipe-someone, and kept its key in AWS\n"
+    );
+    let wrong = line(&mut said);
+    assert!(
+        wrong.contains("can see someone/private, which you didn't name"),
+        "{wrong}"
+    );
+    // Nothing would be done for any repository yet.
+    assert_eq!(world.secret()["installed"], Value::Null);
+    world.github.state().repositories.pop();
+    let (worked, rest) = end(child, &mut said);
+    assert!(worked, "{rest}");
+    assert_eq!(rest, "pipe-someone can see only someone/thing\n");
+
+    let kept = world.secret();
+    assert_eq!(kept["key"], world.github.key);
+    assert_eq!(kept["installed"]["repositories"][0]["id"], 1);
+    // Not among the arguments, which any program can see.
+    let log = world.log();
+    assert!(
+        !log.contains("PRIVATE") && log.contains("file:///dev/stdin"),
+        "{log}"
+    );
+}
+
+/// Leaves an App there, as though it had been made before.
+fn connected(name: &str) -> World {
+    let world = World::new(name);
+    let kept = serde_json::json!({
+        "app": fake::APP, "slug": "pipe-someone", "key": world.github.key, "installed": null,
+    });
+    fs::write(world.folder.join("secret"), kept.to_string()).unwrap();
+    world
+}
+
+#[test]
+fn the_same_app_is_used_again() {
+    let world = connected("again");
+    let two = vec![(1, "someone/thing".into()), (2, "someone/other".into())];
+    world.github.state().repositories = two;
+    let both = [
+        "--repository",
+        "someone/thing",
+        "--repository",
+        "someone/other",
+    ];
+    let (child, mut said) = world.start(&both);
+    let (worked, said) = end(child, &mut said);
+    assert!(worked, "{said}");
+    assert_eq!(
+        said,
+        "pipe-someone can see only someone/thing, someone/other\n"
+    );
+    let installed = &world.secret()["installed"];
+    assert_eq!(installed["repositories"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn it_waits_to_be_installed_where_it_is_wanted() {
+    let world = connected("waits");
+    world.github.state().installed = false;
+    let (child, mut said) = world.start(&["--repository", "someone/other"]);
+    let wrong = line(&mut said);
+    assert!(wrong.contains("isn't installed on someone yet"), "{wrong}");
+    world.github.state().installed = true;
+    let wrong = line(&mut said);
+    let expect = "it can't see someone/other, and can see someone/thing, which you didn't name";
+    assert!(wrong.contains(expect), "{wrong}");
+    world.github.state().repositories = vec![(2, "someone/other".into())];
+    let (worked, said) = end(child, &mut said);
+    assert!(worked, "{said}");
+}
+
+#[test]
+fn an_app_that_is_gone_is_not_waited_for() {
+    let world = connected("gone");
+    world.github.state().fails_with = Some(404);
+    let (child, mut said) = world.start(&["--repository", "someone/thing"]);
+    let (worked, said) = end(child, &mut said);
+    assert!(!worked);
+    assert!(said.contains("use --new"), "{said}");
+}
+
+#[test]
+fn what_cannot_be_right_is_refused_before_anything_is_asked() {
+    let world = World::new("wrong");
+    for (names, why) in [
+        (&["thing"][..], "isn't a repository"),
+        (&["a/b/../c"], "isn't a repository"),
+        (&["a/b", "c/d"], "must all have the same owner"),
+    ] {
+        let names: Vec<&str> = names.iter().flat_map(|n| ["--repository", n]).collect();
+        let (child, mut said) = world.start(&names);
+        let (worked, said) = end(child, &mut said);
+        assert!(!worked && said.contains(why), "{said}");
+    }
+    assert_eq!(world.log(), "");
+}

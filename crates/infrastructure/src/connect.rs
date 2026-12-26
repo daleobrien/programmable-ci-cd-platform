@@ -1,0 +1,306 @@
+//! `pipe-aws github`: makes a GitHub App, has a person approve it, and keeps
+//! its key where only the platform can read it.
+//!
+//! GitHub makes an App from a form that a browser sends it, and hands the
+//! browser back with a code. So this serves one page, to this machine only.
+
+use std::time::{Duration, Instant};
+
+use clap::Args;
+use github::{App, Installed, Kept, Repository};
+use infrastructure::GITHUB_KEY;
+use links::Refused;
+use serde_json::json;
+use tiny_http::{Header, Response, Server};
+
+use crate::{Place, Result, aws, aws_given, check_account, stack_output};
+
+/// How long a person has for each part. GitHub's code lasts as long.
+const PATIENCE: Duration = Duration::from_secs(60 * 60);
+const BETWEEN_LOOKS: Duration = Duration::from_secs(3);
+
+#[derive(Args)]
+pub struct Options {
+    /// A repository to work for, such as someone/thing. Give every one, each
+    /// with an option of its own
+    #[arg(long = "repository", required = true, value_name = "OWNER/NAME")]
+    repositories: Vec<String>,
+    /// Make another App, in place of the one there is
+    #[arg(long)]
+    new: bool,
+    #[arg(long, hide = true, default_value = github::API)]
+    github_api: String,
+    #[arg(long, hide = true, default_value = "https://github.com")]
+    github_web: String,
+}
+
+pub fn connect(place: &Place, options: &Options) -> Result<()> {
+    let owner = owner(&options.repositories)?;
+    check_account(place)?;
+    let region = &place.region;
+    let secret = stack_output(region, "storage", GITHUB_KEY)
+        .map_err(|why| format!("{why}; run ./install.sh first"))?;
+    let kept = match options.new {
+        true => None,
+        false => read(region, &secret)?,
+    };
+    let mut kept = match kept {
+        Some(kept) => kept,
+        None => {
+            let url = stack_output(region, "control", "Url")?;
+            let kept = make(options, owner, &url, |kept| keep(region, &secret, kept))?;
+            eprintln!("made {}, and kept its key in AWS", kept.slug);
+            kept
+        }
+    };
+    let app = App::new(&options.github_api, kept.app, &kept.key)?;
+    let installed = wait_for(&app, &kept.slug, owner, options)?;
+    let names: Vec<&str> = installed
+        .repositories
+        .iter()
+        .map(|r| r.full_name.as_str())
+        .collect();
+    println!("{} can see only {}", kept.slug, names.join(", "));
+    kept.installed = Some(installed);
+    keep(region, &secret, &kept)
+}
+
+/// Who has all of these. An App of one account can't be installed on another.
+fn owner(repositories: &[String]) -> Result<&str> {
+    if let Some(wrong) = repositories.iter().find(|r| !github::is_repository(r)) {
+        return Err(format!(
+            "'{wrong}' isn't a repository, such as someone/thing"
+        ));
+    }
+    let mut owners = repositories.iter().filter_map(|r| r.split_once('/'));
+    let first = owners.next().map(|(owner, _)| owner);
+    let first = first.ok_or("say --repository")?;
+    match owners.any(|(owner, _)| !owner.eq_ignore_ascii_case(first)) {
+        true => Err("the repositories must all have the same owner".into()),
+        false => Ok(first),
+    }
+}
+
+fn read(region: &str, secret: &str) -> Result<Option<Kept>> {
+    let one = |what: &str, query: &str| {
+        let which = ["--secret-id", secret, "--query", query];
+        aws(region, &[&["secretsmanager", what][..], &which].concat())
+    };
+    // It's there from when the platform is installed, with nothing in it.
+    if one("describe-secret", "VersionIdsToStages")? == "None" {
+        return Ok(None);
+    }
+    let text = one("get-secret-value", "SecretString")?;
+    // The reason could have some of the key in it.
+    let kept = serde_json::from_str(&text);
+    kept.map(Some)
+        .map_err(|_| "what is kept about the App can't be read; use --new".into())
+}
+
+fn keep(region: &str, secret: &str, kept: &Kept) -> Result<()> {
+    let text = serde_json::to_string(kept).map_err(|e| e.to_string())?;
+    let put = ["secretsmanager", "put-secret-value", "--secret-id", secret];
+    let from = ["--secret-string", "file:///dev/stdin"];
+    let printed = ["--query", "VersionId"];
+    aws_given(region, &[&put[..], &from, &printed].concat(), &text).map(drop)
+}
+
+/// Serves the page until GitHub sends the browser back to it. The App's key is
+/// given only once, so it goes to `keep` before anything else.
+fn make(
+    options: &Options,
+    owner: &str,
+    platform: &str,
+    keep: impl Fn(&Kept) -> Result<()>,
+) -> Result<Kept> {
+    let api = &options.github_api;
+    let settings = match github::is_organisation(api, owner)? {
+        true => format!("organizations/{owner}/settings"),
+        false => "settings".into(),
+    };
+    let server = Server::http("127.0.0.1:0").map_err(|e| format!("can't serve a page: {e}"))?;
+    let port = server.server_addr().to_ip().map_or(0, |a| a.port());
+    let here = format!("localhost:{port}");
+    let state = unguessable()?;
+    let manifest = json!({
+        // GitHub allows 34 characters, and lets a person change it.
+        "name": format!("pipe-{owner}").chars().take(34).collect::<String>(),
+        "url": "https://github.com/daleobrien/programmable-ci-cd-platform",
+        "description": "Runs this account's pipelines on its own AWS account",
+        "public": false,
+        "redirect_url": format!("http://{here}/created"),
+        // Nothing answers there yet. It can't be turned on later.
+        "hook_attributes": { "url": format!("{platform}/github"), "active": true },
+        "default_permissions": github::PERMISSIONS.iter().copied()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        "default_events": ["check_run", "check_suite", "pull_request", "push"],
+    });
+    let to = format!("{}/{settings}/apps/new?state={state}", options.github_web);
+    let page = page(&to, &manifest.to_string(), &options.repositories);
+    eprintln!("open http://{here} in a browser where you're signed in to GitHub");
+
+    let until = Instant::now() + PATIENCE;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let request = server.recv_timeout(left).map_err(|e| e.to_string())?;
+        let request = request.ok_or("nobody approved the App within an hour")?;
+        // A page elsewhere can have a browser ask us things, by some other
+        // name for this machine.
+        let mut headers = request.headers().iter();
+        let ours = headers.any(|h| h.field.equiv("host") && h.value == here.as_str());
+        let (path, query) = request.url().split_once('?').unwrap_or((request.url(), ""));
+        let value = |name: &str| {
+            let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+            pairs.find(|(n, _)| *n == name).map_or("", |(_, v)| v)
+        };
+        let (status, text) = match path {
+            _ if !ours => (403, "This is only for this machine".into()),
+            "/" => (200, page.clone()),
+            "/created" if value("state") != state => (403, "This didn't start here".into()),
+            "/created" => {
+                let made = github::created(api, value("code"));
+                let kept = made.map_err(String::from).and_then(|made| {
+                    let kept = Kept {
+                        app: made.id,
+                        slug: made.slug,
+                        key: made.pem,
+                        installed: None,
+                    };
+                    keep(&kept).map(|()| kept)
+                });
+                let to = kept.as_ref().ok();
+                let to = to.map(|kept| install_address(options, &kept.slug));
+                let to = to.and_then(|to| Header::from_bytes("location", to).ok());
+                let _ = request.respond(match to {
+                    Some(to) => Response::from_string("")
+                        .with_status_code(302)
+                        .with_header(to),
+                    None => Response::from_string("That didn't work. The terminal says why.")
+                        .with_status_code(500),
+                });
+                return kept.map_err(|why| {
+                    let web = &options.github_web;
+                    format!("{why}\nif GitHub made the App, delete it at {web}/{settings}/apps, then try again")
+                });
+            }
+            _ => (404, "There is nothing here".into()),
+        };
+        let html = Header::from_bytes("content-type", "text/html; charset=utf-8");
+        let mut response = Response::from_string(text).with_status_code(status);
+        response.add_header(html.map_err(|()| "a bad header")?);
+        let _ = request.respond(response);
+    }
+}
+
+fn install_address(options: &Options, slug: &str) -> String {
+    format!("{}/apps/{slug}/installations/new", options.github_web)
+}
+
+fn unguessable() -> Result<String> {
+    let mut bytes = [0; 24];
+    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn page(to: &str, manifest: &str, repositories: &[String]) -> String {
+    let safe = |text: &str| {
+        let text = text.replace('&', "&amp;").replace('"', "&quot;");
+        text.replace('<', "&lt;").replace('>', "&gt;")
+    };
+    let list = repositories
+        .iter()
+        .map(|name| format!("<li><b>{}</b></li>", safe(name)));
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Connect pipe to GitHub</title>
+<style>body {{ font: 16px/1.5 system-ui; max-width: 38em; margin: 4em auto; padding: 0 1em }}
+button {{ font: inherit; padding: .5em 1em }}</style>
+<h1>Connect pipe to GitHub</h1>
+<p>GitHub will ask you to make an App. It can read code and pull requests, and
+write check results. It can't change code or settings.</p>
+<p>Then it asks where to install it. <b>All repositories is chosen to begin
+with.</b> Choose "Only select repositories" instead, and pick only:</p>
+<ul>{}</ul>
+<form method="post" action="{}">
+<input type="hidden" name="manifest" value="{}">
+<button>Go to GitHub</button>
+</form>
+</html>
+"#,
+        list.collect::<String>(),
+        safe(to),
+        safe(manifest),
+    )
+}
+
+/// Waits until the App can see what was asked for and nothing else, saying
+/// what is wrong meanwhile.
+fn wait_for(app: &App, slug: &str, owner: &str, options: &Options) -> Result<Installed> {
+    let until = Instant::now() + PATIENCE;
+    let mut said = String::new();
+    loop {
+        let wrong = match look(app, owner, &options.repositories) {
+            Ok(Ok(installed)) => return Ok(installed),
+            Ok(Err(None)) => {
+                let to = install_address(options, slug);
+                format!("it isn't installed on {owner} yet; do that at {to}")
+            }
+            Ok(Err(Some(wrong))) => wrong,
+            Err(Refused::ForNow(why)) => format!("GitHub can't say for now: {why}"),
+            Err(Refused::Final(why)) => {
+                return Err(format!(
+                    "GitHub doesn't know the App: {why}\nif it has been deleted, use --new"
+                ));
+            }
+        };
+        if Instant::now() > until {
+            return Err(format!("gave up after an hour: {wrong}"));
+        }
+        if wrong != said {
+            eprintln!("waiting: {wrong}");
+            said = wrong;
+        }
+        std::thread::sleep(BETWEEN_LOOKS);
+    }
+}
+
+type Looked = std::result::Result<Installed, Option<String>>;
+
+fn look(app: &App, owner: &str, wanted: &[String]) -> github::Result<Looked> {
+    let all = app.installations()?.into_iter();
+    let ours = |login: &str| login.eq_ignore_ascii_case(owner);
+    let Some(there) = all.into_iter().find(|i| ours(&i.account.login)) else {
+        return Ok(Err(None));
+    };
+    let seen = app.repositories(there.id)?;
+    let same = |a: &String, b: &Repository| a.eq_ignore_ascii_case(&b.full_name);
+    let missing: Vec<&str> = wanted
+        .iter()
+        .filter(|name| !seen.iter().any(|r| same(name, r)))
+        .map(String::as_str)
+        .collect();
+    let extra = seen.iter().filter(|r| !wanted.iter().any(|n| same(n, r)));
+    let extra: Vec<&str> = extra.map(|r| r.full_name.as_str()).collect();
+    let mut wrong = Vec::new();
+    if !missing.is_empty() {
+        wrong.push(format!("can't see {}", missing.join(", ")));
+    }
+    if let Some(first) = extra.first() {
+        let others = match extra.len() {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        };
+        wrong.push(format!("can see {first}{others}, which you didn't name"));
+    }
+    if !wrong.is_empty() {
+        let settings = &there.html_url;
+        let wrong = wrong.join(", and ");
+        return Ok(Err(Some(format!("it {wrong}; change that at {settings}"))));
+    }
+    Ok(Ok(Installed {
+        id: there.id,
+        repositories: seen,
+    }))
+}

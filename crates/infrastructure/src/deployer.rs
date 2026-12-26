@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::{NAME, export};
+use crate::{GITHUB_KEY, NAME, export};
 
 const GITHUB: &str = "token.actions.githubusercontent.com";
 
@@ -302,6 +302,18 @@ fn change_the_stacks() -> Vec<Value> {
                 here("sqs", &control),
                 s3(&kept),
             ]),
+        ),
+        // Never to read what is in it.
+        allow(
+            &[
+                "secretsmanager:CreateSecret",
+                "secretsmanager:DeleteSecret",
+                "secretsmanager:DescribeSecret",
+                "secretsmanager:TagResource",
+                "secretsmanager:UntagResource",
+                "secretsmanager:UpdateSecret",
+            ],
+            here("secretsmanager", &format!("secret:{GITHUB_KEY}-*")),
         ),
         // These have names that say nothing of the stack.
         allow(

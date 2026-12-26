@@ -2,6 +2,8 @@
 //! It works through the `aws` command, so it uses whatever account and
 //! credentials that does.
 
+mod connect;
+
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -45,6 +47,16 @@ enum Action {
     },
     /// Build what runs on AWS, for `deploy --from`. This needs no account
     Build { folder: PathBuf },
+    /// Connect the platform to GitHub, through a GitHub App of your own
+    ///
+    /// GitHub asks you to approve the App, and which repositories it may see.
+    /// Run it again to change those.
+    Github {
+        #[command(flatten)]
+        place: Place,
+        #[command(flatten)]
+        options: connect::Options,
+    },
     /// Delete the platform, with every run and image it has
     Destroy {
         #[command(flatten)]
@@ -179,6 +191,7 @@ fn main() -> ExitCode {
         Action::Install { place, settings } => install(&place, &settings),
         Action::Deploy { place, from } => deploy(&place, from.as_deref()),
         Action::Build { folder } => build(&folder),
+        Action::Github { place, options } => connect::connect(&place, &options),
         Action::Destroy { place } => destroy(&place),
     };
     match done {
@@ -235,6 +248,27 @@ fn aws(region: &str, arguments: &[&str]) -> Result<String> {
         .args(arguments)
         .args(["--region", region, "--output", "text"]);
     output(command.env("AWS_PAGER", ""))
+}
+
+/// The same, with something that mustn't be seen among the arguments, where any
+/// program could read it. They name it as `file:///dev/stdin`.
+fn aws_given(region: &str, arguments: &[&str], given: &str) -> Result<String> {
+    let mut command = Command::new("aws");
+    command
+        .args(arguments)
+        .args(["--region", region, "--output", "text"]);
+    command.env("AWS_PAGER", "").stdin(Stdio::piped());
+    let child = command.stdout(Stdio::piped()).stderr(Stdio::inherit());
+    let mut child = child.spawn().map_err(|e| format!("can't run aws: {e}"))?;
+    let told = child
+        .stdin
+        .take()
+        .map(|mut to| to.write_all(given.as_bytes()));
+    let ran = child.wait_with_output().map_err(|e| e.to_string())?;
+    match (ran.status.success(), told) {
+        (true, Some(Ok(()))) => Ok(String::from_utf8_lossy(&ran.stdout).trim().into()),
+        _ => Err(format!("aws {} failed", arguments[..2].join(" "))),
+    }
 }
 
 fn check_account(place: &Place) -> Result<()> {
