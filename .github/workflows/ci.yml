@@ -1,6 +1,6 @@
 # Made by pipe from the pipeline 'ci'.
 # To change it, change .pipe and run: pipe compile --target github
-# sha256:92e759b648f470d5523ab013d2782640873de0fe02ca249d3d10e1f4ad5c1ea6
+# sha256:76347c75dba1e62cdd728b0897beb987c327579b327decb37497852099204231
 
 name: ci
 
@@ -35,13 +35,14 @@ jobs:
       - name: Install the toolchain
         working-directory: pipe
         run: rustup toolchain install --no-self-update
-      - name: Bring back cargo
+      - name: Bring back cargo-small
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |-
             ~/.cargo/registry
             pipe/target
-          key: 'ci.check.cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''pipe/Cargo.lock'', ''pipe/rust-toolchain.toml'') }}'
+          key: 'ci.check.cargo-small-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''pipe/Cargo.lock'', ''pipe/rust-toolchain.toml'') }}'
+          restore-keys: 'ci.check.cargo-small-${{ runner.os }}-${{ runner.arch }}-'
       - name: format
         timeout-minutes: 60
         working-directory: pipe
@@ -51,14 +52,23 @@ jobs:
       - name: clippy
         timeout-minutes: 60
         working-directory: pipe
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: test
         timeout-minutes: 60
         working-directory: pipe
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
         run: cargo test --locked --workspace
       - name: workflows
         timeout-minutes: 60
         working-directory: pipe
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
         run: cargo run --locked -p pipe-cli -- --locked compile --target github --check
   test-aws:
     runs-on: ubuntu-24.04
@@ -76,13 +86,14 @@ jobs:
       - name: Install the toolchain
         working-directory: pipe
         run: rustup toolchain install --no-self-update
-      - name: Bring back cargo
+      - name: Bring back cargo-small
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |-
             ~/.cargo/registry
             pipe/target
-          key: 'ci.test-aws.cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''pipe/Cargo.lock'', ''pipe/rust-toolchain.toml'') }}'
+          key: 'ci.test-aws.cargo-small-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(''pipe/Cargo.lock'', ''pipe/rust-toolchain.toml'') }}'
+          restore-keys: 'ci.test-aws.cargo-small-${{ runner.os }}-${{ runner.arch }}-'
       - name: tools
         timeout-minutes: 60
         working-directory: pipe
@@ -93,6 +104,8 @@ jobs:
         timeout-minutes: 60
         working-directory: pipe
         env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
           PIPE_TEST_AWS: 'http://127.0.0.1:5555'
         run: |-
           ../tools/bin/moto_server -p 5555 >../moto.log 2>&1 &

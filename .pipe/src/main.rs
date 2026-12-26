@@ -73,20 +73,20 @@ programs/pipe-aws deploy --from programs --region "$AWS_REGION" --account "$acco
 fn check(p: &Pipeline, source: &Source) -> Job {
     let job = p.job("check", Machine::linux(Arch::X86_64));
     job.description("Format, lint and test, and see that the workflows are up to date");
-    rust(&job, source);
+    rust(&job, source, "cargo-small");
     job.run(
         "format",
         "cargo fmt --all --check\ncargo fmt --manifest-path .pipe/Cargo.toml --check",
     );
-    job.run(
+    small(&job.run(
         "clippy",
         "cargo clippy --locked --workspace --all-targets -- -D warnings",
-    );
-    job.run("test", "cargo test --locked --workspace");
-    job.run(
+    ));
+    small(&job.run("test", "cargo test --locked --workspace"));
+    small(&job.run(
         "workflows",
         "cargo run --locked -p pipe-cli -- --locked compile --target github --check",
-    );
+    ));
     job
 }
 
@@ -95,7 +95,7 @@ fn check(p: &Pipeline, source: &Source) -> Job {
 fn test_aws(p: &Pipeline, source: &Source) -> Job {
     let job = p.job("test-aws", Machine::linux(Arch::X86_64));
     job.description("Test the AWS parts against Moto, which stands in for it");
-    rust(&job, source);
+    rust(&job, source, "cargo-small");
     job.run(
         "tools",
         "python3 -m venv ../tools
@@ -103,14 +103,14 @@ fn test_aws(p: &Pipeline, source: &Source) -> Job {
     );
     // In one command, as what a command leaves running is stopped. The tests
     // that are skipped build every program for AWS, which the build job does.
-    job.run(
+    let test = job.run(
         "test",
         r#"../tools/bin/moto_server -p 5555 >../moto.log 2>&1 &
 trap "kill $!" EXIT
 curl -fsS --retry 30 --retry-delay 1 --retry-connrefused -o /dev/null "$PIPE_TEST_AWS/moto-api/"
 cargo test --locked --workspace -- --ignored --skip installing"#,
-    )
-    .env("PIPE_TEST_AWS", "http://127.0.0.1:5555");
+    );
+    small(&test).env("PIPE_TEST_AWS", "http://127.0.0.1:5555");
     job
 }
 
@@ -118,10 +118,7 @@ cargo test --locked --workspace -- --ignored --skip installing"#,
 fn build(p: &Pipeline, source: &Source) -> Output {
     let job = p.job("build", Machine::linux(Arch::X86_64));
     job.description("Build the programs that run on AWS, and the one that deploys them");
-    // From nothing it takes over 20 minutes, nearly all of it on dependencies
-    // that a change to Cargo.lock leaves as they were.
-    job.extension("github", json!({ "older_caches": true }));
-    rust(&job, source);
+    rust(&job, source, "cargo");
     job.run(
         "tools",
         "python3 -m venv ../tools
@@ -137,11 +134,25 @@ cp target/release/pipe-aws programs/"#,
     job.directory("programs", "pipe/programs").keep_days(7)
 }
 
-fn rust(job: &Job, source: &Source) {
+/// Has Cargo leave out what only a debugger or a later build in the same folder
+/// would use. That is over half of a cache, and GitHub keeps 10 GB in all. Each
+/// command of a job needs it, or Cargo builds everything twice.
+fn small(action: &Action) -> &Action {
+    action
+        .env("CARGO_PROFILE_DEV_DEBUG", "0")
+        .env("CARGO_INCREMENTAL", "0")
+}
+
+/// The cache's name is part of its key, so a new one is needed when what the
+/// job builds changes, but Cargo.lock doesn't.
+fn rust(job: &Job, source: &Source, cache: &str) {
+    // From nothing a job takes 10 to 20 minutes, nearly all of it on
+    // dependencies that a change to Cargo.lock leaves as they were.
+    job.extension("github", json!({ "older_caches": true }));
     job.input(source, "pipe").working_directory("pipe");
     job.toolchain_file("pipe/rust-toolchain.toml");
     job.cache(
-        "cargo",
+        cache,
         DependencyCache::new()
             .home_path(".cargo/registry")
             .workspace_path("pipe/target")
