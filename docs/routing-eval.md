@@ -1,6 +1,6 @@
 # eCad's routing eval on AWS
 
-Two pipelines in [`examples/ecad`](../examples/ecad/.pipe/src/main.rs) route eCad's corpus of real boards. **Neither has run to the end on AWS.** The large one was [stopped part way](#what-a-partial-run-showed), with every finished routing the same as before. The small one has not been tried.
+Two pipelines in [`examples/ecad`](../examples/ecad/.pipe/src/main.rs) route eCad's corpus of real boards. The large one has [run to the end on AWS](#a-whole-run-that-lost-its-machine), though its machine was taken away part way, and every routing was the same as before. **It has not run without an interruption**, so the time and cost of that are still estimates. The small one has not been tried.
 
 | Pipeline | Machine | Boards at once | What it's for |
 |---|---|---|---|
@@ -25,9 +25,28 @@ Spot prices are Melbourne's on 25 December 2026, from the cheapest zone to the d
 - **48 CPUs should be about 6% slower**, inside the 10% that the plan allows. With 32 at once it would be 28% slower.
 - **The platform doesn't look for the cheapest zone.** It starts with one picked from the run's name.
 - **It uses On-Demand if there is no Spot machine**, at up to eight times the price. A job can't ask for Spot only.
-- **A run that loses its machine goes on from what it last saved**, at most 5 minutes before, and builds eCad again first. This has not been tried on AWS.
+- **A run that loses its machine goes on from what it last saved**, at most 5 minutes before, and builds eCad again first. In [the one tried](#a-whole-run-that-lost-its-machine), that took 7 minutes from losing the machine to routing again.
 
 The pipelines used to allow six tries of 30 hours. At On-Demand prices that is nearly $900.
+
+## A whole run that lost its machine
+
+On 26 December 2026 `ecad-routing-eval` ran on Spot, and its machine was terminated by hand, without notice, 5 seconds after the first [checkpoint](aws.md#checkpoints) was saved. The run then finished by itself.
+
+| | |
+|---|---|
+| Routings the same as `core4`'s, by the hash of their copper | **249 of 249**. The other 11 were killed at 25 minutes, and are the 11 that `core4` killed |
+| Saved when the machine went | 217 of 260, in 6.3 MB |
+| Routed again | One that ended after the checkpoint, and those that were still going |
+| Until another machine was asked for | 4 min 17 s, nearly all of it waiting for the first to answer |
+| Until it was routing again | 7 min 4 s, of which building eCad was 1 min 57 s |
+| Saving or bringing a checkpoint | About 0.2 s |
+| Time in all, from dispatched to ended | 38 minutes |
+| Both machines, `c8g.24xlarge` in the dearest zone | About $0.41, from their hours and the Spot price |
+
+- **It was `core4`'s commit with two changes:** the compiler pinned to that of 21 December, and eCad's later fix for resuming after a line that was cut short. No line was, this time.
+- **Each board took as long as in `core4`**: 0.2% more in all, over the 249.
+- **AWS did not take the machine back itself**, so what happens on its notice is tested only against Moto.
 
 ## What a partial run showed
 
@@ -41,8 +60,8 @@ On 25 December 2026 `ecad-routing-eval` ran on a Spot `c8g.24xlarge` with `core4
 | From sending the run to the first routing | 3 min 3 s, of which building took 1 min 56 s | Not recorded |
 | Machine | About $0.12, for 10 minutes | Not recorded |
 
-- **"The same" is from the log:** nets routed, problems at the gate, length, vias and steps. The hashes of the copper were lost with the machine, as a job that is stopped sends no outputs.
-- **Not shown:** the 19 that were still going, of which `core4` had killed 11, the time and cost of a whole run, and anything about 48 CPUs.
+- **"The same" is from the log:** nets routed, problems at the gate, length, vias and steps. The hashes of the copper were lost with the machine, as a job that is stopped sends no outputs. [The later run](#a-whole-run-that-lost-its-machine) has them.
+- **Not shown by this one:** the 19 that were still going, of which `core4` had killed 11, the time and cost of a whole run, and anything about 48 CPUs.
 
 ## How to tell if it matches
 

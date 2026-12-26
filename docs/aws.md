@@ -89,7 +89,7 @@ The project and branch are what the caller says they are. That will do only whil
 
 ### Checkpoints
 
-A job that asks for a [checkpoint](writing-pipelines.md#files) has that folder saved to S3 as it runs. If its machine is lost, or it fails and is tried again, the next attempt starts with the last one saved. **This has been tested only against Moto.**
+A job that asks for a [checkpoint](writing-pipelines.md#files) has that folder saved to S3 as it runs. If its machine is lost, or it fails and is tried again, the next attempt starts with the last one saved. It has [worked on AWS](routing-eval.md#a-whole-run-that-lost-its-machine) for a machine that went without notice. With notice, it has been tested only against Moto.
 
 - **It is saved** as often as the job asked, if anything has changed. It is also saved as soon as AWS gives notice that it is taking the machine back, or might, and again once the job has stopped.
 - **A machine that goes without notice loses what was written since the last one.** A copy can also be from part way through a write. The job must cope with both.

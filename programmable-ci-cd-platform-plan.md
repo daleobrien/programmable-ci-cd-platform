@@ -90,7 +90,7 @@ These are proposed starting targets. Confirm them in Phase 0 and replace them wi
 | Jobs lost or stuck without a terminal state | Zero |
 | eCad routing eval: elapsed time | Within 10% of the baseline: about 26 minutes for `core` on `c8g.24xlarge`, not counting setup |
 | eCad routing eval: cost | Below the baseline, by using more of the machine or a smaller one ([findings](docs/phase-0-findings.md)) |
-| eCad routing eval: manual steps after a Spot interruption | None (today the user reruns with `--resume`) |
+| eCad routing eval: manual steps after a Spot interruption | None (`eval_ec2.sh` needs a rerun with `--resume`). Measured: none |
 
 eCad's repository is public, so standard GitHub-hosted runners cost it nothing. Lower cost than GitHub is therefore not a target for its ordinary CI jobs.
 
@@ -1245,7 +1245,7 @@ CPU quotas in Melbourne are 128 for Spot and 256 for On-Demand, enough for one r
 
 **Progress**
 
-**Run on AWS on 25 December 2026.** The exit criteria are met, except two. No job tried to read another job's data on AWS, which only tests against Moto cover. And the cost target is for the routing eval, which has only [run in part](docs/routing-eval.md#what-a-partial-run-showed): its results matched, but no whole run was timed. The fallback to On-Demand has not been tried on AWS either. [The AWS guide](docs/aws.md#what-the-first-machines-showed) has the results.
+**Run on AWS on 25 December 2026.** The exit criteria are met, except two. No job tried to read another job's data on AWS, which only tests against Moto cover. And the cost target is for the routing eval, whose [results match](docs/routing-eval.md#a-whole-run-that-lost-its-machine), but no run without an interruption was timed. The fallback to On-Demand has not been tried on AWS either. [The AWS guide](docs/aws.md#what-the-first-machines-showed) has the results.
 
 Changes from the design:
 
@@ -1293,13 +1293,13 @@ Started:
 - **The same test pipelines run locally and on AWS**, with Moto standing in for AWS, and [compared](crates/worker/tests/parity.rs). They cover the rules in section 5.5 for jobs and commands, but not `concurrency` or lost machines, which local runs don't have, or pull requests, which neither has yet. They found two differences, both fixed: AWS retried a job that left out an output, and a local run of a pipeline with no source didn't know its branch or commit.
 - **The tests against Moto run on GitHub**, and a deployment waits for them.
 
-- **[Checkpoints](docs/aws.md#checkpoints)**, built on 26 December 2026. A job that loses its machine goes on from what it last saved. Tested against Moto, with a notice from AWS, with none, and with files that change while they are saved. Not yet tried on AWS.
+- **[Checkpoints](docs/aws.md#checkpoints)**, built on 26 December 2026. A job that loses its machine goes on from what it last saved. Tested against Moto, with a notice from AWS, with none, and with files that change while they are saved.
 
 - **[Queue priorities](docs/aws.md#when-the-platform-is-full)**, built on 26 December 2026. `pipe run --aws --priority` takes `high`, `normal` or `low`, and runs of the same priority now go oldest first. It is not in the IR, as it says something about one run and not the pipeline. Tested against Moto, and not yet tried on AWS.
 
-Still to do:
+- **A `core` routing eval [finished across a forced interruption](docs/routing-eval.md#a-whole-run-that-lost-its-machine)** on AWS, on 26 December 2026, with no manual steps. All 249 routings that finish were the same as in `core4`. Of those that had finished, only one was routed again: it ended in the 5 seconds between the last checkpoint and losing the machine.
 
-- A `core` routing eval on AWS across a forced interruption, which the exit criteria ask for. *Needs the owner's approval, as it costs money.*
+Everything here is built, and Phase 6 is done but for what has only been tried against Moto: queue priorities, and a checkpoint on AWS's own notice.
 
 ### Phase 7 — GitHub ephemeral runner integration
 
@@ -1693,8 +1693,8 @@ Do not make the first proof of concept depend on a complete distributed cache or
 
 - [x] The platform deploys and destroys cleanly.
 - [ ] eCad's Linux jobs run on x86-64 and ARM64 Spot workers from the same definition.
-- [ ] A `core` routing eval matches `eval_ec2.sh` in results, and meets the cost and time targets.
-- [ ] A routing eval resumes by itself after a Spot interruption.
+- [ ] A `core` routing eval matches `eval_ec2.sh` in results, and meets the cost and time targets. The results match; the targets need a run without an interruption.
+- [x] A routing eval resumes by itself after a Spot interruption. Shown by terminating its machine.
 - [ ] Submitting the macOS job to AWS fails with a clear message.
 - [ ] Logs and artefacts can be retrieved through the CLI.
 - [ ] Success, failure, timeout, cancellation and interruption all end in the correct state with no worker left running.
