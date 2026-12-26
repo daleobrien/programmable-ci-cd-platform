@@ -157,7 +157,13 @@ fn attempt(
     let caches = caches.map(|id| (id.clone(), single.cache_path(id)));
     let caches: Vec<_> = caches.collect();
     let state = single.state.clone();
-    single.bring = Some(caches::bring(api.clone(), &state, logs.listener()));
+    let brought = caches::Brought::default();
+    single.bring = Some(caches::bring(
+        api.clone(),
+        &state,
+        brought.clone(),
+        logs.listener(),
+    ));
     let result = single.run(stop, logs.listener());
     // First, so that a cache can't take the room they need.
     let sent = match result {
@@ -170,7 +176,7 @@ fn attempt(
     if !caches.is_empty() && !matches!(result, Attempt::Cancelled) {
         match not_kept {
             Some(why) => logs.say(&format!("== caches aren't kept: {why}")),
-            None => caches::keep(api, &caches, &state, stop, logs),
+            None => caches::keep(api, &caches, &brought, &state, stop, logs),
         }
     }
     let (status, reason) = match result {

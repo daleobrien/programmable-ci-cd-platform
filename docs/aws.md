@@ -66,6 +66,7 @@ pipe cancel <run> --aws <url>
 - **It belongs to one project, pipeline, job, branch and machine image.** A branch with none starts with `main`'s. It can't change that one: it leaves its own.
 - **A run with uncommitted changes, no branch, or no `origin` leaves none.** The first two can still start with one.
 - **A job that failed leaves one too**, as what it compiled is still good. One that was stopped or lost doesn't.
+- **One that hasn't changed isn't sent again.** A job with several sends all of them or none.
 - **It starts again after 7 days**, as nothing takes old builds out of it.
 - **A cache never fails a job.** If one is missing, damaged, too big, or takes over a minute to move, the job goes on without. The job's log says so, or else its size and how long it took.
 - `pipe run --aws --no-cache` starts without, and leaves new ones.

@@ -107,6 +107,50 @@ async fn a_cache_goes_from_machine_to_machine() {
     assert_eq!(counter.count(json!({})).await, 2);
 }
 
+/// A job with two caches, which does something with them.
+fn two_caches(does: &str) -> Value {
+    let script = format!("mkdir -p code/one code/two; {does}; echo x");
+    pipeline(|p| {
+        p.on_request();
+        let job = p.job("job", Machine::linux(Arch::Any));
+        job.input(&p.source("code"), "code");
+        for name in ["one", "two"] {
+            let cache = DependencyCache::new().workspace_path(&format!("code/{name}"));
+            job.cache(name, cache.key_file("code/key"));
+        }
+        job.run("a", &script);
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn only_what_changed_is_sent() {
+    let mut counter = Counter::new("same").await;
+    let make = "echo a > code/one/a; echo b > code/two/b; echo c > code/two/.rustc_info.json";
+    let sent = async |counter: &mut Counter, does: &str| {
+        let said = counter.run(two_caches(does), "1", json!({})).await.1;
+        let count = |what: &str| said.matches(what).count();
+        let (sent, same) = (count("is kept: "), count("is as it came"));
+        assert_eq!(sent + same, 2, "{said}");
+        sent
+    };
+    assert_eq!(sent(&mut counter, make).await, 2);
+    let rewritten = "cat code/one/a code/two/b; echo d > code/two/.rustc_info.json";
+    assert_eq!(sent(&mut counter, rewritten).await, 0);
+    // They go together, or the next job couldn't tell what is old. What is
+    // written again counts, even if it says the same, as Make goes by times.
+    for change in [
+        "echo a > code/one/a",
+        "echo new > code/two/new",
+        "rm code/two/new",
+        "chmod +x code/two/b",
+        "mkdir code/one/empty",
+    ] {
+        assert_eq!(sent(&mut counter, change).await, 2, "{change}");
+        assert_eq!(sent(&mut counter, "true").await, 0, "after {change}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a stand-in for AWS"]
 async fn a_branch_cannot_change_what_main_reads() {
