@@ -1,6 +1,6 @@
 # eCad's routing eval on AWS
 
-Two pipelines in [`examples/ecad`](../examples/ecad/.pipe/src/main.rs) route eCad's corpus of real boards. The large one has [run to the end on AWS](#a-whole-run-that-lost-its-machine), though its machine was taken away part way, and every routing was the same as before. **It has not run without an interruption**, so the time and cost of that are still estimates. The small one has not been tried.
+Two pipelines in [`examples/ecad`](../examples/ecad/.pipe/src/main.rs) route eCad's corpus of real boards. The large one has run to the end on AWS twice, [once left alone](#a-whole-run) and [once losing its machine](#a-whole-run-that-lost-its-machine). Every routing was the same as before, both times. The small one has not been tried.
 
 | Pipeline | Machine | Boards at once | What it's for |
 |---|---|---|---|
@@ -21,13 +21,32 @@ Spot prices are Melbourne's on 25 December 2026, from the cheapest zone to the d
 | The most it can cost: three tries of 3 hours, On-Demand | $45 | $22 |
 
 - **The routing times are a replay** of each board's time in the saved run `core4`, in the order that `ecad-eval` starts them. For 64 at once it gives 26.4 minutes, and the real run took 26.3. It assumes that a board takes no longer on a full machine, which the 96-CPU runs never were.
-- **The 4 minutes were a guess.** Starting and building then took 3 on 96 CPUs. It may be longer on 48.
+- **The 4 minutes were a guess.** On 96 CPUs [it took 3](#a-whole-run). It may be longer on 48.
 - **48 CPUs should be about 6% slower**, inside the 10% that the plan allows. With 32 at once it would be 28% slower.
 - **The platform doesn't look for the cheapest zone.** It starts with one picked from the run's name.
 - **It uses On-Demand if there is no Spot machine**, at up to eight times the price. A job can't ask for Spot only.
 - **A run that loses its machine goes on from what it last saved**, at most 5 minutes before, and builds eCad again first. In [the one tried](#a-whole-run-that-lost-its-machine), that took 7 minutes from losing the machine to routing again.
 
 The pipelines used to allow six tries of 30 hours. At On-Demand prices that is nearly $900.
+
+## A whole run
+
+On 26 December 2026 `ecad-routing-eval` ran on one Spot `c8g.24xlarge`, and was left alone.
+
+| | This run | `core4`, through `eval_ec2.sh` |
+|---|---|---|
+| Routings the same, by the hash of their copper | **249 of 249** | |
+| Killed at 25 minutes | 11 | The same 11 |
+| Routing | **26 min 17 s** | 26 min 16 s |
+| From asking for the machine to ending it | 29 min 22 s | Not recorded |
+| Cost of the machine | **$0.36**, at $0.7335 an hour | Not recorded |
+
+- **The time target is met.** It allows 10% more than the baseline.
+- **The cost target is not.** It asks for less than the baseline, and this is the same machine for the same time. Neither this nor the script picks a cheaper size. The way to meet it is `ecad-routing-eval-small`, which should cost about half as much at the cheapest price.
+- **It was in the dearest zone.** The cheapest was 8% less.
+- **249 of the 260 were done after 21 minutes.** The last 5 were spent on the 11 that are killed.
+
+It had the same two changes to `core4`'s commit as the run below.
 
 ## A whole run that lost its machine
 

@@ -88,8 +88,8 @@ These are proposed starting targets. Confirm them in Phase 0 and replace them wi
 | Job dispatched to first command running, p95 | Under 120 seconds. Measured: 24 to 26 s for five small jobs, and 62 s at worst on an earlier image |
 | Worker still running after its job reaches a terminal state | Under 5 minutes, including after control-plane failure. Measured: about 30 s, also with the state machine stopped by hand |
 | Jobs lost or stuck without a terminal state | Zero |
-| eCad routing eval: elapsed time | Within 10% of the baseline: about 26 minutes for `core` on `c8g.24xlarge`, not counting setup |
-| eCad routing eval: cost | Below the baseline, by using more of the machine or a smaller one ([findings](docs/phase-0-findings.md)) |
+| eCad routing eval: elapsed time | Within 10% of the baseline: about 26 minutes for `core` on `c8g.24xlarge`, not counting setup. Measured: 26 min 17 s, against 26 min 16 s |
+| eCad routing eval: cost | Below the baseline, by using more of the machine or a smaller one ([findings](docs/phase-0-findings.md)). Not met: $0.36 on Spot, on the same machine for the same time. The smaller one has not been tried |
 | eCad routing eval: manual steps after a Spot interruption | None (`eval_ec2.sh` needs a rerun with `--resume`). Measured: none |
 
 eCad's repository is public, so standard GitHub-hosted runners cost it nothing. Lower cost than GitHub is therefore not a target for its ordinary CI jobs.
@@ -1235,7 +1235,7 @@ CPU quotas in Melbourne are 128 for Spot and 256 for On-Demand, enough for one r
 
 **Progress**
 
-**Run on AWS on 25 December 2026.** The exit criteria are met, except two. No job tried to read another job's data on AWS, which only tests against Moto cover. And the cost target is for the routing eval, whose [results match](docs/routing-eval.md#a-whole-run-that-lost-its-machine), but no run without an interruption was timed. The fallback to On-Demand has not been tried on AWS either. [The AWS guide](docs/aws.md#what-the-first-machines-showed) has the results.
+**Run on AWS on 25 December 2026.** The exit criteria are met, except two. No job tried to read another job's data on AWS, which only tests against Moto cover. And the routing eval [matches in results and time](docs/routing-eval.md#a-whole-run), but does not cost less. The fallback to On-Demand has not been tried on AWS either. [The AWS guide](docs/aws.md#what-the-first-machines-showed) has the results.
 
 Changes from the design:
 
@@ -1702,14 +1702,14 @@ Do not make the first proof of concept depend on a complete distributed cache or
 
 - [x] The platform deploys and destroys cleanly.
 - [ ] eCad's Linux jobs run on x86-64 and ARM64 Spot workers from the same definition.
-- [ ] A `core` routing eval matches `eval_ec2.sh` in results, and meets the cost and time targets. The results match; the targets need a run without an interruption.
+- [ ] A `core` routing eval matches `eval_ec2.sh` in results, and meets the cost and time targets. The results match and the time target is met. The cost target is not: it needs the smaller machine.
 - [x] A routing eval resumes by itself after a Spot interruption. Shown by terminating its machine.
 - [ ] Submitting the macOS job to AWS fails with a clear message.
 - [ ] Logs and artefacts can be retrieved through the CLI.
 - [ ] Success, failure, timeout, cancellation and interruption all end in the correct state with no worker left running.
 - [ ] A job marked `external_effects` is never repeated after an interruption.
 - [ ] Job code cannot access another job's data or control-plane credentials.
-- [ ] Startup time and cost are measured against section 2.4. Startup is; the cost target needs the routing eval.
+- [x] Startup time and cost are measured against section 2.4. Both are. The routing eval's cost target is not met yet.
 
 ### R3: Runs from GitHub
 
