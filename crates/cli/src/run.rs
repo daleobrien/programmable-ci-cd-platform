@@ -6,12 +6,30 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::Args;
+use clap::{Args, ValueEnum};
 use executor_local::{Event, Finished, Host, Outcome, Report, Settings, Stop};
 use pipeline_ir::Pipeline;
 
 /// What a shell gives for a program stopped by Ctrl-C.
 pub const CANCELLED: u8 = 130;
+
+/// Which runs AWS gives room to first, when there isn't enough.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Priority {
+    High,
+    Normal,
+    Low,
+}
+
+impl Priority {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Normal => "normal",
+            Self::Low => "low",
+        }
+    }
+}
 
 #[derive(Args)]
 pub struct Options {
@@ -27,6 +45,10 @@ pub struct Options {
     /// Bring the outputs of a run on AWS to this folder
     #[arg(long, value_name = "FOLDER", requires = "aws")]
     pub outputs: Option<PathBuf>,
+    /// Whether a run on AWS starts jobs before others when the platform is
+    /// full
+    #[arg(long, requires = "aws")]
+    pub priority: Option<Priority>,
     /// Only these jobs, and those they wait for
     #[arg(long, value_delimiter = ',', value_name = "JOB,...")]
     pub jobs: Vec<String>,

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::launcher::SPARE_SECONDS;
 use crate::recorder::Tries;
-use crate::store::Admission;
+use crate::store::{Admission, run_at};
 use crate::{Job, JobStatus, Platform, Result, Run, RunStatus, aws, hash};
 
 #[derive(Deserialize)]
@@ -57,16 +57,51 @@ fn ended(jobs: &BTreeMap<Id, Job>) -> BTreeMap<Id, Ended> {
     ended.flatten().collect()
 }
 
+/// Whether a run has all the room on the platform that it could use now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Room {
+    Enough,
+    /// There may be some, but another run is to have it first.
+    Behind,
+    /// It is first, and there is none.
+    Full,
+}
+
 /// Does whatever a run needs next. Safe to do again at any point, or twice at
-/// once: a step that someone else has done changes nothing. Gives the other
-/// runs that this affects.
+/// once: a step that someone else has done changes nothing. Gives the runs to
+/// look at after this.
 async fn advance(platform: &Platform, id: &str) -> Result<Vec<String>> {
-    let Some((run, mut jobs)) = platform.run(id).await? else {
+    let Some((run, jobs)) = platform.run(id).await? else {
         return Err(format!("no run '{id}'").into());
     };
-    if run.status != RunStatus::Active {
-        return Ok(Vec::new());
+    let (queue, place) = (platform.queue().await?, run.place());
+    let ahead = queue.first().is_some_and(|first| *first < place);
+    let (mut next, room) = match run.status {
+        RunStatus::Active => step(platform, &run, jobs, ahead).await?,
+        _ => (Vec::new(), Room::Enough),
+    };
+    // Whatever became of the run, or it could keep others waiting for ever.
+    let waiting = room != Room::Enough;
+    if waiting != queue.contains(&place) {
+        platform.set_waiting(&place, waiting).await?;
     }
+    // This may be the only sign that a job has ended and left room. Each time
+    // round, a run leaves the queue or finds that there is none.
+    if room != Room::Full {
+        next.extend(platform.queue().await?.first().map(|first| run_at(first)));
+    }
+    Ok(next)
+}
+
+/// Does it for a run that isn't over. `ahead` is whether another is to have
+/// any room before it.
+async fn step(
+    platform: &Platform,
+    run: &Run,
+    mut jobs: BTreeMap<Id, Job>,
+    ahead: bool,
+) -> Result<(Vec<String>, Room)> {
+    let id = run.id.as_str();
     let pipeline = platform.load_pipeline(&run.digest).await?;
     if let Some(by) = &run.cancelled_by {
         jobs = stop(platform, id, &jobs, by).await?;
@@ -76,10 +111,11 @@ async fn advance(platform: &Platform, id: &str) -> Result<Vec<String>> {
         let ahead: Vec<String> = ahead.cloned().collect();
         if !ahead.is_empty() {
             let newest = pipeline.concurrency.is_some_and(|c| c.cancel_in_progress);
-            return match newest {
-                true => replace(platform, ahead, id).await,
-                false => Ok(Vec::new()),
+            let told = match newest {
+                true => replace(platform, ahead, id).await?,
+                false => Vec::new(),
             };
+            return Ok((told, Room::Enough));
         }
     }
     let start = Start {
@@ -107,14 +143,30 @@ async fn advance(platform: &Platform, id: &str) -> Result<Vec<String>> {
     }
 
     let before = ended(&jobs);
+    let in_use = |job: &&Job| matches!(job.status, JobStatus::Dispatched | JobStatus::Running);
+    let mut in_use = jobs.values().filter(in_use).count() as u64;
+    let mut room = Room::Enough;
     for (name, job) in &mut jobs {
         if job.status == JobStatus::Pending && pipeline.next(name, &before, &start) == Next::Run {
+            if in_use >= platform.settings.limits.jobs_per_run {
+                break;
+            }
+            if ahead {
+                room = Room::Behind;
+                break;
+            }
             match platform.admit(id, name, job.cpus).await? {
-                Admission::Admitted => job.status = JobStatus::Dispatched,
+                Admission::Admitted => {
+                    job.status = JobStatus::Dispatched;
+                    in_use += 1;
+                }
                 Admission::NotPending => {}
                 // Not a smaller one instead, or a big job might never start.
-                // The waker brings the run back here.
-                Admission::NoRoom => break,
+                Admission::NoRoom => {
+                    room = Room::Full;
+                    break;
+                }
+                Admission::NotThisRun => break,
             }
         }
     }
@@ -141,9 +193,9 @@ async fn advance(platform: &Platform, id: &str) -> Result<Vec<String>> {
         } else {
             RunStatus::Succeeded
         };
-        return end_run(platform, &run, end).await;
+        return Ok((end_run(platform, run, end).await?, Room::Enough));
     }
-    Ok(Vec::new())
+    Ok((Vec::new(), room))
 }
 
 /// Gives the run that may go now, if there is one.

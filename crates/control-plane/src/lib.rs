@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 pub use check::MOST_RETRIES;
 pub use check::check;
 pub use files::KEPT_DAYS;
-pub use store::{Job, JobStatus, Run, RunStatus};
+pub use store::{Job, JobStatus, Priority, Run, RunStatus};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;

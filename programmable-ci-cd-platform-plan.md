@@ -1295,9 +1295,10 @@ Started:
 
 - **[Checkpoints](docs/aws.md#checkpoints)**, built on 26 December 2026. A job that loses its machine goes on from what it last saved. Tested against Moto, with a notice from AWS, with none, and with files that change while they are saved. Not yet tried on AWS.
 
+- **[Queue priorities](docs/aws.md#when-the-platform-is-full)**, built on 26 December 2026. `pipe run --aws --priority` takes `high`, `normal` or `low`, and runs of the same priority now go oldest first. It is not in the IR, as it says something about one run and not the pipeline. Tested against Moto, and not yet tried on AWS.
+
 Still to do:
 
-- Queue priorities.
 - A `core` routing eval on AWS across a forced interruption, which the exit criteria ask for. *Needs the owner's approval, as it costs money.*
 
 ### Phase 7 — GitHub ephemeral runner integration

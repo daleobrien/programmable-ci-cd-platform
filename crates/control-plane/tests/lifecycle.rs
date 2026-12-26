@@ -43,6 +43,15 @@ impl Aws {
         body["run"].as_str().unwrap().into()
     }
 
+    async fn submit_as(&self, key: &str, pipeline: &Value, priority: &str) -> String {
+        let mut request: Value = serde_json::from_str(&request(key, pipeline)).unwrap();
+        request["priority"] = priority.into();
+        let (status, body) = self.call("POST /runs", "", request.to_string()).await;
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["priority"], priority);
+        body["run"].as_str().unwrap().into()
+    }
+
     /// Has the scheduler look at a run, however many times.
     async fn schedule(&self, run: &str) {
         let body = json!({ "run": run }).to_string();
@@ -374,6 +383,134 @@ async fn limits_hold_and_room_is_used_again() {
     aws.schedule(run).await;
     assert_eq!(aws.statuses(run).await, "a=dispatched b=pending");
     assert_eq!(aws.in_use().await, ("1".into(), "2".into()));
+}
+
+/// A run of one job, with this many CPUs.
+fn sized(cpus: u64) -> Value {
+    pipeline(|p| {
+        p.on_request();
+        let job = p.job("job", Machine::linux(Arch::Any).cpus(cpus));
+        job.run("a", "true");
+    })
+}
+
+/// Runs count as older by the second.
+async fn a_second() {
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a stand-in for AWS"]
+async fn room_goes_by_priority_and_then_age() {
+    let aws = aws(Limits { jobs: 1, ..LIMITS }).await;
+    let one = sized(1);
+    let busy = aws.submit("busy", &one).await;
+    aws.schedule(&busy).await;
+    let low = aws.submit_as("low", &one, "low").await;
+    let older = aws.submit("older", &one).await;
+    a_second().await;
+    let newer = aws.submit_as("newer", &one, "normal").await;
+    let high = aws.submit_as("high", &one, "high").await;
+    // Whichever is looked at first.
+    for run in [&low, &newer, &older, &high, &low] {
+        aws.schedule(run).await;
+        assert_eq!(aws.statuses(run).await, "job=pending");
+    }
+    // Only the run that made the room is looked at. The next goes at once.
+    let mut last = busy;
+    for run in [high, older, newer, low] {
+        assert_eq!(aws.statuses(&run).await, "job=pending");
+        aws.finished(&last, "job", "succeeded").await.unwrap();
+        aws.schedule(&last).await;
+        assert_eq!(aws.statuses(&run).await, "job=dispatched");
+        assert_eq!(aws.in_use().await.0, "1");
+        last = run;
+    }
+    let mut wrong: Value = serde_json::from_str(&request("wrong", &one)).unwrap();
+    wrong["priority"] = "urgent".into();
+    let (status, _) = aws.call("POST /runs", "", wrong.to_string()).await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_small_job_does_not_slip_past_a_big_one() {
+    let aws = aws(Limits { cpus: 4, ..LIMITS }).await;
+    let busy = aws.submit("busy", &sized(2)).await;
+    aws.schedule(&busy).await;
+    let big = aws.submit("big", &sized(4)).await;
+    aws.schedule(&big).await;
+    a_second().await;
+    let small = aws.submit("small", &sized(2)).await;
+    aws.schedule(&small).await;
+    assert_eq!(aws.statuses(&small).await, "job=pending");
+    // Unless it matters more.
+    let urgent = aws.submit_as("urgent", &sized(2), "high").await;
+    aws.schedule(&urgent).await;
+    assert_eq!(aws.statuses(&urgent).await, "job=dispatched");
+    for run in [&busy, &urgent] {
+        assert_eq!(aws.statuses(&big).await, "job=pending");
+        aws.finished(run, "job", "succeeded").await.unwrap();
+        aws.schedule(run).await;
+    }
+    assert_eq!(aws.statuses(&big).await, "job=dispatched");
+    assert_eq!(aws.statuses(&small).await, "job=pending");
+}
+
+#[tokio::test]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_run_that_cannot_use_room_holds_up_nobody() {
+    let aws = aws(LIMITS).await;
+    let wide = pipeline(|p| {
+        p.on_request();
+        for name in ["a", "b", "c", "d"] {
+            job(p, name);
+        }
+    });
+    // It has as many as one run may, of the four there can be.
+    let high = aws.submit_as("high", &wide, "high").await;
+    aws.schedule(&high).await;
+    let one = aws.submit("one", &sized(1)).await;
+    aws.schedule(&one).await;
+    assert_eq!(aws.statuses(&one).await, "job=dispatched");
+
+    // The first in the queue is stopped.
+    let first = aws.submit_as("first", &sized(1), "high").await;
+    aws.schedule(&first).await;
+    let second = aws.submit_as("second", &sized(1), "low").await;
+    aws.schedule(&second).await;
+    let route = "POST /runs/{run}/cancel";
+    aws.call(route, &first, String::new()).await;
+    let cancel = json!({ "run": first, "cancel": "someone" }).to_string();
+    let event = json!({ "Records": [{ "body": cancel }] });
+    aws.platform.handle("scheduler", event).await.unwrap();
+    assert_eq!(aws.run(&first).await["status"], "cancelled");
+    assert_eq!(aws.statuses(&second).await, "job=pending");
+    aws.finished(&one, "job", "succeeded").await.unwrap();
+    aws.schedule(&one).await;
+    assert_eq!(aws.statuses(&second).await, "job=dispatched");
+
+    // As if it had been put back just after it ended, by someone who had
+    // read it before that.
+    let db = aws_sdk_dynamodb::Client::new(&aws.config);
+    let text = |t: &str| aws_sdk_dynamodb::types::AttributeValue::S(t.into());
+    let created = aws.run(&first).await["created"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let put = db.update_item().table_name(&aws.settings.table);
+    let put = put.key("pk", text("QUEUE")).key("sk", text("QUEUE"));
+    let put = put.update_expression("SET #place = :yes");
+    let put = put.expression_attribute_names("#place", format!("0#{created}#{first}"));
+    let yes = aws_sdk_dynamodb::types::AttributeValue::Bool(true);
+    put.expression_attribute_values(":yes", yes)
+        .send()
+        .await
+        .unwrap();
+    aws.finished(&second, "job", "succeeded").await.unwrap();
+    let third = aws.submit("third", &sized(1)).await;
+    aws.schedule(&third).await;
+    assert_eq!(aws.statuses(&third).await, "job=dispatched");
 }
 
 #[tokio::test]

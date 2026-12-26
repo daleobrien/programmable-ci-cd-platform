@@ -46,6 +46,20 @@ Runs in the same [`concurrency` group](writing-pipelines.md#starting-a-run) take
 - **A cancelled job is not tried again**, and no more jobs of its run start, `always` included. The run ends as `cancelled`, unless every job had already ended.
 - **Each project has its own groups.** A project is known by the address of its repository's `origin`. Those without one share their groups. Runs with no branch count as one branch.
 
+### When the platform is full
+
+```bash
+pipe run <pipeline> --aws <url> --priority high
+```
+
+Jobs that there is no room for wait in a queue, which goes by run: `high` first, then `normal`, then `low`. A run is `normal` unless it says otherwise. Of two the same, the older goes first. **This has been tested only against Moto.**
+
+- **Room goes to the first in the queue as soon as a job ends.** If that message is lost, it goes within a minute.
+- **A small job doesn't slip past a bigger one that is ahead of it**, even if only the small one would fit. Otherwise the big one might never start. So one that needs most of the platform holds up those behind it until it starts.
+- **A run that can't use more room holds up nobody**, such as one with as many jobs as a run may have, or one waiting for its [group](#runs-that-mustnt-overlap). Priority doesn't change the order in a group.
+- **Nothing that has started is stopped** to make room.
+- **`low` runs can wait for ever**, if others keep coming. Anyone who can submit a run can choose its priority.
+
 ### Stopping a run
 
 ```bash

@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
+use crate::Priority;
 use crate::files::{output_key, source_key};
 use crate::store::{group_key, now};
 use crate::worker::stream;
@@ -71,6 +72,8 @@ struct Submission {
     uncommitted: bool,
     #[serde(default = "yes")]
     use_caches: bool,
+    #[serde(default)]
+    priority: Priority,
     /// The SHA-256 of the triggering source's archive, already uploaded.
     source: Option<String>,
     #[serde(default)]
@@ -295,7 +298,10 @@ async fn submit(platform: &Platform, request: &Request) -> Result<(u16, Value)> 
             &submission.commit,
             &submission.branch,
             &submission.project,
-            &format!("{} {}", submission.uncommitted, submission.use_caches),
+            &format!(
+                "{} {} {:?}",
+                submission.uncommitted, submission.use_caches, submission.priority
+            ),
             &source,
             &serde_json::to_string(&parameters)?,
         ]),
@@ -305,6 +311,7 @@ async fn submit(platform: &Platform, request: &Request) -> Result<(u16, Value)> 
         project: submission.project,
         uncommitted: submission.uncommitted,
         use_caches: submission.use_caches,
+        priority: submission.priority,
         source,
         parameters,
         submitted_by: caller.into(),
@@ -364,6 +371,7 @@ async fn view(platform: &Platform, run: &Run, jobs: &BTreeMap<Id, Job>) -> Resul
         "branch": run.branch,
         "project": run.project,
         "uncommitted": run.uncommitted,
+        "priority": run.priority,
         "parameters": run.parameters,
         "submitted_by": run.submitted_by,
         "created": run.created,

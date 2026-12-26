@@ -109,6 +109,8 @@ async fn a_run_goes_there_and_back() {
         "--param",
         "who=you",
         "--no-cache",
+        "--priority",
+        "high",
         // And so not the Mac's, which would be refused.
         "--jobs",
         "after",
@@ -139,6 +141,7 @@ async fn a_run_goes_there_and_back() {
     let run = world.api("GET /runs/{run}", path, Value::Null).await;
     assert_eq!(run["project"], "example.com/a/b");
     assert_eq!(run["uncommitted"], true);
+    assert_eq!(run["priority"], "high");
     has("make  | not committed");
     has("make  | .gitignore");
     assert!(

@@ -8,6 +8,7 @@
 //! RUN#<run>   RUN         status, what was asked for, jobs it has in use
 //! RUN#<run>   JOB#<job>   status, times, why, its machine and secrets
 //! GROUP#<..>  GROUP       runs that mustn't overlap, in order; the first may go
+//! QUEUE       QUEUE       runs with a job that there is no room for
 //! PLATFORM    PLATFORM    jobs and CPUs in use, paused
 //! ```
 //!
@@ -18,7 +19,7 @@
 //! let in. Those that are waiting then end at once, and those in use are
 //! marked for their workers to stop.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, SystemTime};
 
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
@@ -33,6 +34,8 @@ use crate::{Error, Platform, Result, aws, hash, machines};
 /// DynamoDB changes at most 100 items at once, and the run and its group are
 /// two.
 pub const MOST_JOBS: usize = 98;
+
+const QUEUE: &str = "QUEUE";
 
 type Item = HashMap<String, AttributeValue>;
 
@@ -68,6 +71,17 @@ impl JobStatus {
     }
 }
 
+/// Which runs get room first when there isn't enough. In that order, as the
+/// queue is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
 #[derive(Clone, Debug)]
 pub struct Run {
     pub id: String,
@@ -86,6 +100,7 @@ pub struct Run {
     pub uncommitted: bool,
     /// Whether jobs start with caches, rather than only leave them.
     pub use_caches: bool,
+    pub priority: Priority,
     /// The SHA-256 of the archive of the triggering source, or nothing.
     pub source: String,
     pub parameters: BTreeMap<Id, Scalar>,
@@ -96,6 +111,18 @@ pub struct Run {
     /// The newer run that is taking its place, or the ARN of who stopped it.
     pub cancelled_by: Option<String>,
     pub ended: Option<String>,
+}
+
+impl Run {
+    /// Its place in the queue: by priority, then the oldest first.
+    pub(crate) fn place(&self) -> String {
+        format!("{}#{}#{}", self.priority as u8, self.created, self.id)
+    }
+}
+
+/// The run that has a place in the queue.
+pub(crate) fn run_at(place: &str) -> String {
+    place.rsplit('#').next().unwrap_or_default().into()
 }
 
 #[derive(Clone, Debug)]
@@ -133,8 +160,11 @@ pub enum Admission {
     Admitted,
     /// Someone else has dealt with this job.
     NotPending,
-    /// A limit is reached, the platform is paused, or the run is cancelled.
+    /// The platform is full, or paused.
     NoRoom,
+    /// More room wouldn't help: the run has as many jobs as it may, or is
+    /// cancelled, or the job is bigger than the platform.
+    NotThisRun,
 }
 
 /// The time, as AWS writes it.
@@ -153,11 +183,11 @@ fn number(value: impl std::fmt::Display) -> AttributeValue {
     AttributeValue::N(value.to_string())
 }
 
-/// A status as it's stored.
+/// A status or priority as it's stored.
 fn status(status: impl Serialize) -> AttributeValue {
     match serde_json::to_value(status) {
         Ok(serde_json::Value::String(name)) => text(name),
-        _ => unreachable!("a status is a name"),
+        _ => unreachable!("it is a name"),
     }
 }
 
@@ -188,6 +218,11 @@ fn read_run(id: &str, item: &Item) -> Result<Run> {
         project: get(item, "project").unwrap_or_default(),
         uncommitted: item.contains_key("uncommitted"),
         use_caches: !item.contains_key("no_caches"),
+        // Those from before there were priorities don't have one.
+        priority: match get(item, "priority") {
+            Some(name) => serde_json::from_value(name.into())?,
+            None => Priority::default(),
+        },
         // Runs from before there were sources don't have it.
         source: get(item, "source").unwrap_or_default(),
         parameters: serde_json::from_str(&need(item, "parameters")?)?,
@@ -308,6 +343,7 @@ impl Platform {
             ("branch".into(), text(&run.branch)),
             ("project".into(), text(&run.project)),
             ("source".into(), text(&run.source)),
+            ("priority".into(), status(run.priority)),
             (
                 "parameters".into(),
                 text(serde_json::to_string(&run.parameters)?),
@@ -400,6 +436,35 @@ impl Platform {
         Ok(runs.collect())
     }
 
+    /// The places of the runs that wait for room, the first to get it first.
+    /// One can be left over from a run that needs none now, until the
+    /// scheduler looks at that run.
+    pub(crate) async fn queue(&self) -> Result<BTreeSet<String>> {
+        let query = self.db.query().table_name(&self.settings.table);
+        let query = query
+            .key_condition_expression("pk = :pk")
+            .expression_attribute_values(":pk", text(QUEUE))
+            .consistent_read(true);
+        let found = query.send().await.map_err(aws)?;
+        let names = found.items().iter().flat_map(|item| item.keys());
+        let places = names.filter(|name| !["pk", "sk"].contains(&name.as_str()));
+        Ok(places.cloned().collect())
+    }
+
+    /// Puts a run in the queue, or takes it out.
+    pub(crate) async fn set_waiting(&self, place: &str, waiting: bool) -> Result<()> {
+        // Each is an attribute of its own, so that two changes can't undo
+        // each other.
+        let (update, condition) = match waiting {
+            true => ("SET #place = :yes", "attribute_not_exists(#place)"),
+            false => ("REMOVE #place", "#place = :yes"),
+        };
+        let mut change = Change::new(QUEUE.into(), QUEUE.into(), update, condition);
+        change.names.insert("#place".into(), place.into());
+        let change = change.value(":yes", AttributeValue::Bool(true));
+        self.change([change]).await.map(drop)
+    }
+
     /// Marks a run as cancelled by a newer one, or by someone, after which none
     /// of its jobs is let in. False if it's over, or was marked already.
     pub(crate) async fn cancel(&self, run: &str, by: &str) -> Result<bool> {
@@ -472,7 +537,7 @@ impl Platform {
         // A job bigger than the limit is refused when it's submitted, but
         // the limit may have come down since.
         let Some(cpus_left) = limits.cpus.checked_sub(cpus) else {
-            return Ok(Admission::NoRoom);
+            return Ok(Admission::NotThisRun);
         };
         let failed = self
             .change([
@@ -511,6 +576,7 @@ impl Platform {
         Ok(match failed.first() {
             None => Admission::Admitted,
             Some(0) => Admission::NotPending,
+            Some(1) => Admission::NotThisRun,
             Some(_) => Admission::NoRoom,
         })
     }

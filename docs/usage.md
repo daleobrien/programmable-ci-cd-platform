@@ -98,4 +98,5 @@ pipe run <pipeline> --aws <url> --outputs <folder>
 ```
 
 This uses the credentials of the `aws` command. `--param`, `--source`
-and `--jobs` work as they do here. [The AWS platform](aws.md#using-it) has the rest.
+and `--jobs` work as they do here. `--priority <high|normal|low>` says which runs
+start jobs first [when the platform is full](aws.md#when-the-platform-is-full). [The AWS platform](aws.md#using-it) has the rest.

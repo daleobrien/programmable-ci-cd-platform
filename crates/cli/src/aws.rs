@@ -95,7 +95,7 @@ fn follow(
     let mut key = [0; 16];
     getrandom::fill(&mut key).map_err(|e| e.to_string())?;
     let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    let submission = json!({
+    let mut submission = json!({
         "idempotency_key": key,
         "pipeline": pipeline,
         "commit": checkout.commit,
@@ -106,6 +106,10 @@ fn follow(
         "source": source,
         "parameters": given,
     });
+    // Left out otherwise, as an older platform refuses what it doesn't know.
+    if let Some(priority) = options.priority {
+        submission["priority"] = json!(priority.name());
+    }
     let answer = api.call("POST", "/runs", Some(&submission))?;
     let run = answer["run"].as_str().ok_or("the platform gave no run")?;
     println!("run {run}\nIt goes on if this command stops. To stop it:");
