@@ -6,10 +6,13 @@
 //! REPO#<id>   USE             jobs and CPUs in use, in `store.rs`
 //! REPO#<id>   LOOKED          there once it has first been looked at
 //! REPO#<id>   REF#<name>      a branch or pull request, as last seen
+//! REPO#<id>   COMMIT#<c>#<r>  a run for a commit, and the checks that show it
+//! REPO#<id>   OPEN#<run>      there while those checks have more to say
+//! REPO#<id>   PRESS#<t>#<id>  a button that was pressed, and dealt with
 //! ```
 //!
-//! Only the function for GitHub writes the last two, and one at a time for a
-//! repository.
+//! Only the function for GitHub writes these, but for the first two, and one
+//! at a time for a repository.
 
 use aws_sdk_dynamodb::types::AttributeValue;
 use serde::de::DeserializeOwned;

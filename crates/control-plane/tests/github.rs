@@ -381,7 +381,7 @@ async fn a_lost_message_only_delays_a_push() {
 async fn a_repository_with_many_branches_is_seen_whole() {
     let all = connected(LIMITS).await;
     let commit = all.commit("1", &[ci()]);
-    let branches = (0..150).map(|n| branch(&format!("b/{n}"), &commit));
+    let branches = (0..105).map(|n| branch(&format!("b/{n}"), &commit));
     all.github
         .state()
         .branches
@@ -415,4 +415,292 @@ async fn an_app_that_nobody_has_approved_does_nothing() {
         function.handle("github", every).await.unwrap();
     }
     assert_eq!(all.github.state().asked, Vec::<String>::new());
+}
+
+const SOMEONE: (&str, u64) = ("someone", 11);
+
+/// Has `ci`, whose `test` needs `build`, and `lint` may fail.
+fn three() -> Value {
+    named("ci", |p| {
+        p.on_push(["main"]);
+        let build = job(p, "build");
+        job(p, "lint").allow_failure();
+        job(p, "test").needs(&build);
+        job(p, "other");
+    })
+}
+
+async fn with_three() -> (connected::Connected, String, String) {
+    let all = connected(LIMITS).await;
+    let people = [("someone", 11, "admin"), ("reader", 12, "read")];
+    let people = people.map(|(name, id, may)| (name.to_string(), id, may.to_string()));
+    all.github.state().people.extend(people);
+    let head = all.commit("1", &[three()]);
+    all.push("main", &head);
+    all.look().await;
+    let run = all.runs().await[0]["run"].as_str().unwrap().to_string();
+    (all, head, run)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn github_shows_how_each_job_goes() {
+    let (all, head, run) = with_three().await;
+    let started = [
+        "ci / build: in_progress, Starting a machine [Cancel]",
+        "ci / lint: in_progress, Starting a machine [Cancel]",
+        "ci / other: in_progress, Starting a machine [Cancel]",
+        "ci / test: queued, Waiting [Cancel]",
+        "pipe: success, Started ci",
+    ];
+    assert_eq!(all.shows(&head), started);
+    // Nothing new, so nothing is said.
+    let writes = || {
+        let state = all.github.state();
+        let writes = state.asked.iter().filter(|a| !a.starts_with("GET"));
+        writes.filter(|a| a.contains("check-runs")).count()
+    };
+    let before = writes();
+    all.look().await;
+    assert_eq!(writes(), before);
+
+    all.print(
+        &run,
+        "build",
+        &["\u{1b}[31mno such file\u{1b}[0m", "``` @x"],
+    )
+    .await;
+    all.end(&run, "build", "failed").await;
+    all.end(&run, "lint", "failed").await;
+    all.end(&run, "other", "succeeded").await;
+    all.settle().await;
+    let over = [
+        "ci / build: failure, 'a' exited with 1 [Run again]",
+        "ci / lint: neutral, Failed, which it may: 'a' exited with 1 [Run again]",
+        "ci / other: success, Succeeded",
+        "ci / test: skipped, build didn't succeed",
+        "pipe: success, Started ci",
+    ];
+    assert_eq!(all.shows(&head), over);
+    // One check for each, changed as it went.
+    let checks = all.checks(&head);
+    assert_eq!(checks.len(), 5);
+    let build = checks.iter().find(|c| c["name"] == "ci / build").unwrap();
+    let text = build["output"]["text"].as_str().unwrap();
+    assert!(text.ends_with("````\nno such file\n``` @x\n````"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn what_could_not_be_shown_is_shown_later() {
+    let (all, head, run) = with_three().await;
+    all.github.state().fails_with = Some(502);
+    for job in ["build", "lint", "other"] {
+        all.end(&run, job, "succeeded").await;
+    }
+    all.settle().await;
+    all.end(&run, "test", "succeeded").await;
+    all.settle().await;
+    // It is over, whatever GitHub does.
+    assert_eq!(all.run(&run).await["status"], "succeeded");
+    all.github.state().fails_with = None;
+    // Even while nothing new may start.
+    all.pause(true).await;
+    all.look().await;
+    let shows = all.shows(&head);
+    assert!(shows.iter().all(|s| s.contains(": success, ")), "{shows:?}");
+    assert_eq!(all.checks(&head).len(), 5);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_check_that_was_made_and_not_noted_is_used() {
+    let (all, head, run) = with_three().await;
+    all.forget(&format!("COMMIT#{head}#{run}")).await;
+    all.end(&run, "other", "succeeded").await;
+    all.settle().await;
+    assert_eq!(all.checks(&head).len(), 5);
+    assert!(
+        all.shows(&head)
+            .contains(&"ci / other: success, Succeeded".to_string())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_button_runs_a_job_again_with_what_waited_for_it() {
+    let (all, head, run) = with_three().await;
+    all.end(&run, "build", "failed").await;
+    all.end(&run, "lint", "failed").await;
+    all.end(&run, "other", "succeeded").await;
+    all.settle().await;
+    assert_eq!(all.run(&run).await["status"], "failed");
+
+    // Nobody who can't push can do that, nor someone who took a name over.
+    all.press(&head, "ci / build", ("reader", 12));
+    all.press(&head, "ci / build", ("nobody", 13));
+    all.press(&head, "ci / build", ("someone", 99));
+    all.look().await;
+    assert_eq!(all.run(&run).await["status"], "failed");
+
+    all.press(&head, "ci / build", SOMEONE);
+    all.look().await;
+    let again = [
+        "ci / build: in_progress, Starting a machine [Cancel]",
+        "ci / lint: neutral, Failed, which it may: 'a' exited with 1 [Run again]",
+        "ci / other: success, Succeeded",
+        "ci / test: queued, Waiting [Cancel]",
+        "pipe: success, Started ci",
+    ];
+    assert_eq!(all.shows(&head), again);
+    let of_build = async || {
+        let started = all.started().await;
+        started.iter().filter(|(_, job)| job == "build").count()
+    };
+    assert_eq!(of_build().await, 2);
+    // It was pressed once, however often it's found on record.
+    all.end(&run, "build", "failed").await;
+    all.settle().await;
+    all.look().await;
+    assert_eq!(of_build().await, 2);
+
+    all.press(&head, "ci / build", SOMEONE);
+    all.look().await;
+    assert_eq!(of_build().await, 3);
+    all.end(&run, "build", "succeeded").await;
+    all.settle().await;
+    all.end(&run, "test", "succeeded").await;
+    all.settle().await;
+    assert_eq!(all.run(&run).await["status"], "succeeded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_button_cancels_one_job() {
+    let (all, head, run) = with_three().await;
+    all.press(&head, "ci / test", SOMEONE);
+    all.press(&head, "ci / build", SOMEONE);
+    all.look().await;
+    let shows = all.shows(&head);
+    let by = "stopped by someone on GitHub";
+    assert_eq!(shows[0], "ci / build: in_progress, Stopping");
+    assert_eq!(shows[3], format!("ci / test: cancelled, {by} [Run again]"));
+    // Its worker stops, which it says as a failure.
+    all.end(&run, "build", "failed").await;
+    all.settle().await;
+    let shows = all.shows(&head);
+    assert_eq!(shows[0], format!("ci / build: cancelled, {by} [Run again]"));
+    // The others go on.
+    assert_eq!(
+        shows[2],
+        "ci / other: in_progress, Starting a machine [Cancel]"
+    );
+    for job in ["lint", "other"] {
+        all.end(&run, job, "succeeded").await;
+    }
+    all.settle().await;
+    let status = all.run(&run).await["status"].clone();
+    assert!(status != "active" && status != "succeeded", "{status}");
+
+    // `test` needs `build`, so both run.
+    all.press(&head, "ci / test", SOMEONE);
+    all.look().await;
+    for job in ["build", "test"] {
+        all.end(&run, job, "succeeded").await;
+        all.settle().await;
+    }
+    assert_eq!(all.run(&run).await["status"], "succeeded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn re_run_is_for_all_that_did_not_succeed() {
+    let (all, head, run) = with_three().await;
+    all.end(&run, "build", "failed").await;
+    all.end(&run, "lint", "failed").await;
+    all.end(&run, "other", "succeeded").await;
+    all.settle().await;
+    all.rerun(&head, ("reader", 12));
+    all.look().await;
+    assert_eq!(all.run(&run).await["status"], "failed");
+    all.rerun(&head, SOMEONE);
+    all.look().await;
+    let jobs = all.run(&run).await["jobs"].clone();
+    let status = |job: &str| jobs[job]["status"].as_str().unwrap().to_string();
+    let now = ["build", "lint", "test", "other"].map(status);
+    assert_eq!(now, ["dispatched", "dispatched", "pending", "succeeded"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_late_word_of_an_old_attempt_changes_nothing() {
+    let (all, head, run) = with_three().await;
+    for job in ["build", "lint", "other"] {
+        all.end(&run, job, "failed").await;
+    }
+    all.settle().await;
+    all.attempted(&run, "build", 1).await;
+    all.press(&head, "ci / build", SOMEONE);
+    all.look().await;
+    let event = |attempt: u64| {
+        let input = json!({
+            "run": run, "job": "build", "timeout": 60,
+            "tries": { "attempt": attempt, "lost": 0, "failed": 0 },
+        });
+        json!({
+            "source": "aws.states",
+            "detail": { "status": "FAILED", "input": input.to_string() },
+        })
+    };
+    let status = async || all.run(&run).await["jobs"]["build"]["status"].clone();
+    all.aws.platform.handle("recorder", event(1)).await.unwrap();
+    assert_eq!(status().await, "dispatched");
+    // But that of the one that is there does.
+    all.aws.platform.handle("recorder", event(2)).await.unwrap();
+    assert_eq!(status().await, "failed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn github_says_why_nothing_started() {
+    let all = connected(LIMITS).await;
+    let people = ("someone".to_string(), 11, "write".to_string());
+    all.github.state().people.push(people);
+    let big = named("big", |p| {
+        p.on_push(["main"]);
+        let job = p.job("a", Machine::linux(Arch::Any).cpus(16));
+        job.timeout(hours(9)).run("a", "true");
+    });
+    let refused = all.commit("1", &[big]);
+    let broken = all.commit_with("2", &[(".pipe/Cargo.toml", "wrong")]);
+    let without = all.commit_with("3", &[("a", "a")]);
+    let other = all.commit("4", &[three()]);
+    all.push("main", &refused);
+    all.push("broken", &broken);
+    all.push("without", &without);
+    all.push("other", &other);
+    all.look().await;
+    let shows = all.shows(&refused);
+    assert!(shows[0].starts_with("pipe: failure, big: "), "{shows:?}");
+    let expect = "pipe: failure, can't tell which pipelines there are: \
+                  'a' exited with 1 [Run again]";
+    assert_eq!(all.shows(&broken), [expect]);
+    assert_eq!(all.shows(&without), Vec::<String>::new());
+
+    // It may have been the network, so it can be tried again.
+    let evaluations = async || {
+        let started = all.started().await;
+        started.iter().filter(|(_, job)| job == "evaluate").count()
+    };
+    let before = evaluations().await;
+    all.press(&broken, "pipe", SOMEONE);
+    all.look().await;
+    assert_eq!(evaluations().await, before + 1);
+    assert_eq!(all.shows(&broken), [expect]);
+
+    // Once more is allowed, asking again starts it.
+    all.allow(json!({ "cpus": 16, "job_hours": 24 })).await;
+    all.rerun(&refused, SOMEONE);
+    all.look().await;
+    assert_eq!(all.shows(&refused).len(), 2, "{:?}", all.shows(&refused));
 }

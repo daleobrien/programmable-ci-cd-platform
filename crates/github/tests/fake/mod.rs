@@ -38,6 +38,12 @@ pub struct State {
     pub sources: HashMap<String, Vec<u8>>,
     /// Says that there have been too many requests, or that it's broken.
     pub fails_with: Option<u16>,
+    /// Every check, as it was last written. Each has its repository's number.
+    pub checks: Vec<Value>,
+    /// What was sent to the webhook, oldest first, with all that was in it.
+    pub deliveries: Vec<Value>,
+    /// Those who work on the repositories: name, number and what they may do.
+    pub people: Vec<(String, u64, String)>,
     /// Every request, such as `GET /app/installations`.
     pub asked: Vec<String>,
     tokens: Vec<Value>,
@@ -146,8 +152,10 @@ fn answer(state: &mut State, mut request: Request, url: &str, key: &str, public:
     let may = |id: &str, what: &str| {
         token.is_some_and(|t| {
             let ids = t["repository_ids"].as_array();
+            // Every token can see what a repository is called, and so on.
             ids.is_none_or(|ids| ids.iter().any(|i| i.as_u64() == id.parse().ok()))
-                && !t["permissions"][what].is_null()
+                && (what == "metadata" || !t["permissions"][what].is_null())
+                && (what != "checks" || t["permissions"][what] == "write")
         })
     };
 
@@ -219,6 +227,71 @@ fn answer(state: &mut State, mut request: Request, url: &str, key: &str, public:
             let response = Response::empty(302).with_header(to);
             return request.respond(response).unwrap();
         }
+        ["repositories", id, "check-runs"] if !is_get && may(id, "checks") => {
+            let n = state.checks.len() + 1;
+            let mut check = body;
+            check["id"] = n.into();
+            check["repository"] = id.parse::<u64>().unwrap().into();
+            state.checks.push(check);
+            (201, state.checks[n - 1].clone())
+        }
+        ["repositories", id, "check-runs", n] if !is_get && may(id, "checks") => {
+            let n: usize = n.parse().unwrap();
+            match state.checks.get_mut(n.wrapping_sub(1)) {
+                Some(check) => {
+                    let (Value::Object(old), Value::Object(new)) = (&mut *check, body) else {
+                        panic!("a check is an object");
+                    };
+                    old.extend(new);
+                    (200, check.clone())
+                }
+                None => (404, json!({ "message": "Not Found" })),
+            }
+        }
+        ["repositories", id, "commits", head, "check-runs"] if may(id, "checks") => {
+            let all = state.checks.iter();
+            let all = all
+                .filter(|c| c["head_sha"] == *head && c["repository"].as_u64() == id.parse().ok());
+            (200, json!({ "check_runs": page(all.cloned().collect()) }))
+        }
+        ["repositories", id, "collaborators", name, "permission"] if may(id, "metadata") => {
+            match state.people.iter().find(|(login, ..)| login == name) {
+                Some((login, number, permission)) => {
+                    let user = json!({ "login": login, "id": number });
+                    (200, json!({ "permission": permission, "user": user }))
+                }
+                None => (404, json!({ "message": "Not Found" })),
+            }
+        }
+        ["app", "hook", "deliveries"] => {
+            // Newest first, and by cursor instead of page.
+            let from = query.get("cursor").map_or(0, |c| c.parse().unwrap());
+            let size: usize = query["per_page"].parse().unwrap();
+            let all = state.deliveries.iter().rev().skip(from).take(size);
+            let all: Vec<Value> = all
+                .map(|sent| {
+                    let mut sent = sent.clone();
+                    sent.as_object_mut().unwrap().remove("request");
+                    sent
+                })
+                .collect();
+            let mut response = Response::from_string(Value::from(all).to_string());
+            if from + size < state.deliveries.len() {
+                let next = format!(
+                    "<{url}/app/hook/deliveries?per_page={size}&cursor={}>; rel=\"next\"",
+                    from + size
+                );
+                response.add_header(Header::from_bytes("link", next).unwrap());
+            }
+            return request.respond(response).unwrap();
+        }
+        ["app", "hook", "deliveries", id] => {
+            let mut all = state.deliveries.iter();
+            match all.find(|sent| sent["id"].as_u64() == id.parse().ok()) {
+                Some(sent) => (200, sent.clone()),
+                None => (404, json!({ "message": "Not Found" })),
+            }
+        }
         // Another server, really, which mustn't be given the token.
         ["codeload", commit] if shown.is_empty() => {
             let response = Response::from_data(state.sources[*commit].clone());
@@ -241,6 +314,16 @@ pub fn pull(number: u64, head: &str, from: Option<u64>, to: u64) -> Value {
         "base": { "ref": "main", "sha": "b".repeat(40), "repo": { "id": to } },
         "mergeable": null,
         "merge_commit_sha": null,
+    })
+}
+
+/// Something that was sent to the webhook, as GitHub's record has it.
+pub fn delivery(id: u64, event: &str, delivered_at: &str, payload: &Value) -> Value {
+    json!({
+        "id": id, "guid": format!("guid-{id}"), "delivered_at": delivered_at,
+        "event": event, "action": payload["action"],
+        "repository_id": payload["repository"]["id"],
+        "request": { "payload": payload },
     })
 }
 

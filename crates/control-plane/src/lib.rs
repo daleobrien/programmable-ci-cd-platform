@@ -11,7 +11,8 @@
 //! - **recorder** writes down how a job ended. Its state machine calls it.
 //! - **github** asks GitHub what has changed, every few minutes, and starts
 //!   the pipelines that are for it. It fetches the source, and has a machine
-//!   work out which pipelines that has. Only this one can read the App's key.
+//!   work out which pipelines that has. It shows there how the jobs go, and
+//!   has them stopped or run again. Only this one can read the App's key.
 //! - **waker** runs each minute. It sends the message again for every active
 //!   run, so that a lost one delays a run rather than stopping it, and
 //!   terminates machines whose jobs are over.
@@ -27,9 +28,11 @@ mod github;
 mod launcher;
 mod look;
 mod machines;
+mod presses;
 mod recorder;
 mod repositories;
 mod scheduler;
+mod show;
 mod store;
 mod worker;
 
@@ -249,6 +252,10 @@ impl Platform {
     /// one of its runs.
     async fn tell_github(&self, repository: u64, run: Option<&str>) -> Result<()> {
         let message = json!({ "repository": repository, "run": run });
+        self.queue_look(repository, &message).await
+    }
+
+    async fn queue_look(&self, repository: u64, message: &Value) -> Result<()> {
         let send = self.sqs.send_message().queue_url(&self.settings.looks);
         let send = send
             .message_group_id(repository.to_string())

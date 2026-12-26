@@ -1,7 +1,8 @@
 //! A platform that is connected to a stand-in for GitHub, with machines that
 //! only say what they're told to.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use control_plane::{Limits, Platform};
@@ -17,6 +18,8 @@ pub struct Connected {
     pub github: GitHub,
     /// The function that has the App's key.
     pub function: Platform,
+    /// The run and job of each execution, as those never change.
+    known: Mutex<HashMap<String, (String, String)>>,
 }
 
 /// Has one repository, that is empty and has been looked at.
@@ -52,6 +55,7 @@ pub async fn just_connected(limits: Limits) -> Connected {
         aws,
         github,
         function,
+        known: Mutex::default(),
     }
 }
 
@@ -145,12 +149,19 @@ impl Connected {
         let list = list.state_machine_arn(&self.aws.settings.state_machine);
         let mut all = Vec::new();
         for execution in list.send().await.unwrap().executions {
-            let describe = sfn.describe_execution();
-            let describe = describe.execution_arn(execution.execution_arn).send();
+            let arn = execution.execution_arn;
+            let known = self.known.lock().unwrap().get(&arn).cloned();
+            if let Some(known) = known {
+                all.push(known);
+                continue;
+            }
+            let describe = sfn.describe_execution().execution_arn(&arn).send();
             let input = describe.await.unwrap().input.unwrap();
             let input: Value = serde_json::from_str(&input).unwrap();
             let text = |name: &str| input[name].as_str().unwrap().to_string();
-            all.push((text("run"), text("job")));
+            let one = (text("run"), text("job"));
+            self.known.lock().unwrap().insert(arn, one.clone());
+            all.push(one);
         }
         all
     }
@@ -161,7 +172,8 @@ impl Connected {
         let mut any = false;
         for (run, job) in self.started().await {
             let there = self.run(&run).await;
-            if job != "evaluate" || there["status"] != "active" {
+            // Not one that was run again, and has yet to start again.
+            if job != "evaluate" || there["jobs"][&job]["status"] != "dispatched" {
                 continue;
             }
             any = true;
@@ -268,6 +280,79 @@ impl Connected {
         runs.collect()
     }
 
+    /// What GitHub shows on a commit: `name: state, title [button]`, with a
+    /// new one in place of any older of the same name.
+    pub fn shows(&self, head: &str) -> Vec<String> {
+        let mut all = std::collections::BTreeMap::new();
+        for check in self.checks(head) {
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            let state = match text(&check["status"]).as_str() {
+                "completed" => text(&check["conclusion"]),
+                other => other.to_string(),
+            };
+            let button = check["actions"][0]["label"].as_str();
+            let button = button.map(|b| format!(" [{b}]")).unwrap_or_default();
+            let title = text(&check["output"]["title"]);
+            let name = text(&check["name"]);
+            all.insert(name.clone(), format!("{name}: {state}, {title}{button}"));
+        }
+        all.into_values().collect()
+    }
+
+    pub fn checks(&self, head: &str) -> Vec<Value> {
+        let state = self.github.state();
+        let all = state.checks.iter().filter(|c| c["head_sha"] == head);
+        all.cloned().collect()
+    }
+
+    /// Has someone press the button on the newest check of this name. GitHub
+    /// couldn't deliver it, but has it on record.
+    pub fn press(&self, head: &str, name: &str, by: (&str, u64)) {
+        let checks = self.checks(head);
+        let check = checks.iter().rfind(|c| c["name"] == name).unwrap();
+        let payload = json!({
+            "action": "requested_action",
+            "requested_action": { "identifier": check["actions"][0]["identifier"] },
+            "check_run": { "external_id": check["external_id"] },
+        });
+        self.sent("check_run", payload, by);
+    }
+
+    pub fn rerun(&self, head: &str, by: (&str, u64)) {
+        let payload = json!({ "action": "rerequested", "check_suite": { "head_sha": head } });
+        self.sent("check_suite", payload, by);
+    }
+
+    pub fn sent(&self, event: &str, mut payload: Value, by: (&str, u64)) {
+        payload["sender"] = json!({ "login": by.0, "id": by.1 });
+        payload["repository"] = json!({ "id": THING });
+        let mut state = self.github.state();
+        let id = 1000 + state.deliveries.len() as u64;
+        let now = aws_smithy_types::DateTime::from(std::time::SystemTime::now());
+        let now = now
+            .fmt(aws_smithy_types::date_time::Format::DateTime)
+            .unwrap();
+        let sent = crate::fake::delivery(id, event, &now, &payload);
+        state.deliveries.push(sent);
+    }
+
+    /// Has a job print something.
+    pub async fn print(&self, run: &str, job: &str, lines: &[&str]) {
+        let logs = aws_sdk_cloudwatchlogs::Client::new(&self.aws.config);
+        let (group, stream) = (&self.aws.settings.job_logs, format!("{run}/{job}"));
+        let create = logs.create_log_stream().log_group_name(group);
+        create.log_stream_name(&stream).send().await.unwrap();
+        let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+        let mut put = logs.put_log_events().log_group_name(group);
+        put = put.log_stream_name(stream);
+        for line in lines {
+            let event = aws_sdk_cloudwatchlogs::types::InputLogEvent::builder();
+            let event = event.timestamp(now.as_millis() as i64).message(*line);
+            put = put.log_events(event.build().unwrap());
+        }
+        put.send().await.unwrap();
+    }
+
     pub async fn allow(&self, settings: Value) {
         let text = |t: &str| aws_sdk_dynamodb::types::AttributeValue::S(t.into());
         let put = aws_sdk_dynamodb::Client::new(&self.aws.config).put_item();
@@ -277,6 +362,27 @@ impl Connected {
             .item("sk", text("SETTINGS"))
             .item("note", text(&settings.to_string()));
         put.send().await.unwrap();
+    }
+
+    /// As if a worker had made this many attempts at a job.
+    pub async fn attempted(&self, run: &str, job: &str, attempts: u64) {
+        use aws_sdk_dynamodb::types::AttributeValue::{N, S};
+        let update = aws_sdk_dynamodb::Client::new(&self.aws.config).update_item();
+        let update = update.table_name(&self.aws.settings.table);
+        let update = update.key("pk", S(format!("RUN#{run}")));
+        let update = update.key("sk", S(format!("JOB#{job}")));
+        let update = update.update_expression("SET attempt = :n");
+        let update = update.expression_attribute_values(":n", N(attempts.to_string()));
+        update.send().await.unwrap();
+    }
+
+    /// As if a note had never been written.
+    pub async fn forget(&self, name: &str) {
+        let text = |t: &str| aws_sdk_dynamodb::types::AttributeValue::S(t.into());
+        let delete = aws_sdk_dynamodb::Client::new(&self.aws.config).delete_item();
+        let delete = delete.table_name(&self.aws.settings.table);
+        let delete = delete.key("pk", text(&control_plane::repository_key(THING)));
+        delete.key("sk", text(name)).send().await.unwrap();
     }
 
     pub async fn pause(&self, paused: bool) {

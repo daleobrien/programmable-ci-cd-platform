@@ -750,7 +750,8 @@ async fn a_job_the_platform_loses_has_failed() {
     aws.schedule(run).await;
     let broken = json!({ "Error": "States.Timeout", "Cause": "" });
     aws.ended(run, "broken", broken, first()).await.unwrap();
-    let input = json!({ "run": run, "job": "stopped" }).to_string();
+    let input = json!({ "run": run, "job": "stopped", "timeout": 60, "tries": first() });
+    let input = input.to_string();
     let stopped = json!({
         "source": "aws.states",
         "detail-type": "Step Functions Execution Status Change",
@@ -1036,4 +1037,58 @@ async fn a_source_has_to_be_uploaded_first() {
         .key(format!("sources/{hash}.tar.gz"));
     put.send().await.unwrap();
     assert_eq!(submit(Some(&hash)).await.0, 201);
+}
+
+#[tokio::test]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_job_that_is_run_again_goes_on_from_its_last_attempt() {
+    let aws = aws(LIMITS).await;
+    let one = pipeline(|p| {
+        p.on_request();
+        let first = job(p, "first");
+        job(p, "job").needs(&first);
+        job(p, "last");
+    });
+    let run = &aws.submit("1", &one).await;
+    aws.schedule(run).await;
+    aws.launch(run, "first", 1).await.unwrap();
+    let (_, old) = aws.machines().await.remove(0);
+    aws.finished(run, "first", "failed").await.unwrap();
+    aws.finished(run, "last", "succeeded").await.unwrap();
+    aws.schedule(run).await;
+    assert_eq!(aws.run(run).await["status"], "failed");
+    assert_eq!(aws.in_use().await, ("0".into(), "0".into()));
+
+    let again = async || {
+        let body = json!({ "run": run, "again": "someone" }).to_string();
+        let event = json!({ "Records": [{ "body": body }] });
+        aws.platform.handle("scheduler", event).await.unwrap();
+    };
+    again().await;
+    assert_eq!(
+        aws.statuses(run).await,
+        "first=dispatched job=pending last=succeeded"
+    );
+    assert_eq!(aws.run(run).await["status"], "active");
+    assert_eq!(aws.in_use().await.0, "1");
+    // The first attempt can't come back, nor its machine.
+    let body = json!({ "worker": "x" });
+    let register = aws.worker("POST /worker/register", pass(&old), body).await;
+    assert_eq!(register.0, 403);
+    aws.launch(run, "first", 1).await.unwrap_err();
+    aws.launch(run, "first", 2).await.unwrap();
+    // Asking again changes nothing while it runs.
+    again().await;
+    assert_eq!(aws.run(run).await["jobs"]["first"]["attempt"], 2);
+    let tries = json!({ "attempt": 2, "lost": 0, "failed": 0 });
+    let done = json!({ "status": "succeeded", "reason": "" });
+    aws.ended(run, "first", done, tries).await.unwrap();
+    aws.schedule(run).await;
+    aws.finished(run, "job", "succeeded").await.unwrap();
+    aws.schedule(run).await;
+    assert_eq!(aws.run(run).await["status"], "succeeded");
+    assert_eq!(aws.in_use().await, ("0".into(), "0".into()));
+    // Nor when all of it has succeeded.
+    again().await;
+    assert_eq!(aws.run(run).await["status"], "succeeded");
 }

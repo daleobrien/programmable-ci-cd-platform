@@ -193,6 +193,24 @@ Every 5 minutes, the platform asks GitHub for the branches and open pull request
 - While the platform is paused, nothing starts. Afterwards the newest of each does.
 - A pipeline that asks for `.git`, or has a parameter with no default, can't be started this way.
 
+### Results on GitHub
+
+Each job has a check on the commit, such as `ci / build`, that changes as the job goes. A pull request's say `(pull request)` after that. Another, `pipe`, says which pipelines were started, or why none could be. **This has been tested only against Moto and a stand-in for GitHub.**
+
+- **A job that failed shows the end of its log**, up to 60,000 characters. On a public repository, anyone can read that.
+- A job that may fail, and does, is shown as neutral.
+- **No run waits for GitHub.** What can't be shown is tried again each minute while the run is active, and then every 5 minutes.
+
+| Press | What it does |
+|---|---|
+| **Cancel**, on a job | Stops that job only. Jobs that need it are skipped |
+| **Run again**, on a job that failed or was cancelled | Runs it again, with the jobs before it that didn't succeed and those skipped after it |
+| **Re-run**, GitHub's own | Runs all that didn't succeed on that commit. GitHub shows it only once every check is over |
+
+- **Only someone who can push to the repository can do these.** The platform asks GitHub each time.
+- **They take up to 5 minutes**, as GitHub's record of presses is read then.
+- A job runs again in the same run, with the same source. What succeeded isn't run again. Once that source has been deleted, it can't be, and only the function's log says so.
+
 ### What a repository may do
 
 Anyone who can push to a repository can use whatever it is allowed here, so each has limits of its own as well as the platform's:
@@ -228,7 +246,7 @@ The first time, a machine builds and runs the commit's `.pipe`, as a run called 
 - **The machine gets `.pipe` and nothing else**: not the rest of the source, nor any credential. So `.pipe` must not use a path outside itself. It must name `pipeline-api` by a commit of this repository, and have its own `Cargo.lock`. A toolchain file must be in `.pipe` too.
 - **The answer is kept for 90 days**, and used for every commit with the same `.pipe`, unless the machine image changes. So most commits need no machine.
 - **It runs twice**, and fails if the two differ.
-- **If it doesn't build or run, that stands for the commit.** Another commit gets another try. A lost machine is replaced up to three times.
+- **If it doesn't build or run, that stands for the commit**, until someone presses "Run again" on its `pipe` check. A lost machine is replaced up to three times.
 - **What it says is checked again**, as any run that is submitted is.
 - Files that `.gitattributes` marks `export-ignore` are missing, as GitHub leaves them out.
 

@@ -2,9 +2,10 @@
 //!
 //! An [`App`] proves who it is with its key, and can only ask about itself.
 //! For anything in a repository it asks for a [`Token`], which lasts an hour
-//! and is for that one repository. Nothing here writes to a repository.
+//! and is for that one repository. All that is written there is how jobs went.
 
 mod archive;
+mod checks;
 
 use std::fs::File;
 use std::path::Path;
@@ -22,6 +23,7 @@ use ureq::Agent;
 use ureq::http::StatusCode;
 
 pub use archive::{part, without_top};
+pub use checks::{Button, Check, Conclusion, Delivery, State};
 
 pub type Result<T> = std::result::Result<T, Refused>;
 
@@ -135,6 +137,11 @@ impl Server {
     fn get(&self, path: &str, token: &str) -> Result<ureq::Body> {
         let get = self.agent.get(format!("{}{path}", self.api));
         check(headers(get, token).call()).map(|answer| answer.into_body())
+    }
+
+    fn patch(&self, path: &str, token: &str, body: &Value) -> Result<ureq::Body> {
+        let patch = self.agent.patch(format!("{}{path}", self.api));
+        check(headers(patch, token).send(body.to_string())).map(|answer| answer.into_body())
     }
 
     fn post(&self, path: &str, token: &str, body: &Value) -> Result<ureq::Body> {
@@ -286,11 +293,11 @@ impl App {
         self.server.all(path, &token, "repositories")
     }
 
-    /// A token to read one repository.
+    /// A token to read one repository, and say how jobs went there.
     pub fn token(&self, installation: u64, repository: &Repository) -> Result<Token> {
         let limits = json!({
             "repository_ids": [repository.id],
-            "permissions": { "contents": "read", "pull_requests": "read" },
+            "permissions": { "checks": "write", "contents": "read", "pull_requests": "read" },
         });
         // By its number, so that what is read is what was meant, whatever has
         // its name by now.
@@ -312,7 +319,7 @@ impl App {
     }
 }
 
-/// Leave to read one repository, for an hour.
+/// Leave to read one repository, and write checks there, for an hour.
 #[derive(Clone)]
 pub struct Token {
     server: Server,

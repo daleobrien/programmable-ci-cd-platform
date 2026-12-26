@@ -142,6 +142,22 @@ fn the_api_cannot_change_a_run() {
 }
 
 #[test]
+fn what_reads_github_cannot_change_a_run() {
+    let control = control(&LIMITS);
+    let role = &control["Resources"]["GithubRole"]["Properties"]["Policies"][0];
+    let keys = |action: &str| {
+        let mut found = statements(role)
+            .iter()
+            .filter(|s| actions(s).any(|a| a == action));
+        let one = found.next().unwrap();
+        assert!(found.next().is_none(), "{action}");
+        one["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"].clone()
+    };
+    assert_eq!(keys("dynamodb:UpdateItem"), json!(["GROUP#*"]));
+    assert_eq!(keys("dynamodb:DeleteItem"), json!(["REPO#*"]));
+}
+
+#[test]
 fn nothing_can_reach_a_machine_or_borrow_its_credentials() {
     let template = machines();
     for (name, group) in of_type(&template, "AWS::EC2::SecurityGroup") {

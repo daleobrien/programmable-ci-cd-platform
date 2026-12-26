@@ -34,11 +34,14 @@ pub struct Tries {
 }
 
 impl Tries {
-    pub const FIRST: Self = Self {
-        attempt: 1,
-        lost: 0,
-        failed: 0,
-    };
+    /// For a job that has had this many attempts, before it was run again.
+    pub fn after(attempts: u64) -> Self {
+        Self {
+            attempt: attempts + 1,
+            lost: 0,
+            failed: 0,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -76,10 +79,23 @@ struct Stopped {
     input: String,
 }
 
+/// What the scheduler gave a state machine.
+#[derive(Deserialize)]
+struct Given {
+    #[serde(flatten)]
+    subject: Subject,
+    tries: Tries,
+}
+
 pub async fn handle(platform: &Platform, mut event: Value) -> Result<Value> {
     if let Some(detail) = event.get_mut("detail") {
         let stopped: Stopped = serde_json::from_value(detail.take())?;
-        let subject = serde_json::from_str(&stopped.input)?;
+        let Given { subject, tries } = serde_json::from_str(&stopped.input)?;
+        // This can come late, and the job may have been run again since.
+        let job = platform.job(&subject.run, &subject.job).await?;
+        if job.is_some_and(|job| job.before + 1 != tries.attempt) {
+            return Ok(Value::Null);
+        }
         let why = format!("the platform lost it: {}", stopped.status.to_lowercase());
         finish(platform, subject, JobStatus::Failed, &why).await?;
         return Ok(Value::Null);
@@ -96,10 +112,12 @@ pub async fn handle(platform: &Platform, mut event: Value) -> Result<Value> {
     let Subject { run, job } = &subject;
     let (found, jobs) = platform.run(run).await?.ok_or("no such run")?;
     let over = jobs.get(job).is_none_or(|j| j.status.ended().is_some());
-    if let Some(by) = &found.cancelled_by
+    let stopped = found.cancelled_by.as_deref().map(scheduler::why);
+    let stopped = stopped.or_else(|| jobs.get(job)?.stopped.clone());
+    if let Some(why) = stopped
         && !matches!(end, End::Succeeded)
     {
-        finish(platform, subject, JobStatus::Cancelled, &scheduler::why(by)).await?;
+        finish(platform, subject, JobStatus::Cancelled, &why).await?;
         return Ok(json!({ "again": false }));
     }
     if !over && !matches!(end, End::Succeeded | End::Broken) {

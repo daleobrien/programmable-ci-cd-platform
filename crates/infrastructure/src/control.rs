@@ -210,6 +210,7 @@ fn functions() -> [(&'static str, Vec<Value>); 7] {
                 allow(&["dynamodb:Query", "dynamodb:PutItem"], table()),
                 only("dynamodb:UpdateItem", &["GROUP#*"]),
                 only("dynamodb:DeleteItem", &["REPO#*"]),
+                allow(&["logs:GetLogEvents"], arn("JobLogs")),
                 look_at(),
                 allow(
                     &[

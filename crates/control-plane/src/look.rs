@@ -8,13 +8,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use ::github::{Merge, Repository as Named, Token};
+use ::github::{Check, Conclusion, Merge, Repository as Named, State, Token};
 use links::Refused;
 use pipeline_ir::{Id, Pipeline, Source, Trigger};
 use serde::{Deserialize, Serialize};
 
-use crate::evaluate::{Answer, evaluate};
+use crate::evaluate::{self, Answer, evaluate};
 use crate::github::{Fetched, Hub, blocking, project};
+use crate::show::{self, Board, Shown, as_it_is};
 use crate::store::{Happened, Origin, group_key, now};
 use crate::{Limits, Platform, Priority, Repository, Result, Run, RunStatus, check, hash};
 
@@ -37,8 +38,8 @@ struct Target {
 
 /// What came of the commit that was last seen there.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Seen {
-    head: String,
+pub(crate) struct Seen {
+    pub head: String,
     /// The one to run: for a pull request, what it would be if merged. That
     /// changes with the branch it's for, so it is settled once.
     commit: Option<String>,
@@ -46,9 +47,92 @@ struct Seen {
     /// Why it started less than it should have.
     #[serde(default)]
     trouble: Option<String>,
+    /// The run that works out its pipelines, or that couldn't.
+    #[serde(default)]
+    pub evaluation: Option<String>,
+    /// The pipelines that it started.
+    #[serde(default)]
+    started: Vec<String>,
+    #[serde(default)]
+    shown: Option<Shown>,
+    /// Whether GitHub has yet to be told what is here.
+    #[serde(default)]
+    untold: bool,
+}
+
+impl Seen {
+    fn new(head: &str) -> Self {
+        Self {
+            head: head.into(),
+            commit: None,
+            done: false,
+            trouble: None,
+            evaluation: None,
+            started: Vec::new(),
+            shown: None,
+            untold: false,
+        }
+    }
+}
+
+/// Our name for the check that says what a branch or pull request started.
+pub(crate) fn check_id(target: &str) -> String {
+    format!("pipe/{}", &hash(&[target])[..32])
+}
+
+/// Has the next look deal again with those that `which` picks, if they had
+/// trouble. Gives whether there are any.
+pub(crate) async fn reopen(
+    platform: &Platform,
+    repository: u64,
+    which: impl Fn(&Seen) -> bool,
+) -> Result<bool> {
+    let mut any = false;
+    for (name, mut seen) in platform.notes::<Seen>(repository, "REF#").await? {
+        if seen.done && seen.trouble.is_some() && which(&seen) {
+            seen.done = false;
+            seen.trouble = None;
+            platform
+                .note(repository, &format!("REF#{name}"), &seen)
+                .await?;
+            any = true;
+        }
+    }
+    Ok(any)
+}
+
+/// The same for someone who asks. If it's because `.pipe` didn't build, that
+/// has to be tried again first, and then they are looked at.
+pub(crate) async fn again(
+    platform: &Platform,
+    repository: u64,
+    which: impl Fn(&str, &Seen) -> bool,
+    by: &str,
+) -> Result<bool> {
+    let mut any = false;
+    for (name, seen) in platform.notes::<Seen>(repository, "REF#").await? {
+        let target = format!("REF#{name}");
+        if seen.trouble.is_none() || !which(&target, &seen) {
+            continue;
+        }
+        match &seen.evaluation {
+            Some(run) => {
+                let message = serde_json::json!({ "run": run, "again": by });
+                platform.tell_scheduler(message).await?;
+            }
+            None => any |= reopen(platform, repository, |other| other.shown == seen.shown).await?,
+        }
+    }
+    Ok(any)
 }
 
 pub(crate) async fn look(platform: &Platform, hub: &Hub, repository: &Named) -> Result<()> {
+    // What couldn't be shown the last time.
+    for (run, _) in platform.notes::<bool>(repository.id, "OPEN#").await? {
+        if let Some((run, jobs)) = platform.run(&run).await? {
+            show::run(platform, hub, repository, &run, &jobs).await?;
+        }
+    }
     let settings = platform.repository(repository.id).await?;
     // What arrives meanwhile is found when that's over, the newest only.
     if !settings.enabled || platform.is_paused().await? {
@@ -91,10 +175,8 @@ pub(crate) async fn look(platform: &Platform, hub: &Hub, repository: &Named) -> 
     if looked.is_empty() {
         for target in targets {
             let seen = Seen {
-                head: target.head,
-                commit: None,
                 done: true,
-                trouble: None,
+                ..Seen::new(&target.head)
             };
             platform.note(id, &target.name, &seen).await?;
         }
@@ -106,7 +188,7 @@ pub(crate) async fn look(platform: &Platform, hub: &Hub, repository: &Named) -> 
         let before = target.name.strip_prefix("REF#");
         let before = before.and_then(|name| seen.get(name));
         let before = before.filter(|seen| seen.head == target.head);
-        if before.is_some_and(|seen| seen.done) {
+        if before.is_some_and(|seen| seen.done && !seen.untold) {
             continue;
         }
         if began.elapsed() > LONG_ENOUGH {
@@ -119,8 +201,10 @@ pub(crate) async fn look(platform: &Platform, hub: &Hub, repository: &Named) -> 
             settings: &settings,
             token: &token,
         };
-        new.start(target, before.and_then(|seen| seen.commit.clone()))
-            .await?;
+        match before {
+            Some(seen) if seen.done => new.tell(&target, seen.clone()).await?,
+            _ => new.start(target, before.cloned()).await?,
+        }
     }
     Ok(())
 }
@@ -154,7 +238,8 @@ struct New<'a> {
 }
 
 impl New<'_> {
-    async fn start(&self, mut target: Target, settled: Option<String>) -> Result<()> {
+    async fn start(&self, mut target: Target, before: Option<Seen>) -> Result<()> {
+        let settled = before.as_ref().and_then(|seen| seen.commit.clone());
         let commit = match (settled, target.pull_request) {
             (Some(commit), _) => commit,
             (None, None) => target.head.clone(),
@@ -167,22 +252,37 @@ impl New<'_> {
             },
         };
         let mut seen = Seen {
-            head: target.head.clone(),
             commit: Some(commit.clone()),
-            done: false,
-            trouble: None,
+            shown: before.and_then(|seen| seen.shown),
+            ..Seen::new(&target.head)
         };
-        let id = self.repository.id;
-        self.platform.note(id, &target.name, &seen).await?;
-        match self.pipelines(&target, &commit).await? {
-            Got::Waiting => return Ok(()),
-            Got::Done => {}
+        self.platform
+            .note(self.repository.id, &target.name, &seen)
+            .await?;
+        match self.pipelines(&target, &commit, &mut seen).await? {
+            Got::Waiting => {}
+            Got::Done => seen.done = true,
             Got::Trouble(why) => {
                 println!("{} {commit}: {why}", self.repository.full_name);
                 seen.trouble = Some(why);
+                seen.done = true;
             }
         }
-        seen.done = true;
+        self.tell(&target, seen).await
+    }
+
+    /// Shows what came of a commit, and notes it.
+    async fn tell(&self, target: &Target, mut seen: Seen) -> Result<()> {
+        seen.untold = false;
+        if let Some(check) = seen.check(target) {
+            let mut board = Board::new(self.platform, self.hub, self.repository);
+            let job = Id::try_from(evaluate::JOB.to_string())?;
+            let failed = seen.evaluation.as_deref();
+            let failed = failed.filter(|_| seen.trouble.is_some());
+            let log = failed.map(|run| (run, &job));
+            seen.untold = !board.show(&mut seen.shown, check, log).await?;
+        }
+        let id = self.repository.id;
         self.platform.note(id, &target.name, &seen).await
     }
 
@@ -211,7 +311,7 @@ impl New<'_> {
     }
 
     /// Starts every pipeline that is for this.
-    async fn pipelines(&self, target: &Target, commit: &str) -> Result<Got> {
+    async fn pipelines(&self, target: &Target, commit: &str, seen: &mut Seen) -> Result<Got> {
         let (platform, repository) = (self.platform, self.repository);
         let fetched = match self.hub.fetch(platform, repository, commit).await? {
             Ok(fetched) => fetched,
@@ -236,10 +336,14 @@ impl New<'_> {
         };
         let project = project(repository);
         let pipelines = match evaluate(platform, origin, &project, commit, pipe).await? {
-            Answer::Waiting(_) => return Ok(Got::Waiting),
+            Answer::Waiting(run) => {
+                seen.evaluation = Some(run);
+                return Ok(Got::Waiting);
+            }
             Answer::Failed { run, reason } => {
+                seen.evaluation = Some(run);
                 return Ok(Got::Trouble(format!(
-                    "can't tell which pipelines there are: {reason} (run {run})"
+                    "can't tell which pipelines there are: {reason}"
                 )));
             }
             Answer::Mistakes(why) => return Ok(Got::Trouble(why)),
@@ -248,6 +352,9 @@ impl New<'_> {
         let mut wrong = Vec::new();
         for pipeline in pipelines.iter().filter(|p| target.starts(p)) {
             let refused = self.submit(target, commit, &fetched, pipeline).await?;
+            if refused.is_empty() {
+                seen.started.push(pipeline.name.to_string());
+            }
             wrong.extend(
                 refused
                     .iter()
@@ -352,9 +459,65 @@ impl New<'_> {
                 .cloned()
                 .collect(),
         };
+        // To be shown, even if this gets no further than starting it. What is
+        // there already, from an earlier try, says what has been.
+        let id = self.repository.id;
+        let note = show::commit_note(&target.head, &run.id);
+        if self.platform.notes::<Shows>(id, &note).await?.is_empty() {
+            self.platform.note(id, &note, &Shows::new()).await?;
+        }
+        let open = format!("OPEN#{}", run.id);
+        self.platform.note(id, &open, &true).await?;
         self.platform.begin(&run, pipeline).await?;
         println!("{project} {commit}: {} is run {}", run.pipeline, run.id);
         Ok(Vec::new())
+    }
+}
+
+type Shows = BTreeMap<String, Shown>;
+
+impl Seen {
+    /// What to show of it, if anything. Most pushes to a branch are for no
+    /// pipeline, and need no result that says so.
+    fn check(&self, target: &Target) -> Option<Check> {
+        let nothing = self.started.is_empty() && self.trouble.is_none();
+        let quiet = nothing && target.pull_request.is_none() && self.shown.is_none();
+        if self.done && quiet || !self.done && self.evaluation.is_none() {
+            return None;
+        }
+        let run = self.evaluation.as_ref().map(|run| format!("Run `{run}`"));
+        let (state, title, summary) = match &self.trouble {
+            _ if !self.done => {
+                let title = "Working out which pipelines there are";
+                (State::InProgress, title.to_string(), run)
+            }
+            Some(why) => {
+                let title = why.lines().next().unwrap_or_default().to_string();
+                let more = as_it_is(why);
+                let summary = run.map_or(more.clone(), |run| format!("{run}\n\n{more}"));
+                (State::Over(Conclusion::Failure), title, Some(summary))
+            }
+            None => {
+                let title = match self.started.is_empty() {
+                    true => "No pipeline is for this".into(),
+                    false => format!("Started {}", self.started.join(", ")),
+                };
+                (State::Over(Conclusion::Success), title, None)
+            }
+        };
+        let again = self.done && self.trouble.is_some();
+        Some(Check {
+            name: show::named("pipe", target.pull_request),
+            head: self.head.clone(),
+            external_id: check_id(&target.name),
+            state,
+            summary: summary.unwrap_or_else(|| title.clone()),
+            title,
+            text: None,
+            button: again.then_some(show::AGAIN),
+            started: None,
+            ended: None,
+        })
     }
 }
 

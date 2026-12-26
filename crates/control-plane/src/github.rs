@@ -23,7 +23,9 @@ use sha2::{Digest, Sha256};
 
 use crate::evaluate::{Answer, evaluate};
 use crate::files::source_key;
-use crate::look::look;
+use crate::look::{self, look};
+use crate::presses::{self, Press};
+use crate::show;
 use crate::store::{Happened, Origin};
 use crate::{GitHub, Platform, Result, RunStatus, aws};
 
@@ -56,7 +58,10 @@ struct Record {
 struct Message {
     repository: u64,
     /// A run of its that may have changed.
+    #[serde(default)]
     run: Option<String>,
+    #[serde(default)]
+    press: Option<Press>,
 }
 
 #[derive(Deserialize)]
@@ -82,8 +87,11 @@ pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
         Event::Every {
             look: Everything::Everywhere,
         } => {
-            for repository in hub.iter().flat_map(|hub| &hub.installed.repositories) {
-                platform.tell_github(repository.id, None).await?;
+            if let Some(hub) = &hub {
+                presses::missed(platform, hub).await?;
+                for repository in &hub.installed.repositories {
+                    platform.tell_github(repository.id, None).await?;
+                }
             }
             Ok(Value::Null)
         }
@@ -109,11 +117,21 @@ async fn told(platform: &Platform, hub: &Hub, message: Message) -> Result<()> {
     let Some(repository) = ours.find(|r| r.id == message.repository) else {
         return Ok(());
     };
+    if let Some(press) = message.press {
+        return presses::act(platform, hub, repository, press).await;
+    }
     if let Some(id) = &message.run {
-        let Some((run, _)) = platform.run(id).await? else {
+        let Some((run, jobs)) = platform.run(id).await? else {
             return Ok(());
         };
-        if run.status == RunStatus::Active {
+        let evaluates = run.origin.as_ref().map(|o| o.event) == Some(Happened::Evaluate);
+        if !evaluates {
+            return show::run(platform, hub, repository, &run, &jobs).await;
+        }
+        // Those that it left in trouble, before someone had it run again.
+        let its = |seen: &look::Seen| seen.evaluation.as_deref() == Some(id);
+        let again = look::reopen(platform, repository.id, its).await?;
+        if run.status == RunStatus::Active && !again {
             return Ok(());
         }
     }
@@ -163,8 +181,8 @@ pub(crate) fn project(repository: &Repository) -> String {
 
 /// The App, and what it's installed on.
 pub(crate) struct Hub {
-    app: Arc<App>,
-    installed: Installed,
+    pub app: Arc<App>,
+    pub installed: Installed,
     pub settings: GitHub,
 }
 

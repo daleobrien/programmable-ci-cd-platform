@@ -20,7 +20,10 @@
 //!
 //! A run is cancelled by marking it, which stops any more of its jobs being
 //! let in. Those that are waiting then end at once, and those in use are
-//! marked for their workers to stop.
+//! marked for their workers to stop. One job can be stopped in the same way.
+//!
+//! A job that is over, and didn't succeed, can be made `pending` again. Its run
+//! is then active again too, if it was over.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, SystemTime};
@@ -195,6 +198,12 @@ pub struct Job {
     pub(crate) worker: Option<String>,
     /// Its worker is to stop it.
     pub(crate) stopping: bool,
+    /// Why, if it's only this job and not its run.
+    pub(crate) stopped: Option<String>,
+    /// How often someone has had it run again after it was over.
+    pub(crate) again: u64,
+    /// How many attempts there had been by the last time that they did.
+    pub(crate) before: u64,
     /// Whose limits it counts against while it's in use.
     pub(crate) repository: Option<u64>,
     /// Why it failed or was skipped.
@@ -218,10 +227,15 @@ pub enum Admission {
     NotThisRun,
 }
 
-/// The time, as AWS writes it.
+/// The time, as AWS writes it. GitHub does the same.
 pub fn now() -> String {
+    before_now(0)
+}
+
+pub fn before_now(seconds: u64) -> String {
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    let seconds = since.unwrap_or(Duration::ZERO).as_secs() as i64;
+    let since = since.unwrap_or(Duration::ZERO).as_secs();
+    let seconds = since.saturating_sub(seconds) as i64;
     let time = DateTime::from_secs(seconds).fmt(DateTimeFormat::DateTime);
     time.expect("a time this century can be written")
 }
@@ -305,6 +319,9 @@ fn read_job(item: &Item) -> Result<Job> {
         task_token: get(item, "task_token"),
         worker: get(item, "worker"),
         stopping: item.contains_key("stopping"),
+        stopped: get(item, "stopped"),
+        again: get(item, "again").map_or(Ok(0), |n| n.parse())?,
+        before: get(item, "attempts_before").map_or(Ok(0), |n| n.parse())?,
         repository: get(item, "repository").map(|n| n.parse()).transpose()?,
         reason: get(item, "reason"),
         dispatched: get(item, "dispatched"),
@@ -556,6 +573,82 @@ impl Platform {
         Ok(self.change([change]).await?.is_empty())
     }
 
+    /// Has jobs that are over run again, in the run that they were in, which
+    /// may be over too. False if anything has changed since it was read.
+    pub(crate) async fn run_again(&self, run: &Run, jobs: &[(&Id, &Job)]) -> Result<bool> {
+        let mut changes: Vec<Change> = jobs
+            .iter()
+            .map(|(id, job)| {
+                Change::new(
+                    run_key(&run.id),
+                    job_key(id),
+                    "SET #status = :pending, attempts_before = :before ADD again :one \
+                     REMOVE reason, dispatched, started, ended, instance, machine, market, \
+                     image, stopping, stopped, repository, \
+                     worker, task_token, launch_secret",
+                    "#status = :was",
+                )
+                .value(":pending", status(JobStatus::Pending))
+                .value(":was", status(job.status))
+                .value(":before", number(job.attempt.unwrap_or(0)))
+                .value(":one", number(1))
+            })
+            .collect();
+        let of_run = |update: &str, condition: &str| {
+            Change::new(run_key(&run.id), "RUN".into(), update, condition)
+                .value(":active", status(RunStatus::Active))
+        };
+        if run.status == RunStatus::Active {
+            changes.push(of_run(
+                "SET #status = :active",
+                "#status = :active AND attribute_not_exists(cancelled_by)",
+            ));
+        } else {
+            let begin = of_run(
+                "SET #status = :active, active = :yes REMOVE ended, cancelled_by",
+                "#status = :was",
+            );
+            changes.push(
+                begin
+                    .value(":yes", text("yes"))
+                    .value(":was", status(run.status)),
+            );
+            // It left when it ended, so it goes last again.
+            if let Some(group) = &run.group {
+                let update = "SET run_ids = list_append(if_not_exists(run_ids, :none), :run)";
+                let join = Change::new(
+                    group.clone(),
+                    "GROUP".into(),
+                    update,
+                    "attribute_exists(pk)",
+                );
+                changes.push(
+                    join.value(":none", AttributeValue::L(vec![]))
+                        .value(":run", AttributeValue::L(vec![text(&run.id)])),
+                );
+            }
+        }
+        Ok(self.change(changes).await?.is_empty())
+    }
+
+    /// Ends one job, whose run goes on. Gives false if it's over.
+    pub(crate) async fn stop_job(&self, run: &str, job: &Id, why: &str) -> Result<bool> {
+        if self.drop_job(run, job, JobStatus::Cancelled, why).await? {
+            return Ok(true);
+        }
+        let stop = Change::new(
+            run_key(run),
+            job_key(job),
+            "SET stopping = :yes, stopped = if_not_exists(stopped, :why)",
+            "#status IN (:dispatched, :running)",
+        )
+        .value(":dispatched", status(JobStatus::Dispatched))
+        .value(":running", status(JobStatus::Running))
+        .value(":why", text(why))
+        .value(":yes", AttributeValue::Bool(true));
+        Ok(self.change([stop]).await?.is_empty())
+    }
+
     /// Ends a cancelled run's job if it's waiting, or else has its worker stop
     /// it. Changes nothing if it's over.
     pub(crate) async fn cancel_job(&self, run: &str, job: &Id, why: &str) -> Result<()> {
@@ -745,7 +838,12 @@ impl Platform {
             .await?
             .is_empty()
         {
-            let again = change("SET task_token = :token", "attempt = :attempt");
+            // But not one from before someone had it run again.
+            let again = change(
+                "SET task_token = :token",
+                "attempt = :attempt AND (attribute_not_exists(attempts_before) \
+                 OR attempts_before < :attempt)",
+            );
             if !self.change([again]).await?.is_empty() {
                 return Ok(None);
             }

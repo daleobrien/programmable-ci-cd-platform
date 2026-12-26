@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use fake::{APP, GitHub, INSTALLATION, archive, branch, pull};
-use github::{App, Merge, Repository, created, is_organisation, is_repository};
+use github::{
+    App, Button, Check, Conclusion, Merge, Repository, State, created, is_organisation,
+    is_repository,
+};
 use links::Refused;
 use serde_json::json;
 
@@ -238,4 +241,96 @@ fn names_that_are_not_repositories_are_refused() {
     ] {
         assert!(!is_repository(wrong), "{wrong}");
     }
+}
+
+#[test]
+fn a_check_says_how_something_goes() {
+    let github = GitHub::new();
+    let token = app(&github).token(INSTALLATION, &thing()).unwrap();
+    let cancel = Button {
+        label: "Cancel",
+        description: "Stop it",
+        identifier: "cancel",
+    };
+    let mut check = Check {
+        name: "ci / build".into(),
+        head: COMMIT.into(),
+        external_id: "run/build".into(),
+        state: State::InProgress,
+        title: "Running".into(),
+        summary: "é".repeat(70_000),
+        text: None,
+        button: Some(cancel),
+        started: Some("2026-01-01T00:00:00Z".into()),
+        ended: None,
+    };
+    let id = token.create_check(&check).unwrap();
+    let there = github.state().checks[0].clone();
+    assert_eq!(there["status"], "in_progress");
+    assert_eq!(there["actions"][0]["identifier"], "cancel");
+    // GitHub refuses more than 65,535.
+    let summary = there["output"]["summary"].as_str().unwrap();
+    assert_eq!(summary.chars().count(), 65_000);
+
+    check.state = State::Over(Conclusion::Failure);
+    check.button = None;
+    token.update_check(id, &check).unwrap();
+    let there = github.state().checks[0].clone();
+    assert_eq!(
+        (&there["status"], &there["conclusion"]),
+        (&"completed".into(), &"failure".into())
+    );
+    // The old button would stay otherwise.
+    assert_eq!(there["actions"], json!([]));
+    let expect = [(id, "run/build".to_string())];
+    assert_eq!(token.checks(COMMIT).unwrap(), expect);
+    assert_eq!(token.checks(&"a".repeat(40)).unwrap(), []);
+    assert!(matches!(
+        token.update_check(99, &check),
+        Err(Refused::Final(_))
+    ));
+}
+
+#[test]
+fn only_some_people_can_write() {
+    let github = GitHub::new();
+    for (n, may) in ["admin", "write", "read", "none"].iter().enumerate() {
+        let one = (format!("p-{may}"), n as u64, may.to_string());
+        github.state().people.push(one);
+    }
+    let token = app(&github).token(INSTALLATION, &thing()).unwrap();
+    assert!(token.can_write("p-admin", 0).unwrap());
+    assert!(token.can_write("p-write", 1).unwrap());
+    // Someone else has the name now.
+    assert!(!token.can_write("p-write", 0).unwrap());
+    assert!(!token.can_write("p-read", 2).unwrap());
+    assert!(!token.can_write("p-none", 3).unwrap());
+    let asked = github.state().asked.len();
+    for name in ["", "../p-admin", "a/b", "a?b"] {
+        assert!(!token.can_write(name, 0).unwrap());
+    }
+    assert_eq!(github.state().asked.len(), asked);
+}
+
+#[test]
+fn what_github_sent_can_be_read_back() {
+    let github = GitHub::new();
+    let app = app(&github);
+    assert_eq!(app.deliveries("2026-01-01T00:00:00Z").unwrap().len(), 0);
+    for n in 0..250 {
+        let at = format!("2026-01-{:02}T00:00:00Z", 1 + n / 10);
+        let payload = json!({ "action": "a", "repository": { "id": 1 }, "n": n });
+        let sent = fake::delivery(n, "check_run", &at, &payload);
+        github.state().deliveries.push(sent);
+    }
+    let all = app.deliveries("2026-01-01T00:00:00Z").unwrap();
+    assert_eq!(all.len(), 250);
+    assert_eq!((all[0].id, all[249].id), (249, 0));
+    // It asks for no more pages than it has to.
+    let asked = github.state().asked.len();
+    let some = app.deliveries("2026-01-25T00:00:00Z").unwrap();
+    assert_eq!(some.len(), 10);
+    assert_eq!(github.state().asked.len(), asked + 1);
+    assert_eq!(some[0].repository_id, Some(1));
+    assert_eq!(app.delivered(some[0].id).unwrap()["n"], 249);
 }

@@ -1,15 +1,15 @@
 //! Moves a run on: skips jobs, starts jobs, and ends the run.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use aws_sdk_sfn::operation::start_execution::StartExecutionError;
-use pipeline_ir::{Ended, Id, Next, Start};
+use pipeline_ir::{Ended, Id, Next, Pipeline, Start};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::launcher::SPARE_SECONDS;
 use crate::recorder::Tries;
-use crate::store::{Admission, Happened, run_at};
+use crate::store::{Admission, run_at};
 use crate::{Job, JobStatus, Platform, Result, Run, RunStatus, aws, hash};
 
 #[derive(Deserialize)]
@@ -29,16 +29,30 @@ struct Message {
     /// Who wants it cancelled, if someone does.
     #[serde(default)]
     cancel: Option<String>,
+    /// Who wants what didn't succeed to run again.
+    #[serde(default)]
+    again: Option<String>,
+    /// The only job that either is about, if it isn't the whole run.
+    #[serde(default)]
+    job: Option<Id>,
 }
 
 pub async fn handle(platform: &Platform, event: Value) -> Result<Value> {
     let event: Event = serde_json::from_value(event)?;
     for record in event.records {
         let message: Message = serde_json::from_str(&record.body)?;
-        if let Some(by) = &message.cancel
-            && platform.cancel(&message.run, by).await?
-        {
-            println!("{} is cancelled by {by}", message.run);
+        let (run, job) = (&message.run, message.job.as_ref());
+        match (&message.cancel, job) {
+            (Some(by), None) if platform.cancel(run, by).await? => {
+                println!("{run} is cancelled by {by}");
+            }
+            (Some(by), Some(job)) if platform.stop_job(run, job, &why(by)).await? => {
+                println!("{run} {job} is cancelled by {by}");
+            }
+            _ => {}
+        }
+        if let Some(by) = &message.again {
+            again(platform, run, job, by).await?;
         }
         // One run's end can let another go. If this stops part way, the waker
         // sees to the rest.
@@ -55,6 +69,72 @@ fn ended(jobs: &BTreeMap<Id, Job>) -> BTreeMap<Id, Ended> {
         .iter()
         .map(|(id, j)| Some((id.clone(), j.status.ended()?)));
     ended.flatten().collect()
+}
+
+/// Has a job that didn't succeed run again, with what it needs and what was
+/// skipped for want of it. Or else all that didn't succeed, in a run that
+/// didn't. What succeeded isn't done again, and its outputs are still used.
+async fn again(platform: &Platform, id: &str, job: Option<&Id>, by: &str) -> Result<()> {
+    let Some((run, jobs)) = platform.run(id).await? else {
+        return Ok(());
+    };
+    // One that is being stopped has to end first, and nobody presses a button
+    // for a job that it could be waiting for.
+    if run.cancelled_by.is_some() && run.status == RunStatus::Active {
+        return Ok(());
+    }
+    let pipeline = platform.load_pipeline(&run.digest).await?;
+    let failed = |id: &Id| {
+        let over = jobs[id]
+            .status
+            .ended()
+            .is_some_and(|e| e != Ended::Succeeded);
+        over && !run.left_out.contains(id)
+    };
+    let chosen: BTreeSet<&Id> = match job {
+        None if run.status == RunStatus::Succeeded => BTreeSet::new(),
+        None => jobs.keys().filter(|id| failed(id)).collect(),
+        Some(job) => match jobs.get_key_value(job).filter(|(id, _)| failed(id)) {
+            Some((job, _)) => around(&pipeline, job, failed),
+            None => BTreeSet::new(),
+        },
+    };
+    if chosen.is_empty() {
+        return Ok(());
+    }
+    let chosen: Vec<(&Id, &Job)> = chosen.into_iter().map(|id| (id, &jobs[id])).collect();
+    if platform.run_again(&run, &chosen).await? {
+        println!("{id}: {} jobs run again for {by}", chosen.len());
+    }
+    Ok(())
+}
+
+/// A job, all that has to go right before it, and all that waited for it.
+fn around<'a>(
+    pipeline: &'a Pipeline,
+    job: &'a Id,
+    failed: impl Fn(&Id) -> bool,
+) -> BTreeSet<&'a Id> {
+    let mut chosen = BTreeSet::from([job]);
+    let mut more = vec![job];
+    while let Some(next) = more.pop() {
+        for before in pipeline.jobs[next].dependencies() {
+            let blocks = failed(before) && !pipeline.jobs[before].allow_failure;
+            if blocks && chosen.insert(before) {
+                more.push(before);
+            }
+        }
+    }
+    loop {
+        let after = pipeline.jobs.iter().filter(|(id, after)| {
+            failed(id) && !chosen.contains(id) && after.dependencies().any(|d| chosen.contains(d))
+        });
+        let after: Vec<&Id> = after.map(|(id, _)| id).collect();
+        if after.is_empty() {
+            return chosen;
+        }
+        chosen.extend(after);
+    }
 }
 
 /// Whether a run has all the room on the platform that it could use now.
@@ -90,11 +170,9 @@ async fn advance(platform: &Platform, id: &str) -> Result<Vec<String>> {
     if room != Room::Full {
         next.extend(platform.queue().await?.first().map(|first| run_at(first)));
     }
-    // The commit it works that out for is waiting. It may not be over, and
-    // then this does nothing.
-    if let Some(origin) = &run.origin
-        && origin.event == Happened::Evaluate
-    {
+    // GitHub shows how it's going. This is each minute while it's active, in
+    // case it couldn't be told the last time.
+    if let Some(origin) = &run.origin {
         platform.tell_github(origin.repository, Some(id)).await?;
     }
     Ok(next)
@@ -184,12 +262,12 @@ async fn step(
     }
 
     // Including any that an earlier attempt marked, and then didn't start.
-    for (name, _) in jobs
+    for (name, job) in jobs
         .iter()
         .filter(|(_, j)| j.status == JobStatus::Dispatched)
     {
         let seconds = pipeline.jobs[name].timeout_seconds;
-        execute(platform, id, name, seconds).await?;
+        execute(platform, id, name, job, seconds).await?;
     }
 
     let ended = ended(&jobs);
@@ -262,14 +340,19 @@ pub fn why(by: &str) -> String {
 
 /// Starts a job's state machine, unless it has been already. Its name comes
 /// from the job, and Step Functions won't use one twice.
-async fn execute(platform: &Platform, run: &str, job: &Id, seconds: u64) -> Result<()> {
+async fn execute(platform: &Platform, run: &str, id: &Id, job: &Job, seconds: u64) -> Result<()> {
+    let name = match job.again {
+        0 => hash(&[run, id.as_str()]),
+        n => hash(&[run, id.as_str(), &n.to_string()]),
+    };
     // The job's own limit comes first, unless its machine is in trouble.
     let timeout = seconds + SPARE_SECONDS;
-    let input = json!({ "run": run, "job": job, "timeout": timeout, "tries": Tries::FIRST });
+    let input =
+        json!({ "run": run, "job": id, "timeout": timeout, "tries": Tries::after(job.before) });
     let start = platform.sfn.start_execution();
     let started = start
         .state_machine_arn(&platform.settings.state_machine)
-        .name(hash(&[run, job.as_str()]))
+        .name(name)
         .input(input.to_string())
         .send()
         .await;

@@ -48,7 +48,7 @@ if ! cmp ../../1.json ../../2.json; then
 fi
 mv ../../1.json ../../evaluation.json"#;
 
-const JOB: &str = "evaluate";
+pub(crate) const JOB: &str = "evaluate";
 const OUTPUT: &str = "evaluation";
 
 pub(crate) enum Answer {
