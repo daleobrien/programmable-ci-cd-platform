@@ -111,7 +111,7 @@ pub fn web(place: &Place, options: &WebOptions) -> Result<()> {
             SignIn { people, ..before }
         }
         _ => {
-            say_where(options, &kept, &back)?;
+            say_where(options, &kept, &client_id, &back)?;
             let mut asked = SignIn {
                 client_secret: String::new(),
                 client_id,
@@ -143,15 +143,17 @@ pub fn web(place: &Place, options: &WebOptions) -> Result<()> {
 }
 
 /// Says how to get a client secret, which only the App's owner can.
-fn say_where(options: &WebOptions, kept: &Kept, back: &str) -> Result<()> {
+fn say_where(options: &WebOptions, kept: &Kept, client_id: &str, back: &str) -> Result<()> {
     let owner = kept.installed.as_ref().and_then(|i| i.repositories.first());
     let owner = owner.and_then(|r| r.full_name.split_once('/'));
     let (owner, _) = owner.ok_or("the App isn't installed yet; run pipe-aws github first")?;
     let settings = settings_of(&options.github_api, owner)?;
     let web = &options.github_web;
     eprintln!("open {web}/{settings}/apps/{}, then:", kept.slug);
+    eprintln!("(its client ID is {client_id}; another App's secret won't do)");
     eprintln!("1. set the callback URL (or redirect URI) to {back}, and save");
-    eprintln!("2. press \"Generate a new client secret\", and copy it");
+    eprintln!("2. generate a new client secret, and copy it before leaving the page:");
+    eprintln!("   GitHub shows all of it only once");
     eprintln!("3. paste it here, and press Enter:");
     Ok(())
 }

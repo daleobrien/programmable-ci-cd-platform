@@ -214,7 +214,7 @@ Each job has a check on the commit, such as `ci / build`, that changes as the jo
 
 ### The pages
 
-The platform's address, opened in a browser, shows what GitHub can't: every run, the queue, what is in use, how a run's jobs depend on each other, and logs as they are printed. **This has been tested only against Moto and a stand-in for GitHub.**
+The platform's address, opened in a browser, shows what GitHub can't: every run, the queue, what is in use, how a run's jobs depend on each other, and logs as they are printed. Signing in works on the real GitHub. **What a run looks like while it goes has been tested only against Moto.**
 
 This says who may look, by their names on GitHub:
 
@@ -222,7 +222,7 @@ This says who may look, by their names on GitHub:
 cargo run -p infrastructure -- web --account <account> --person <name>
 ```
 
-The first time, it asks for two things that GitHub lets only the App's owner do. It prints the address of the page to do them on: set the App's callback URL, and generate a client secret. Paste the secret when it asks. It goes straight to AWS Secrets Manager, but stays on your screen until you clear the terminal. Keeping it costs about $0.40 a month.
+The first time, it asks for two things that GitHub lets only the App's owner do. It prints the address of the page to do them on: set the App's callback URL, which GitHub may call a redirect URI, and generate a client secret. Copy the secret before leaving the page, as GitHub shows all of it only once, and paste it when asked. The command checks it with GitHub before keeping it. It goes straight to AWS Secrets Manager, but stays on your screen until you clear the terminal. Keeping it costs about $0.40 a month.
 
 - **People are kept by GitHub's number for them**, as a name can be given up and taken by someone else.
 - **To add or remove someone, run it again** and name everyone who may look. It takes effect within a minute, also for someone who is signed in.

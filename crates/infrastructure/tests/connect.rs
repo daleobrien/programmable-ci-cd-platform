@@ -381,6 +381,7 @@ fn only_those_named_can_look_at_the_pages() {
         "{said}"
     );
     assert!(said.contains("settings/apps/pipe-someone"), "{said}");
+    assert!(said.contains(fake::CLIENT), "{said}");
     assert!(said.contains("https://the-api/signed-in"), "{said}");
     let web = || -> Value {
         serde_json::from_str(&fs::read_to_string(world.folder.join("web")).unwrap()).unwrap()
