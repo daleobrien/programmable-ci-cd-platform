@@ -1389,7 +1389,7 @@ The control plane's own code against Moto, with a small server that acts like Gi
 
 ### Phase 8 — Caching and reproducibility
 
-**Status:** steps 1 to 3 below were built on 26 December 2026. Step 4, the trial on AWS, was done the same day, and an unchanged job just missed what step 5 asks for. Whether caches on AWS stay is not decided. The result cache waits until a job qualifies for it.
+**Status:** steps 1 to 3 below were built on 26 December 2026. Steps 4 and 5 were done the same day: after one fix, caches on AWS passed the trial, and they stay. The result cache waits until a job qualifies for it.
 
 Three things came out differently from the plan:
 
@@ -1479,7 +1479,9 @@ Without caches there is nothing to save either, so the time to compare with is a
 - **An unchanged job saved about 56 seconds, not the minute asked for.**
 - **A changed `ecad-core` did not cost more. It saved about 32 seconds.**
 
-The cache was 1.1 GB packed, where the trial on a Mac had 288 MB. Why was not worked out. Moving it took 46 seconds, not the 10 allowed for. An unchanged job also saved again what it had just been given. Leaving that out should save those 15 seconds, for about 71 in all. That is not measured.
+The cache was 1.1 GB packed, where the trial on a Mac had 288 MB. Why was not worked out. Moving it took 46 seconds, not the 10 allowed for. An unchanged job also saved again what it had just been given. So that was left out, and an unchanged job was run twice more. It took 132 and 131 seconds, which saves about 71.
+
+**Decision: caches on AWS stay.** Both of step 5's tests are passed. Bringing the cache still takes 31 seconds. On the Mac, nearly half of the unpacked build was what Cargo keeps to compile a changed crate faster (`incremental`), so leaving that out is one way to shrink it, at some cost when code does change.
 
 **Tests**
 
