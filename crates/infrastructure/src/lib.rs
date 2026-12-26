@@ -28,6 +28,9 @@ pub use storage::{budget, storage};
 pub const NAME: &str = "pipe";
 /// The secret that has the key of our GitHub App, in the storage stack.
 pub const GITHUB_KEY: &str = "PipeGitHubKey";
+/// The secret that GitHub signs its webhook with. It's apart from the key, so
+/// that what the internet can call can't read that.
+pub const GITHUB_HOOK: &str = "PipeGitHubHook";
 pub const BUDGET_REGION: &str = "us-east-1";
 
 const DAYS_LOGS_ARE_KEPT: u32 = 30;

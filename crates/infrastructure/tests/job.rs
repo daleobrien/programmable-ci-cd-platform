@@ -9,7 +9,9 @@ use std::process::Command;
 use aws_config::{BehaviorVersion, Region};
 use aws_sdk_dynamodb::config::Credentials;
 use control_plane::{Limits, Platform, Settings};
-use infrastructure::{FROM_MACHINES, GITHUB_KEY, control, deployer, machines, storage};
+use infrastructure::{
+    FROM_MACHINES, GITHUB_HOOK, GITHUB_KEY, control, deployer, machines, storage,
+};
 use pipeline_api::*;
 use serde_json::{Value, json};
 
@@ -196,13 +198,15 @@ async fn a_job_goes_through_what_the_templates_make() {
         job_hours: 30,
     };
     create("pipe-deployer", &deployer("repo:a@1/b@2", "{}", true), &[]);
-    // Moto can't make a secret from a template, so this is given to it.
-    let secret = aws(&["secretsmanager", "create-secret", "--name", GITHUB_KEY]);
+    // Moto can't make a secret from a template, so these are given to it.
     let mut storage = storage();
     let resources = storage["Resources"].as_object_mut().unwrap();
-    let made = resources.remove(GITHUB_KEY).unwrap();
-    assert_eq!(made["Type"], "AWS::SecretsManager::Secret");
-    storage["Outputs"][GITHUB_KEY]["Value"] = secret["ARN"].clone();
+    let kept = [GITHUB_KEY, GITHUB_HOOK].map(|name| (name, resources.remove(name).unwrap()));
+    for (name, made) in kept {
+        assert_eq!(made["Type"], "AWS::SecretsManager::Secret");
+        let secret = aws(&["secretsmanager", "create-secret", "--name", name]);
+        storage["Outputs"][name]["Value"] = secret["ARN"].clone();
+    }
     create("pipe-storage", &storage, &[]);
     let bucket = stack_outputs("pipe-storage")["Bucket"].clone();
     // Moto wants there to be a program, and never runs it.
@@ -276,7 +280,7 @@ async fn a_job_goes_through_what_the_templates_make() {
         (name, Platform::new(&config, settings))
     });
     let functions = Functions(functions.collect());
-    assert_eq!(functions.0.len(), 7);
+    assert_eq!(functions.0.len(), 8);
     // Without an App, looking does nothing.
     let every = || json!({ "look": "everywhere" });
     functions.call("github", every()).await.unwrap();
@@ -285,6 +289,13 @@ async fn a_job_goes_through_what_the_templates_make() {
     aws(&[&put[..], &["--secret-id", GITHUB_KEY]].concat());
     let why = functions.call("github", every()).await.unwrap_err();
     assert_eq!(why.to_string(), "the App's secret can't be read");
+    // Nor is anyone believed without the other.
+    let signature = format!("sha256={}", "0".repeat(64));
+    let headers = json!({
+        "x-hub-signature-256": signature, "x-github-event": "push", "x-github-delivery": "1",
+    });
+    let called = functions.call("hook", json!({ "headers": headers, "body": "{}" }));
+    assert_eq!(called.await.unwrap()["statusCode"], 503);
 
     let evaluation = Pipelines::new().add("test", |p| {
         p.on_request();

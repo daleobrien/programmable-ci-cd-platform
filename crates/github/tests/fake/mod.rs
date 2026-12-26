@@ -42,6 +42,8 @@ pub struct State {
     pub checks: Vec<Value>,
     /// What was sent to the webhook, oldest first, with all that was in it.
     pub deliveries: Vec<Value>,
+    /// Where the webhook goes, as it was last set.
+    pub hook: Value,
     /// Those who work on the repositories: name, number and what they may do.
     pub people: Vec<(String, u64, String)>,
     /// Every request, such as `GET /app/installations`.
@@ -262,6 +264,10 @@ fn answer(state: &mut State, mut request: Request, url: &str, key: &str, public:
                 }
                 None => (404, json!({ "message": "Not Found" })),
             }
+        }
+        ["app", "hook", "config"] if !is_get => {
+            state.hook = body;
+            (200, json!({}))
         }
         ["app", "hook", "deliveries"] => {
             // Newest first, and by cursor instead of page.

@@ -704,3 +704,134 @@ async fn github_says_why_nothing_started() {
     all.look().await;
     assert_eq!(all.shows(&refused).len(), 2, "{:?}", all.shows(&refused));
 }
+
+fn pushed(name: &str) -> Value {
+    json!({ "ref": name, "repository": { "id": THING } })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_webhook_takes_the_wait_away() {
+    let all = connected(LIMITS).await;
+    let people = ("someone".to_string(), 11, "write".to_string());
+    all.github.state().people.push(people);
+    let head = all.commit("1", &[three()]);
+    all.push("main", &head);
+    let status = all.call("push", "a", &pushed("refs/heads/main")).await;
+    assert_eq!(status, 202);
+    // Nobody has looked by the clock.
+    all.settle().await;
+    assert_eq!(all.told().await, set(["ci push main 111"]));
+
+    let head = all.commit("2", &[ci()]);
+    all.commit("a", &[ci()]);
+    all.pull(ready(5, &head, &"a".repeat(40)));
+    let opened = json!({ "action": "opened", "repository": { "id": THING } });
+    assert_eq!(all.call("pull_request", "b", &opened).await, 202);
+    all.settle().await;
+    assert_eq!(all.runs().await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_press_counts_once_whichever_way_it_comes() {
+    let (all, head, run) = with_three().await;
+    for job in ["build", "lint", "other"] {
+        all.end(&run, job, "failed").await;
+    }
+    all.settle().await;
+    // GitHub has it on record, and sends it twice.
+    all.press(&head, "ci / build", SOMEONE);
+    let sent = all.github.state().deliveries[0].clone();
+    let (id, payload) = (sent["guid"].as_str().unwrap(), &sent["request"]["payload"]);
+    for _ in 0..2 {
+        assert_eq!(all.call("check_run", id, payload).await, 202);
+    }
+    all.settle().await;
+    assert_eq!(all.run(&run).await["jobs"]["build"]["status"], "dispatched");
+    all.end(&run, "build", "failed").await;
+    all.settle().await;
+    all.look().await;
+    assert_eq!(all.run(&run).await["jobs"]["build"]["status"], "failed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn only_what_github_signed_is_believed() {
+    let all = connected(LIMITS).await;
+    all.push("main", &all.commit("1", &[ci()]));
+    let body = pushed("refs/heads/main").to_string();
+    let good = connected::signed(connected::SIGNED_WITH, "push", "a", &body);
+    let with = |change: fn(&mut Value)| {
+        let mut event = good.clone();
+        change(&mut event);
+        event
+    };
+    for wrong in [
+        connected::signed("something else", "push", "a", &body),
+        connected::signed("", "push", "a", &body),
+        with(|e| e["body"] = pushed("refs/heads/other").to_string().into()),
+        with(|e| e["headers"]["x-hub-signature-256"] = "sha256=00".into()),
+        with(|e| e["headers"] = json!({})),
+        json!({}),
+    ] {
+        assert_eq!(all.call_with(wrong).await, 401);
+    }
+    // Signed, but nothing that could be new.
+    for (event, payload) in [
+        ("ping", json!({ "zen": "x" })),
+        ("push", pushed("refs/tags/v1")),
+        (
+            "check_run",
+            json!({ "action": "created", "repository": { "id": THING } }),
+        ),
+        (
+            "check_suite",
+            json!({ "action": "requested", "repository": { "id": THING } }),
+        ),
+        (
+            "pull_request",
+            json!({ "action": "labeled", "repository": { "id": THING } }),
+        ),
+        ("push", json!({ "ref": "refs/heads/main" })),
+    ] {
+        assert_eq!(all.call(event, "a", &payload).await, 200, "{event}");
+    }
+    let not_json = connected::signed(connected::SIGNED_WITH, "push", "a", "{");
+    assert_eq!(all.call_with(not_json).await, 400);
+    all.settle().await;
+    assert_eq!(all.started().await, []);
+
+    // One that isn't ours is passed on, and then left.
+    let other = json!({ "ref": "refs/heads/main", "repository": { "id": 99 } });
+    assert_eq!(all.call("push", "a", &other).await, 202);
+    all.settle().await;
+    assert_eq!(all.started().await, []);
+
+    // API Gateway writes some bodies in Base64.
+    use base64::Engine;
+    let mut event = good.clone();
+    event["body"] = base64::engine::general_purpose::STANDARD
+        .encode(&body)
+        .into();
+    event["isBase64Encoded"] = true.into();
+    assert_eq!(all.call_with(event).await, 202);
+    all.settle().await;
+    assert_eq!(all.runs().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn without_a_secret_nobody_can_sign() {
+    let all = just_connected(LIMITS).await;
+    let secrets = aws_sdk_secretsmanager::Client::new(&all.aws.config);
+    let name = format!("{}-none", all.aws.settings.bucket);
+    let secret = secrets.create_secret().name(name).send().await.unwrap();
+    let mut settings = all.aws.settings.clone();
+    settings.hook_secret = secret.arn.unwrap();
+    let hook = control_plane::Platform::new(&all.aws.config, settings);
+    let body = pushed("refs/heads/main").to_string();
+    let event = connected::signed("", "push", "a", &body);
+    let answer = hook.handle("hook", event).await.unwrap();
+    assert_eq!(answer["statusCode"], 503);
+}

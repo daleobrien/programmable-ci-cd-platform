@@ -111,6 +111,7 @@ pub async fn aws(limits: Limits) -> Aws {
     let settings = Settings {
         job_logs: name.clone(),
         github: None,
+        hook_secret: String::new(),
         machines: Some(Machines {
             launch_template: template
                 .launch_template

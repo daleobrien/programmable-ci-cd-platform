@@ -13,6 +13,8 @@
 //!   the pipelines that are for it. It fetches the source, and has a machine
 //!   work out which pipelines that has. It shows there how the jobs go, and
 //!   has them stopped or run again. Only this one can read the App's key.
+//! - **hook** is what GitHub calls when something is new. It has **github**
+//!   look at once, rather than a few minutes later.
 //! - **waker** runs each minute. It sends the message again for every active
 //!   run, so that a lost one delays a run rather than stopping it, and
 //!   terminates machines whose jobs are over.
@@ -25,6 +27,7 @@ mod check;
 mod evaluate;
 mod files;
 mod github;
+mod hook;
 mod launcher;
 mod look;
 mod machines;
@@ -85,6 +88,9 @@ pub struct Settings {
     pub machines: Option<Machines>,
     /// Only the function that talks to GitHub has this.
     pub github: Option<GitHub>,
+    /// The secret that GitHub signs its webhook with. Only the function that
+    /// takes that has this.
+    pub hook_secret: String,
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +166,7 @@ impl Settings {
             queue: text("PIPE_QUEUE")?,
             state_machine: text("PIPE_STATE_MACHINE").unwrap_or_default(),
             looks: text("PIPE_LOOKS").unwrap_or_default(),
+            hook_secret: text("PIPE_HOOK_SECRET").unwrap_or_default(),
             limits: Limits {
                 jobs: number("PIPE_MAX_JOBS")?,
                 jobs_per_run: number("PIPE_MAX_JOBS_PER_RUN")?,
@@ -179,6 +186,7 @@ pub struct Platform {
     secrets: aws_sdk_secretsmanager::Client,
     sfn: aws_sdk_sfn::Client,
     sqs: aws_sdk_sqs::Client,
+    hook: hook::Remembered,
 }
 
 impl Platform {
@@ -199,6 +207,7 @@ impl Platform {
             secrets: aws_sdk_secretsmanager::Client::new(config),
             sfn: aws_sdk_sfn::Client::new(config),
             sqs: aws_sdk_sqs::Client::new(config),
+            hook: hook::Remembered::default(),
         }
     }
 
@@ -210,6 +219,7 @@ impl Platform {
             "launcher" => launcher::handle(self, event).await,
             "worker" => worker::handle(self, event).await,
             "github" => github::handle(self, event).await,
+            "hook" => hook::handle(self, event).await,
             "recorder" => recorder::handle(self, event).await,
             "waker" => self.wake().await,
             _ => Err(format!("no function '{function}'").into()),

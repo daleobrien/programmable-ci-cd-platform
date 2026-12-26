@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use clap::Args;
 use control_plane::Repository;
 use github::{App, Installed, Kept};
-use infrastructure::GITHUB_KEY;
+use infrastructure::{GITHUB_HOOK, GITHUB_KEY};
 use links::Refused;
 use serde_json::json;
 use tiny_http::{Header, Response, Server};
@@ -140,6 +140,9 @@ pub fn connect(place: &Place, options: &Options) -> Result<()> {
     let region = &place.region;
     let secret = stack_output(region, "storage", GITHUB_KEY)
         .map_err(|why| format!("{why}; run ./install.sh first"))?;
+    let hook = stack_output(region, "storage", GITHUB_HOOK)
+        .map_err(|why| format!("{why}; run ./install.sh first"))?;
+    let url = stack_output(region, "control", "Url")?;
     let kept = match options.new {
         true => None,
         false => read(region, &secret)?,
@@ -147,7 +150,6 @@ pub fn connect(place: &Place, options: &Options) -> Result<()> {
     let mut kept = match kept {
         Some(kept) => kept,
         None => {
-            let url = stack_output(region, "control", "Url")?;
             let kept = make(options, owner, &url, |kept| keep(region, &secret, kept))?;
             eprintln!("made {}, and kept its key in AWS", kept.slug);
             kept
@@ -161,8 +163,18 @@ pub fn connect(place: &Place, options: &Options) -> Result<()> {
         .map(|r| r.full_name.as_str())
         .collect();
     println!("{} can see only {}", kept.slug, names.join(", "));
+    // A new secret each time, as nothing has to remember the old one. What
+    // GitHub sends meanwhile may be refused, and is found by looking.
+    let signed_with = unguessable()?;
+    put(region, &hook, &signed_with)?;
+    app.set_hook(&hook_address(&url), &signed_with)
+        .map_err(|why| format!("GitHub didn't take the webhook: {}", String::from(why)))?;
     kept.installed = Some(installed);
     keep(region, &secret, &kept)
+}
+
+fn hook_address(platform: &str) -> String {
+    format!("{platform}/github")
 }
 
 /// Who has all of these. An App of one account can't be installed on another.
@@ -198,11 +210,19 @@ fn read(region: &str, secret: &str) -> Result<Option<Kept>> {
 }
 
 fn keep(region: &str, secret: &str, kept: &Kept) -> Result<()> {
-    let text = serde_json::to_string(kept).map_err(|e| e.to_string())?;
+    put(
+        region,
+        secret,
+        &serde_json::to_string(kept).map_err(|e| e.to_string())?,
+    )
+}
+
+/// Gives a secret to AWS as input, as any program can see another's arguments.
+fn put(region: &str, secret: &str, text: &str) -> Result<()> {
     let put = ["secretsmanager", "put-secret-value", "--secret-id", secret];
     let from = ["--secret-string", "file:///dev/stdin"];
     let printed = ["--query", "VersionId"];
-    aws_given(region, &[&put[..], &from, &printed].concat(), &text).map(drop)
+    aws_given(region, &[&put[..], &from, &printed].concat(), text).map(drop)
 }
 
 /// Serves the page until GitHub sends the browser back to it. The App's key is
@@ -229,8 +249,8 @@ fn make(
         "description": "Runs this account's pipelines on its own AWS account",
         "public": false,
         "redirect_url": format!("http://{here}/created"),
-        // Nothing answers there yet. It can't be turned on later.
-        "hook_attributes": { "url": format!("{platform}/github"), "active": true },
+        // It can't be turned on later. It gets a secret of ours after this.
+        "hook_attributes": { "url": hook_address(platform), "active": true },
         "default_permissions": github::PERMISSIONS.iter().copied()
             .collect::<std::collections::BTreeMap<_, _>>(),
         "default_events": ["check_run", "check_suite", "pull_request", "push"],

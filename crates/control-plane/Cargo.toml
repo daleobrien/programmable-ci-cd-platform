@@ -16,6 +16,7 @@ aws-sdk-secretsmanager = "1"
 aws-sdk-sfn = "1"
 aws-sdk-sqs = "1"
 aws-smithy-types = "1"
+base64 = "0.22"
 flate2 = "1"
 getrandom = "0.3"
 github = { path = "../github" }
@@ -30,6 +31,5 @@ tar = "0.4"
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 
 [dev-dependencies]
-base64 = "0.22"
 ring = "0.17"
 tiny_http = "0.12"

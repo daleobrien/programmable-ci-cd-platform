@@ -158,6 +158,27 @@ fn what_reads_github_cannot_change_a_run() {
 }
 
 #[test]
+fn what_anyone_can_call_can_only_pass_a_message_on() {
+    let control = control(&LIMITS);
+    let role = &control["Resources"]["HookRole"]["Properties"]["Policies"][0];
+    let may: BTreeSet<&str> = statements(role).iter().flat_map(actions).collect();
+    let expect = [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents",
+        "secretsmanager:GetSecretValue",
+        "sqs:SendMessage",
+    ];
+    assert_eq!(may, expect.into());
+    // And never read the key.
+    let role = role.to_string();
+    assert!(role.contains("github-hook") && !role.contains("github-key"));
+    let stage = &control["Resources"]["HttpStage"];
+    assert_eq!(stage["DependsOn"], "HookRoute");
+    let limit = &stage["Properties"]["RouteSettings"]["POST /github"];
+    assert_eq!(limit["ThrottlingRateLimit"], 10);
+}
+
+#[test]
 fn nothing_can_reach_a_machine_or_borrow_its_credentials() {
     let template = machines();
     for (name, group) in of_type(&template, "AWS::EC2::SecurityGroup") {
@@ -173,13 +194,14 @@ fn nothing_can_reach_a_machine_or_borrow_its_credentials() {
 }
 
 #[test]
-fn only_machines_call_the_api_unsigned() {
+fn only_machines_and_github_call_the_api_unsigned() {
     for (name, route) in of_type(&control(&LIMITS), "AWS::ApiGatewayV2::Route") {
         let route = &route["Properties"];
         let key = route["RouteKey"].as_str().unwrap();
-        let (kind, function) = match key.contains(" /worker/") {
-            true => ("NONE", "HttpToWorker"),
-            false => ("AWS_IAM", "HttpToApi"),
+        let (kind, function) = match key {
+            "POST /github" => ("NONE", "HttpToHook"),
+            key if key.contains(" /worker/") => ("NONE", "HttpToWorker"),
+            _ => ("AWS_IAM", "HttpToApi"),
         };
         assert_eq!(route["AuthorizationType"], kind, "{name}");
         let target = route["Target"]["Fn::Sub"].as_str().unwrap();

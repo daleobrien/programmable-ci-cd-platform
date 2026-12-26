@@ -6,7 +6,7 @@ use control_plane::KEPT_DAYS;
 
 use crate::{
     DAYS_CACHES_ARE_KEPT, DAYS_CHECKPOINTS_ARE_KEPT, DAYS_PIPELINES_ARE_KEPT,
-    DAYS_SOURCES_ARE_KEPT, GITHUB_KEY, NAME, export,
+    DAYS_SOURCES_ARE_KEPT, GITHUB_HOOK, GITHUB_KEY, NAME, export,
 };
 
 pub fn budget() -> Value {
@@ -133,6 +133,12 @@ pub fn storage() -> Value {
                 "UpdateReplacePolicy": "Retain",
                 "Properties": { "Description": "pipe: the key of its GitHub App" },
             },
+            GITHUB_HOOK: {
+                "Type": "AWS::SecretsManager::Secret",
+                "DeletionPolicy": "Delete",
+                "UpdateReplacePolicy": "Retain",
+                "Properties": { "Description": "pipe: what GitHub signs its webhook with" },
+            },
             "BucketPolicy": {
                 "Type": "AWS::S3::BucketPolicy",
                 "Properties": {
@@ -177,6 +183,7 @@ pub fn storage() -> Value {
             "Table": export("table", json!({ "Ref": "Table" })),
             "TableArn": export("table-arn", json!({ "Fn::GetAtt": ["Table", "Arn"] })),
             GITHUB_KEY: export("github-key", json!({ "Ref": GITHUB_KEY })),
+            GITHUB_HOOK: export("github-hook", json!({ "Ref": GITHUB_HOOK })),
             "Bucket": export("bucket", json!({ "Ref": "Bucket" })),
             "BucketArn": export("bucket-arn", json!({ "Fn::GetAtt": ["Bucket", "Arn"] })),
         },

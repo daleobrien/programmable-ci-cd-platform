@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::{GITHUB_KEY, NAME, export};
+use crate::{GITHUB_HOOK, GITHUB_KEY, NAME, export};
 
 const GITHUB: &str = "token.actions.githubusercontent.com";
 
@@ -46,6 +46,12 @@ fn global(service: &str, resource: &str) -> Value {
 
 fn s3(path: &str) -> Value {
     sub(&format!("arn:${{AWS::Partition}}:s3:::{path}"))
+}
+
+/// The two secrets that the platform has.
+fn secrets() -> Value {
+    let named = |name: &str| here("secretsmanager", &format!("secret:{name}-*"));
+    json!([named(GITHUB_KEY), named(GITHUB_HOOK)])
 }
 
 fn allow(actions: &[&str], resources: Value) -> Value {
@@ -313,7 +319,7 @@ fn change_the_stacks() -> Vec<Value> {
                 "secretsmanager:UntagResource",
                 "secretsmanager:UpdateSecret",
             ],
-            here("secretsmanager", &format!("secret:{GITHUB_KEY}-*")),
+            secrets(),
         ),
         // These have names that say nothing of the stack.
         allow(
@@ -410,10 +416,7 @@ fn most_a_role_can_do() -> Vec<Value> {
         ),
         allow(&["s3:GetObject", "s3:PutObject"], s3(&format!("{kept}/*"))),
         allow(&["s3:GetObject"], s3("ec2imagebuilder*")),
-        allow(
-            &["secretsmanager:GetSecretValue"],
-            here("secretsmanager", &format!("secret:{GITHUB_KEY}-*")),
-        ),
+        allow(&["secretsmanager:GetSecretValue"], secrets()),
         allow(
             &[
                 "sqs:DeleteMessage",

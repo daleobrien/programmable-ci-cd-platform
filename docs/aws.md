@@ -14,7 +14,7 @@ What Phases 4 and 5 built, and how to deploy it. It takes runs, works out which 
 | `pipe-budget` | `us-east-1` | An email at 50%, 80% and 100% of a monthly amount, and when the forecast passes it. Melbourne cannot make budgets |
 | `pipe-storage` | Melbourne | The DynamoDB table, S3 bucket and ECR repository |
 | `pipe-machines` | Melbourne | What jobs' machines are made from: a network, a launch template, and an image for each kind of processor |
-| `pipe-control` | Melbourne | The API, six functions, queues, state machine, alarms and roles |
+| `pipe-control` | Melbourne | The API, eight functions, queues, state machine, alarms and roles |
 
 The functions are one Rust program, [`crates/control-plane`](../crates/control-plane), with a role each.
 
@@ -132,7 +132,7 @@ A job can still use the internet, on ports 80 and 443.
 
 A budget only sends emails, and can be hours behind. Use the pause switch to stop spending. It does not stop jobs that have already started; [`pipe cancel`](#stopping-a-run) does. The budget covers the whole account, not just this platform.
 
-With nothing running, expect one or two dollars a month: ten alarms at about $0.10 each, $0.40 for a secret, and storage for two images. That is an estimate from US prices, not a bill. Machines are nearly all of the cost of anything more.
+With nothing running, expect one or two dollars a month: eleven alarms at about $0.10 each, $0.40 for each of two secrets, and storage for two images. That is an estimate from US prices, not a bill. Machines are nearly all of the cost of anything more.
 
 ## Deploying
 
@@ -176,14 +176,15 @@ cargo run -p infrastructure -- github --account <account> --repository <owner/na
 It prints an address to open. GitHub then asks you to approve the App, and where to install it. **GitHub's page starts with every repository chosen**, so change that to the ones you named. The command waits, and says what is wrong, until the App can see those and no others.
 
 - The App can read code and pull requests, and write check results. It can't change code or settings.
-- Its key goes straight to AWS Secrets Manager, and is never shown. The secret costs about $0.40 a month, whether it is used or not.
+- Its key goes straight to AWS Secrets Manager, and is never shown. GitHub signs its webhook with another secret, made each time that this is run. Each costs about $0.40 a month, whether it is used or not.
 - Run it again to change the repositories, or with `--new` to replace an App that has been deleted.
 - Deleting the platform deletes the key, and leaves the App on GitHub for you to delete.
 
 ### Runs started by a push
 
-Every 5 minutes, the platform asks GitHub for the branches and open pull requests of each repository that the App is on. Any that has a new commit starts the pipelines that are [triggered by it](writing-pipelines.md#starting-a-run). **This has been tested only against Moto and a stand-in for GitHub.**
+GitHub calls the platform's webhook, `POST /github`, when something is pushed or a pull request changes. The platform then asks GitHub for that repository's branches and open pull requests. Any that has a new commit starts the pipelines that are [triggered by it](writing-pipelines.md#starting-a-run). **This has been tested only against Moto and a stand-in for GitHub.**
 
+- **A webhook that is lost only delays things.** GitHub doesn't send one again, so every repository is looked at every 5 minutes as well.
 - **What is there when a repository is first seen starts nothing.** Only what comes after does.
 - **Only the newest commit runs**, if there were several since the last look.
 - **A pull request runs as it would be if merged**, as on GitHub Actions. One that conflicts starts nothing until that is mended. It isn't run again when only the branch it is for has moved.
@@ -208,8 +209,12 @@ Each job has a check on the commit, such as `ci / build`, that changes as the jo
 | **Re-run**, GitHub's own | Runs all that didn't succeed on that commit. GitHub shows it only once every check is over |
 
 - **Only someone who can push to the repository can do these.** The platform asks GitHub each time.
-- **They take up to 5 minutes**, as GitHub's record of presses is read then.
+- One that the webhook misses is found within 5 minutes, in GitHub's record of what it sent.
 - A job runs again in the same run, with the same source. What succeeded isn't run again. Once that source has been deleted, it can't be, and only the function's log says so.
+
+### Who can call the webhook
+
+Anyone on the internet can, so it believes only what GitHub has signed. The function behind it can read the secret that GitHub signs with, and add to one queue. It can't read the App's key, the table or any file. API Gateway passes on 10 calls a second at most, apart from the calls that machines make.
 
 ### What a repository may do
 

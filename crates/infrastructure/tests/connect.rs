@@ -25,12 +25,14 @@ echo "$*" >> log
 case "$*" in
     sts*) echo 111122223333;;
     *OutputKey*PipeGitHubKey*) echo the-secret;;
+    *OutputKey*PipeGitHubHook*) echo the-hook;;
     *OutputKey*Url*) echo https://the-api;;
     *OutputKey*Table*) echo the-table;;
     *get-item*) if [ -e settings ]; then cat settings; else echo None; fi;;
     *put-item*) echo "$4" > item;;
     *describe-secret*) if [ -e secret ]; then echo '{"1":["AWSCURRENT"]}'; else echo None; fi;;
     *get-secret-value*) cat secret;;
+    *put-secret-value*the-hook*) cat > hook; echo 1;;
     *put-secret-value*) cat > secret; echo 1;;
 esac
 "#;
@@ -185,6 +187,17 @@ fn an_app_is_approved_and_its_key_kept_out_of_sight() {
     let kept = world.secret();
     assert_eq!(kept["key"], world.github.key);
     assert_eq!(kept["installed"]["repositories"][0]["id"], 1);
+    // GitHub signs with what the platform checks with.
+    let hook = fs::read_to_string(world.folder.join("hook")).unwrap();
+    assert_eq!(hook.len(), 48);
+    let set = world.github.state().hook.clone();
+    assert_eq!(
+        (&set["secret"], &set["insecure_ssl"]),
+        (&hook.clone().into(), &"0".into())
+    );
+    assert_eq!(set["url"], "https://the-api/github");
+    assert_eq!(set["content_type"], "json");
+    assert!(!world.log().contains(&hook) && !rest.contains(&hook));
     // Not among the arguments, which any program can see.
     let log = world.log();
     assert!(

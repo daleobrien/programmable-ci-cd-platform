@@ -12,12 +12,15 @@ use crate::fake::{APP, GitHub, INSTALLATION, archive, branch};
 use crate::stand_in::{Aws, aws};
 
 pub const THING: u64 = 1;
+pub const SIGNED_WITH: &str = "signed with this";
 
 pub struct Connected {
     pub aws: Aws,
     pub github: GitHub,
     /// The function that has the App's key.
     pub function: Platform,
+    /// The one that GitHub calls.
+    pub hook: Platform,
     /// The run and job of each execution, as those never change.
     known: Mutex<HashMap<String, (String, String)>>,
 }
@@ -51,12 +54,40 @@ pub async fn just_connected(limits: Limits) -> Connected {
         wait: Duration::from_millis(5),
     });
     let function = Platform::new(&aws.config, settings);
+    let secret = secrets.create_secret();
+    let secret = secret.name(format!("{}-hook", aws.settings.bucket));
+    let secret = secret.secret_string(SIGNED_WITH).send().await.unwrap();
+    let mut settings = aws.settings.clone();
+    // It has nothing else.
+    settings.machines = None;
+    settings.table = String::new();
+    settings.queue = String::new();
+    settings.hook_secret = secret.arn.unwrap();
+    let hook = Platform::new(&aws.config, settings);
     Connected {
         aws,
         github,
         function,
+        hook,
         known: Mutex::default(),
     }
+}
+
+/// What the API makes of a request that GitHub signed.
+pub fn signed(with: &str, event: &str, id: &str, body: &str) -> Value {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, with.as_bytes());
+    let tag = ring::hmac::sign(&key, body.as_bytes());
+    let hex: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    json!({
+        "routeKey": "POST /github",
+        "headers": {
+            "x-hub-signature-256": format!("sha256={hex}"),
+            "x-github-event": event,
+            "x-github-delivery": id,
+        },
+        "body": body,
+        "isBase64Encoded": false,
+    })
 }
 
 /// What a pipeline crate would write.
@@ -122,6 +153,18 @@ impl Connected {
                 return;
             }
         }
+    }
+
+    /// Has GitHub call the webhook, and gives the status of the answer.
+    pub async fn call(&self, event: &str, id: &str, payload: &Value) -> u64 {
+        let body = payload.to_string();
+        let event = signed(SIGNED_WITH, event, id, &body);
+        self.call_with(event).await
+    }
+
+    pub async fn call_with(&self, event: Value) -> u64 {
+        let answer = self.hook.handle("hook", event).await.unwrap();
+        answer["statusCode"].as_u64().unwrap()
     }
 
     async fn deliver(&self, queue: &str) -> bool {

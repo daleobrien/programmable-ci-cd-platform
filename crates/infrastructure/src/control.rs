@@ -7,6 +7,8 @@ use crate::{DAYS_LOGS_ARE_KEPT, Limits, NAME, arn, import};
 
 const FUNCTION_SECONDS: u32 = 30;
 /// It may have to ask for many machines before it's given one.
+/// Where GitHub sends its webhook.
+const HOOK_ROUTE: &str = "POST /github";
 const LAUNCHER_SECONDS: u32 = 180;
 /// It copies the whole source of a commit.
 const GITHUB_SECONDS: u32 = 300;
@@ -63,7 +65,7 @@ fn role(service: &str, statements: Vec<Value>) -> Value {
 
 /// The functions, each with what it may do. The storage names here are the
 /// ones that `control-plane` uses.
-fn functions() -> [(&'static str, Vec<Value>); 7] {
+fn functions() -> [(&'static str, Vec<Value>); 8] {
     let table = || import("table-arn");
     let pipelines = || below("bucket-arn", "/pipelines/*");
     let send = || allow(&["sqs:SendMessage"], arn("Changes"));
@@ -228,6 +230,15 @@ fn functions() -> [(&'static str, Vec<Value>); 7] {
                 send(),
             ],
         ),
+        // Anyone can call this, so it can do nothing but pass on what GitHub
+        // has signed.
+        (
+            "Hook",
+            vec![
+                allow(&["secretsmanager:GetSecretValue"], import("github-hook")),
+                look_at(),
+            ],
+        ),
     ]
 }
 
@@ -263,8 +274,11 @@ fn function(name: &str, limits: &Limits) -> Value {
             .expect("just made")
             .extend(given);
     }
-    if ["Scheduler", "Github"].contains(&name) {
+    if ["Scheduler", "Github", "Hook"].contains(&name) {
         environment["PIPE_LOOKS"] = json!({ "Ref": "Looks" });
+    }
+    if name == "Hook" {
+        environment["PIPE_HOOK_SECRET"] = import("github-hook");
     }
     if name == "Github" {
         environment["PIPE_GITHUB_KEY"] = import("github-key");
@@ -639,7 +653,7 @@ pub fn control(limits: &Limits) -> Value {
             "Properties": { "Name": NAME, "ProtocolType": "HTTP" },
         }),
     );
-    for function in ["Api", "Worker"] {
+    for function in ["Api", "Worker", "Hook"] {
         add(
             format!("HttpTo{function}"),
             json!({
@@ -653,6 +667,19 @@ pub fn control(limits: &Limits) -> Value {
             }),
         );
     }
+    // GitHub signs what it sends in a way of its own, which the function checks.
+    add(
+        "HookRoute".into(),
+        json!({
+            "Type": "AWS::ApiGatewayV2::Route",
+            "Properties": {
+                "ApiId": { "Ref": "Http" },
+                "RouteKey": HOOK_ROUTE,
+                "AuthorizationType": "NONE",
+                "Target": { "Fn::Sub": "integrations/${HttpToHook}" },
+            },
+        }),
+    );
     // Machines have no AWS credentials to sign with. They show a token, which
     // the worker function checks.
     for (name, route) in [
@@ -703,6 +730,8 @@ pub fn control(limits: &Limits) -> Value {
         "HttpStage".into(),
         json!({
             "Type": "AWS::ApiGatewayV2::Stage",
+            // It can't say anything of a route that isn't there yet.
+            "DependsOn": "HookRoute",
             "Properties": {
                 "ApiId": { "Ref": "Http" },
                 "StageName": "$default",
@@ -712,6 +741,11 @@ pub fn control(limits: &Limits) -> Value {
                     "ThrottlingRateLimit": 50,
                     "ThrottlingBurstLimit": 100,
                 },
+                // Anyone can call this one, and it mustn't take up functions
+                // that machines wait for.
+                "RouteSettings": {
+                    HOOK_ROUTE: { "ThrottlingRateLimit": 10, "ThrottlingBurstLimit": 20 },
+                },
             },
         }),
     );
@@ -719,7 +753,7 @@ pub fn control(limits: &Limits) -> Value {
         let arn = "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Http}";
         json!({ "Fn::Sub": format!("{arn}/{path}") })
     };
-    for function in ["Api", "Worker"] {
+    for function in ["Api", "Worker", "Hook"] {
         let from_http = permission(function, "apigateway.amazonaws.com", calls("*"));
         add(format!("HttpTo{function}Permission"), from_http);
     }
