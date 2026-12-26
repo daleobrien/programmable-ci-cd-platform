@@ -6,6 +6,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -116,6 +117,7 @@ pub(crate) struct Shared {
     state: PathBuf,
     pub use_caches: bool,
     pub bring: Option<Bring>,
+    pub begun: Arc<AtomicBool>,
     pub listener: Listener,
     pub start: Start,
     pub secrets: Arc<BTreeMap<Id, String>>,
@@ -230,6 +232,7 @@ pub fn run(
         state: state.clone(),
         use_caches: settings.use_caches,
         bring: None,
+        begun: Arc::default(),
         listener: Arc::new(listener),
         // A local run counts as someone asking.
         start: Start {
@@ -257,6 +260,9 @@ pub fn run(
     Ok(Schedule::new(shared, settings.host, chosen, left_out).run(stop))
 }
 
+/// The name, in a job's folder, of what its next attempt starts from.
+pub const CHECKPOINT: &str = "checkpoint";
+
 /// One job of a run that something else schedules, such as the AWS platform.
 /// What it takes from sources and other jobs must already be in `state`.
 pub struct Single {
@@ -273,6 +279,8 @@ pub struct Single {
     pub use_caches: bool,
     /// Where to find those that aren't in `state`.
     pub bring: Option<Bring>,
+    /// Set once every file is in place, just before the job's first command.
+    pub begun: Arc<AtomicBool>,
 }
 
 /// How one attempt went.
@@ -311,6 +319,19 @@ impl Single {
         caches.join(self.job.as_str()).join(cache.as_str())
     }
 
+    /// Where the job keeps its checkpoint, if it has one.
+    pub fn checkpoint_path(&self) -> Option<PathBuf> {
+        let checkpoint = self.pipeline.jobs[&self.job].checkpoint.as_ref()?;
+        let workspace = self.job_folder().join("workspace");
+        Some(workspace.join(checkpoint.path.as_str()))
+    }
+
+    /// The job's own folder. What an earlier attempt saved goes in here, as
+    /// [`CHECKPOINT`].
+    pub fn job_folder(&self) -> PathBuf {
+        self.state.join("jobs").join(self.job.as_str())
+    }
+
     /// Runs one attempt. Each line that the job prints goes to `listener`,
     /// without any secret in it.
     pub fn run(self, stop: &Stop, listener: impl Fn(&str) + Send + Sync + 'static) -> Attempt {
@@ -319,6 +340,7 @@ impl Single {
             state: self.state,
             use_caches: self.use_caches,
             bring: self.bring,
+            begun: self.begun,
             listener: Arc::new(move |event| {
                 if let Event::Line { line, .. } = event {
                     listener(line);

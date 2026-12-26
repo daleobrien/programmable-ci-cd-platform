@@ -30,6 +30,12 @@ pub fn output_key(run: &str, job: &Id, name: &Id, output: &Output) -> Result<Str
     Ok(format!("outputs/{days}/{run}/{job}/{name}.tar.gz"))
 }
 
+/// Each attempt has its own, so that a machine taken for lost can't replace
+/// what a later one saved.
+pub fn checkpoint_key(run: &str, job: &Id, attempt: u64) -> String {
+    format!("checkpoints/{run}/{job}/{attempt}.tar.zst")
+}
+
 /// The branch whose caches every other can start with.
 const MAIN: &str = "main";
 

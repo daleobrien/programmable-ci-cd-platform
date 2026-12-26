@@ -28,11 +28,11 @@ mod run;
 pub mod sources;
 mod times;
 
-pub use files::remove;
+pub use files::{copy_changing, remove};
 pub use host::Host;
 pub use process::Stop;
 pub use run::{
-    Attempt, Bring, Event, Finished, Outcome, Report, Settings, Single, output_path, run,
-    state_folder,
+    Attempt, Bring, CHECKPOINT, Event, Finished, Outcome, Report, Settings, Single, output_path,
+    run, state_folder,
 };
 pub use times::age;

@@ -1293,7 +1293,12 @@ Started:
 - **The same test pipelines run locally and on AWS**, with Moto standing in for AWS, and [compared](crates/worker/tests/parity.rs). They cover the rules in section 5.5 for jobs and commands, but not `concurrency` or lost machines, which local runs don't have, or pull requests, which neither has yet. They found two differences, both fixed: AWS retried a job that left out an output, and a local run of a pipeline with no source didn't know its branch or commit.
 - **The tests against Moto run on GitHub**, and a deployment waits for them.
 
-Still to do: queue priorities and checkpoints.
+- **[Checkpoints](docs/aws.md#checkpoints)**, built on 26 December 2026. A job that loses its machine goes on from what it last saved. Tested against Moto, with a notice from AWS, with none, and with files that change while they are saved. Not yet tried on AWS.
+
+Still to do:
+
+- Queue priorities.
+- A `core` routing eval on AWS across a forced interruption, which the exit criteria ask for. *Needs the owner's approval, as it costs money.*
 
 ### Phase 7 — GitHub ephemeral runner integration
 

@@ -15,6 +15,16 @@ pub fn at<T>(path: &Path, result: io::Result<T>) -> Result<T, String> {
 /// Permissions, times and links come out the same. Where the disk can, files
 /// share their contents until one is changed.
 pub fn copy(from: &Path, to: &Path) -> Result<(), String> {
+    copy_with(from, to, false)
+}
+
+/// The same, for a folder that something is still writing to. What goes away
+/// meanwhile is left out.
+pub fn copy_changing(from: &Path, to: &Path) -> Result<(), String> {
+    copy_with(from, to, true)
+}
+
+fn copy_with(from: &Path, to: &Path, changing: bool) -> Result<(), String> {
     let meta = at(from, fs::symlink_metadata(from))?;
     if meta.is_dir() {
         // A link in the way would send the files somewhere else.
@@ -24,7 +34,15 @@ pub fn copy(from: &Path, to: &Path) -> Result<(), String> {
         }
         for entry in at(from, fs::read_dir(from))? {
             let name = at(from, entry)?.file_name();
-            copy(&from.join(&name), &to.join(&name))?;
+            let inside = from.join(&name);
+            let copied = copy_with(&inside, &to.join(&name), changing);
+            let gone = || {
+                let meta = fs::symlink_metadata(&inside);
+                meta.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+            };
+            if copied.is_err() && !(changing && gone()) {
+                return copied;
+            }
         }
         // Last, as a read-only folder can't be added to.
         at(to, fs::set_permissions(to, meta.permissions()))?;

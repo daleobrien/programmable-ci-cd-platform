@@ -5,10 +5,12 @@
 
 mod api;
 mod caches;
+mod checkpoints;
 mod logs;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +23,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::api::Api;
+use crate::checkpoints::Checkpoints;
 use crate::logs::Logs;
 
 pub struct Settings {
@@ -31,6 +34,23 @@ pub struct Settings {
     pub heartbeat: Duration,
     /// Where EC2 tells a machine about itself.
     pub metadata: String,
+}
+
+/// What AWS has said of the machine.
+#[derive(Default)]
+struct Notices {
+    going: AtomicBool,
+    at_risk: AtomicBool,
+}
+
+impl Notices {
+    fn going(&self) -> bool {
+        self.going.load(Ordering::Relaxed)
+    }
+
+    fn count(&self) -> u8 {
+        u8::from(self.going()) + u8::from(self.at_risk.load(Ordering::Relaxed))
+    }
 }
 
 /// How often to see whether AWS is taking the machine back. It gives two
@@ -105,18 +125,19 @@ pub fn work(settings: &Settings) -> Result<(), String> {
         attempt: assignment.attempt,
         use_caches: assignment.use_caches,
         bring: None,
+        begun: Arc::default(),
     };
     let not_kept = assignment.keeps_no_caches;
 
     let api = Api::new(&settings.url, &format!("{run}.{job}.{token}"));
     let stop = Stop::default();
-    let (over, noticed) = (AtomicBool::new(false), AtomicBool::new(false));
+    let (over, notices) = (AtomicBool::new(false), Notices::default());
     thread::scope(|scope| {
         scope.spawn(|| stay_in_touch(&api, settings.heartbeat, &stop, &over));
-        scope.spawn(|| watch_for_notice(&settings.metadata, &stop, &noticed, &over));
+        scope.spawn(|| watch_for_notice(&settings.metadata, &stop, &notices, &over));
         let logs = Logs::start(api.clone());
-        let mut report = attempt(&api, single, not_kept, &stop, &logs);
-        if noticed.load(Ordering::Relaxed) && report.status != "succeeded" {
+        let mut report = attempt(&api, single, not_kept, &stop, &notices, &logs);
+        if notices.going() && report.status != "succeeded" {
             report = lost("AWS took its machine back".into());
             logs.say(&report.reason);
         }
@@ -138,6 +159,7 @@ fn attempt(
     mut single: Single,
     not_kept: Option<String>,
     stop: &Stop,
+    notices: &Notices,
     logs: &Logs,
 ) -> Report {
     // What can go wrong here is mostly the network, so it may go better on
@@ -147,7 +169,15 @@ fn attempt(
         return lost(format!("couldn't bring its inputs: {why}"));
     }
     logs.say(&format!("== inputs took {:.1?}", began.elapsed()));
+    match checkpoints::bring(api, &single) {
+        Ok(Some(said)) => logs.say(&format!("== checkpoint {said}")),
+        Ok(None) => {}
+        // Going on would do again what may have taken hours.
+        Err(why) => return lost(format!("couldn't bring its checkpoint: {why}")),
+    }
+    let mut checkpoints = Checkpoints::of(api, &single, logs);
     let job = &single.pipeline.jobs[&single.job];
+    let can_fail = job.retry.command_failure > 0;
     let outputs = job
         .outputs
         .keys()
@@ -164,12 +194,30 @@ fn attempt(
         brought.clone(),
         logs.listener(),
     ));
-    let result = single.run(stop, logs.listener());
-    // First, so that a cache can't take the room they need.
-    let sent = match result {
-        Attempt::Succeeded => send_outputs(api, &outputs, &state),
-        _ => Ok(()),
+    let over = AtomicBool::new(false);
+    let (result, sent) = thread::scope(|scope| {
+        if let Some(checkpoints) = &mut checkpoints {
+            scope.spawn(|| checkpoints.keep_saving(stop, notices, &over));
+        }
+        let result = single.run(stop, logs.listener());
+        // First, so that a cache can't take the room they need.
+        let sent = match result {
+            Attempt::Succeeded => send_outputs(api, &outputs, &state),
+            _ => Ok(()),
+        };
+        over.store(true, Ordering::Relaxed);
+        (result, sent)
+    });
+    let another = match result {
+        Attempt::Succeeded => sent.is_err(),
+        Attempt::Failed(_) => can_fail || notices.going(),
+        Attempt::Broken(_) => false,
+        Attempt::Cancelled => notices.going(),
     };
+    // All that the job wrote, now that it has stopped.
+    if another && let Some(checkpoints) = &mut checkpoints {
+        checkpoints.save();
+    }
     if let Err(why) = sent {
         return why;
     }
@@ -278,11 +326,14 @@ fn wait(time: Duration, over: &AtomicBool) {
     }
 }
 
-fn watch_for_notice(metadata: &str, stop: &Stop, noticed: &AtomicBool, over: &AtomicBool) {
+fn watch_for_notice(metadata: &str, stop: &Stop, notices: &Notices, over: &AtomicBool) {
     while !over.load(Ordering::Relaxed) {
-        if api::has_notice(metadata) {
-            noticed.store(true, Ordering::Relaxed);
+        if api::has_notice(metadata, api::GOING) {
+            notices.going.store(true, Ordering::Relaxed);
             return stop.ask();
+        }
+        if api::has_notice(metadata, api::AT_RISK) {
+            notices.at_risk.store(true, Ordering::Relaxed);
         }
         wait(NOTICES, over);
     }

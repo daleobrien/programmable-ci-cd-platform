@@ -25,6 +25,7 @@ pub struct Told {
     pub finish: Mutex<Option<Value>>,
     pub stop: AtomicBool,
     pub notice: AtomicBool,
+    pub at_risk: AtomicBool,
 }
 
 pub async fn world(name: &str) -> World {
@@ -62,6 +63,10 @@ pub async fn world(name: &str) -> World {
                 "GET /latest/meta-data/spot/instance-action" => {
                     let notice = telling.notice.load(Ordering::Relaxed);
                     (if notice { 200 } else { 404 }, "{}".into())
+                }
+                "GET /latest/meta-data/events/recommendations/rebalance" => {
+                    let at_risk = telling.at_risk.load(Ordering::Relaxed);
+                    (if at_risk { 200 } else { 404 }, "{}".into())
                 }
                 _ => {
                     let (function, event) = route_to(&route, shown, body);

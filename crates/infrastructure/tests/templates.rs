@@ -210,7 +210,13 @@ fn nothing_is_kept_or_runs_for_ever() {
             let mut rules = rules.unwrap().iter().filter(|r| r["Prefix"] == prefix);
             rules.any(|r| r["Status"] == "Enabled" && r["ExpirationInDays"].is_u64())
         };
-        for prefix in ["pipelines/", "sources/", "caches/", "templates/"] {
+        for prefix in [
+            "pipelines/",
+            "sources/",
+            "caches/",
+            "checkpoints/",
+            "templates/",
+        ] {
             assert!(expires(prefix), "{prefix}");
         }
     }

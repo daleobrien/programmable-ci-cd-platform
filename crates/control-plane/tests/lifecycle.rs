@@ -742,6 +742,11 @@ async fn only_its_machine_can_take_a_job() {
         "{url}"
     );
     let key = "a".repeat(64);
+    // It has no checkpoint.
+    let write = json!({ "write_checkpoint": { "sha256": key } });
+    for wanted in [json!("read_checkpoint"), write] {
+        assert_eq!(aws.worker(link, mine, wanted).await.0, 403);
+    }
     let mine_only = json!({ "read_cache": { "cache": "built", "key": key } });
     assert_eq!(
         aws.worker(link, mine, mine_only).await,

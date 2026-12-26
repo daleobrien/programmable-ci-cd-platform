@@ -25,7 +25,7 @@ Spot prices are Melbourne's on 25 December 2026, from the cheapest zone to the d
 - **48 CPUs should be about 6% slower**, inside the 10% that the plan allows. With 32 at once it would be 28% slower.
 - **The platform doesn't look for the cheapest zone.** It starts with one picked from the run's name.
 - **It uses On-Demand if there is no Spot machine**, at up to eight times the price. A job can't ask for Spot only.
-- **A run that loses its machine starts again**, as checkpoints are ignored for now. That could cost as much again.
+- **A run that loses its machine goes on from what it last saved**, at most 5 minutes before, and builds eCad again first. This has not been tried on AWS.
 
 The pipelines used to allow six tries of 30 hours. At On-Demand prices that is nearly $900.
 

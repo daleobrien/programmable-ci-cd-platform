@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::files;
 use crate::process::{self, Ended, Sink, Stop};
-use crate::run::{Attempt, Event, Outcome, Shared};
+use crate::run::{Attempt, CHECKPOINT, Event, Outcome, Shared};
 use crate::times::{self, Given, Times};
 
 /// Only what a command needs to find its tools and speak the user's language.
@@ -149,7 +150,7 @@ impl<'a> Running<'a> {
 
     /// Leaves only the log and outputs. A failed job's files stay, to look at.
     fn tidy(&self) {
-        for name in ["workspace", "home", "tmp", "checkpoint"] {
+        for name in ["workspace", "home", "tmp", CHECKPOINT] {
             if let Err(why) = files::remove(&self.folder.join(name)) {
                 (self.say)(&format!("couldn't tidy up: {why}"));
             }
@@ -167,6 +168,7 @@ impl<'a> Running<'a> {
                 self.toolchain(&self.workspace().join(file.as_str()))?;
             }
         }
+        self.shared.begun.store(true, Ordering::Release);
         self.actions(attempt)?;
         self.collect()?;
         Ok(())
@@ -176,7 +178,7 @@ impl<'a> Running<'a> {
     fn lay_out(&self) -> Result<(), String> {
         let workspace = self.workspace();
         let checkpoint = self.job.checkpoint.as_ref().map(|c| {
-            let saved = self.folder.join("checkpoint");
+            let saved = self.folder.join(CHECKPOINT);
             (workspace.join(c.path.as_str()), saved)
         });
         if let Some((path, saved)) = &checkpoint

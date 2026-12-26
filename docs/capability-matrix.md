@@ -52,7 +52,7 @@ Providers quote sizes loosely. A "16 GB" machine has less than 16 GiB available,
 | `cancel_grace_seconds` | **Limited.** Fixed at about 10 seconds: SIGINT, SIGTERM after 7.5, then killed after 2.5 more | **Full** |
 | `retry.infrastructure_loss` | **Limited.** No automatic retry; a person re-runs the job | **Full** |
 | `retry.command_failure` above 0 | **No.** A retry needs a clean workspace | **Full** |
-| `checkpoint` | **Limited.** Ignored: a job that is run again starts from nothing | **Full** |
+| `checkpoint` | **Limited.** Ignored: a job that is run again starts from nothing | **Full.** Up to 5 GB, packed |
 | `external_effects` | **Full.** Only affects local runs and caching | **Full** |
 
 ## Files

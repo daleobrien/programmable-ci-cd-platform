@@ -73,13 +73,23 @@ They save an unchanged job of eCad's about 71 seconds of 203. [What a cache is](
 
 The project and branch are what the caller says they are. That will do only while everyone who can submit a run is trusted.
 
+### Checkpoints
+
+A job that asks for a [checkpoint](writing-pipelines.md#files) has that folder saved to S3 as it runs. If its machine is lost, or it fails and is tried again, the next attempt starts with the last one saved. **This has been tested only against Moto.**
+
+- **It is saved** as often as the job asked, if anything has changed. It is also saved as soon as AWS gives notice that it is taking the machine back, or might, and again once the job has stopped.
+- **A machine that goes without notice loses what was written since the last one.** A copy can also be from part way through a write. The job must cope with both.
+- **It belongs to one job of one run.** A new run starts from nothing. Each attempt has its own, so a machine that was taken for lost can't replace what a later one saved.
+- **One that can't be saved doesn't fail the job.** The last one stands, and the log says so. That is so if it is over 5 GB packed, or takes over a minute to send. While it is packed, it needs room on the disk for a copy.
+- **If there is one and it can't be brought, that attempt counts as lost**, rather than doing hours of work again. If it came but is damaged, the job starts from nothing.
+
 ### What a job's code can reach
 
 A job can read everything on its machine, so nothing there is worth much:
 
 - The machine has no AWS credentials, and nothing can connect to it.
 - Its start-up script holds a secret that takes that one job, once. The worker has used it before the job's code starts.
-- The worker's own token reaches only that job's declared files and caches, its log and its result, and stops working when the attempt ends. Files move over links that last an hour.
+- The worker's own token reaches only that job's declared files, caches and checkpoint, its log and its result, and stops working when the attempt ends. Files move over links that last an hour.
 - The token that Step Functions uses stays in the control plane.
 
 A job can still use the internet, on ports 80 and 443.
@@ -89,7 +99,6 @@ A job can still use the internet, on ports 80 and 443.
 | What | For now |
 |---|---|
 | Secrets and containers | Refused when the run is submitted |
-| Checkpoints | Ignored: a job that is tried again starts from nothing |
 | Outputs over 5 GB, or kept over 365 days | The job fails, or is refused |
 | Logs over 50 MB | The rest is dropped, and the log says so |
 
@@ -104,6 +113,7 @@ A job can still use the internet, on ports 80 and 443.
 | Stop starting jobs | `POST /pause`, until `POST /resume` |
 | Logs, sources and stored pipelines | Deleted after 30, 30 and 90 days |
 | Caches | Deleted 14 days after a job last left one there, and never over 2 GB each |
+| Checkpoints | Deleted after 7 days, and never over 5 GB each |
 | Outputs | Deleted after 7, 14, 30, 90 or 365 days: the shortest that is at least what the job asked |
 
 A budget only sends emails, and can be hours behind. Use the pause switch to stop spending. It does not stop jobs that have already started; [`pipe cancel`](#stopping-a-run) does. The budget covers the whole account, not just this platform.

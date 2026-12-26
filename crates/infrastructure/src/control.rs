@@ -177,6 +177,7 @@ fn functions() -> [(&'static str, Vec<Value>); 6] {
                     json!([
                         below("bucket-arn", "/outputs/*"),
                         below("bucket-arn", "/caches/*"),
+                        below("bucket-arn", "/checkpoints/*"),
                     ]),
                 ),
                 allow(

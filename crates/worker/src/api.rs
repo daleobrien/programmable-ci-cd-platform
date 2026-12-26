@@ -40,8 +40,13 @@ impl Api {
     }
 }
 
-/// Whether AWS is about to take this machine back. If there's no telling, no.
-pub fn has_notice(metadata: &str) -> bool {
+/// AWS is about to take this machine back.
+pub const GOING: &str = "spot/instance-action";
+/// It is likelier to than it was.
+pub const AT_RISK: &str = "events/recommendations/rebalance";
+
+/// Whether AWS has given this machine a notice. If there's no telling, no.
+pub fn has_notice(metadata: &str, notice: &str) -> bool {
     let agent = agent(Some(Duration::from_secs(2)));
     let token = agent.put(format!("{metadata}/latest/api/token"));
     let token = token.header("x-aws-ec2-metadata-token-ttl-seconds", "60");
@@ -51,7 +56,7 @@ pub fn has_notice(metadata: &str) -> bool {
     let Ok(token) = token.body_mut().read_to_string() else {
         return false;
     };
-    let notice = agent.get(format!("{metadata}/latest/meta-data/spot/instance-action"));
+    let notice = agent.get(format!("{metadata}/latest/meta-data/{notice}"));
     // It isn't found until there is one.
     check(notice.header("x-aws-ec2-metadata-token", token).call()).is_ok()
 }

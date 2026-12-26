@@ -4,8 +4,7 @@
 //! On AWS means the control plane's and worker's own code, with a stand-in
 //! for AWS itself. See `control-plane/tests/lifecycle.rs`.
 //!
-//! Left out are the differences that `docs/capability-matrix.md` lists, such
-//! as checkpoints.
+//! Left out are the differences that `docs/capability-matrix.md` lists.
 
 #[path = "../../control-plane/tests/stand_in/mod.rs"]
 mod stand_in;
@@ -547,6 +546,9 @@ async fn retries_are_the_same() {
         again("slow", "echo try $N; sleep 20", 1)
             .timeout(seconds(1))
             .cancel_grace(seconds(1));
+        // Except for what it saved.
+        let saves = "ls; mkdir -p at; echo $N >> at/tries; touch left; echo $(cat at/tries)";
+        again("saves", &format!("{saves}; [ $N = 3 ]"), 2).checkpoint("at", seconds(60));
         // Trying again would make no difference to these.
         again("no-output", "echo try $N", 2).file("page", "page");
         again("wrong-output", "echo try $N; mkdir page", 2).file("page", "page");
@@ -555,6 +557,8 @@ async fn retries_are_the_same() {
     assert_eq!(came.jobs["second"].printed, ["try 1", "try 2"]);
     assert_eq!(came.jobs["never"].why, "'a' exited with 3");
     assert_eq!(came.jobs["slow"].printed, ["try 1", "try 2"]);
+    let saved = ["1", "at", "1 2", "at", "1 2 3"];
+    assert_eq!(came.jobs["saves"].printed, saved);
     assert_eq!(came.jobs["no-output"].printed, ["try 1"]);
 }
 

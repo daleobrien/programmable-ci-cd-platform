@@ -20,7 +20,7 @@ use crate::logs::Logs;
 
 /// Past this, building again is likely to be as quick. It is also less than
 /// the notice AWS gives before it takes a machine back.
-const LONGEST: Duration = Duration::from_secs(60);
+pub const LONGEST: Duration = Duration::from_secs(60);
 
 /// Nothing takes old builds out of a cache, so it is started again after a
 /// while.
@@ -34,8 +34,8 @@ const MOST_UNPACKED: u64 = 10_000_000_000;
 /// can find out again at once.
 const ALWAYS_WRITTEN: &str = ".rustc_info.json";
 
-/// What is in a cache, each with what changes when it is written.
-type Files = BTreeMap<PathBuf, (u32, u64, i64, i64)>;
+/// What is in a folder, each with what changes when it is written.
+pub type Files = BTreeMap<PathBuf, (u32, u64, i64, i64)>;
 
 /// How each cache was when it came.
 pub type Brought = Arc<Mutex<BTreeMap<Id, Files>>>;
@@ -122,6 +122,15 @@ pub fn keep(
 }
 
 fn files(folder: &Path) -> std::io::Result<Files> {
+    let mut all = list(folder)?;
+    // The list of inputs is new each time, and is only good with its cache.
+    all.remove(&folder.join("times"));
+    all.retain(|path, _| !path.ends_with(ALWAYS_WRITTEN));
+    Ok(all)
+}
+
+/// Everything in a folder.
+pub fn list(folder: &Path) -> std::io::Result<Files> {
     let mut all = Files::new();
     let mut folders = vec![folder.to_path_buf()];
     while let Some(next) = folders.pop() {
@@ -137,9 +146,6 @@ fn files(folder: &Path) -> std::io::Result<Files> {
             all.insert(path, what);
         }
     }
-    // The list of inputs is new each time, and is only good with its cache.
-    all.remove(&folder.join("times"));
-    all.retain(|path, _| !path.ends_with(ALWAYS_WRITTEN));
     Ok(all)
 }
 
@@ -162,7 +168,7 @@ fn send(api: &Api, file: &Path, id: &Id, key: &str, folder: &Path) -> Result<Str
     Ok(format!("is kept: {} in {took:.1?}", megabytes(size)))
 }
 
-fn megabytes(bytes: u64) -> String {
+pub fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1e6)
 }
 

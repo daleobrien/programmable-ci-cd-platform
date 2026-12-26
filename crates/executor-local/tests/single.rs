@@ -36,6 +36,7 @@ fn single(name: &str, job: &str, define: impl FnOnce(&Pipeline)) -> Single {
         attempt: 2,
         use_caches: true,
         bring: None,
+        begun: Arc::default(),
     }
 }
 

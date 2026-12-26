@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api::is_hash;
-use crate::files::{branches, cache_key, keeps_no_caches, output_key, source_key};
+use crate::files::{branches, cache_key, checkpoint_key, keeps_no_caches, output_key, source_key};
 use crate::{Job, JobStatus, Platform, Result, aws, sha256};
 
 #[derive(Deserialize)]
@@ -59,6 +59,11 @@ enum Link {
     WriteCache {
         cache: Id,
         key: String,
+        sha256: String,
+    },
+    /// The last that an earlier attempt saved.
+    ReadCheckpoint,
+    WriteCheckpoint {
         sha256: String,
     },
 }
@@ -145,7 +150,7 @@ async fn answer(platform: &Platform, request: &Request) -> Result<Answer> {
             Err(e) => Ok(refuse(400, e)),
         },
         "POST /worker/link" => match serde_json::from_str(&request.body) {
-            Ok(wanted) => link(platform, &pass, wanted).await,
+            Ok(wanted) => link(platform, &pass, job.attempt, wanted).await,
             Err(e) => Ok(refuse(400, e)),
         },
         "POST /worker/finish" => match serde_json::from_str(&request.body) {
@@ -264,7 +269,15 @@ async fn write(platform: &Platform, pass: &Pass, mut lines: Vec<Line>) -> Result
 }
 
 /// A link to a file that the job declared, and to no other.
-async fn link(platform: &Platform, pass: &Pass, wanted: Link) -> Result<Answer> {
+///
+/// `attempt` is the one whose token was shown. By now there may be another.
+async fn link(
+    platform: &Platform,
+    pass: &Pass,
+    attempt: Option<u64>,
+    wanted: Link,
+) -> Result<Answer> {
+    let attempt = attempt.ok_or("a running job has no attempt")?;
     let (run, jobs) = platform.run(&pass.run).await?.ok_or("the run has gone")?;
     let pipeline = platform.load_pipeline(&run.digest).await?;
     let job = &pipeline.jobs[&pass.job];
@@ -308,6 +321,20 @@ async fn link(platform: &Platform, pass: &Pass, wanted: Link) -> Result<Answer> 
                 return Ok(refuse(403, why));
             }
             let at = cache_key(&run, &pass.job, image, &cache, &run.branch, &key);
+            platform.link_to_write(at, Some(&sha256)).await?
+        }
+        Link::ReadCheckpoint if job.checkpoint.is_some() => {
+            for earlier in (1..attempt).rev() {
+                let at = checkpoint_key(&run.id, &pass.job, earlier);
+                if platform.is_there(at.clone()).await? {
+                    let link = platform.link_to_read(at).await?;
+                    return Ok((200, json!({ "link": link, "attempt": earlier })));
+                }
+            }
+            json!({ "link": null })
+        }
+        Link::WriteCheckpoint { sha256 } if job.checkpoint.is_some() && is_hash(&sha256) => {
+            let at = checkpoint_key(&run.id, &pass.job, attempt);
             platform.link_to_write(at, Some(&sha256)).await?
         }
         _ => return Ok(refuse(403, "the job doesn't declare that")),

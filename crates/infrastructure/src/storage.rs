@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 
 use control_plane::KEPT_DAYS;
 
-use crate::{DAYS_CACHES_ARE_KEPT, DAYS_PIPELINES_ARE_KEPT, DAYS_SOURCES_ARE_KEPT, NAME, export};
+use crate::{
+    DAYS_CACHES_ARE_KEPT, DAYS_CHECKPOINTS_ARE_KEPT, DAYS_PIPELINES_ARE_KEPT,
+    DAYS_SOURCES_ARE_KEPT, NAME, export,
+};
 
 pub fn budget() -> Value {
     let notice = |kind: &str, percent: u32| {
@@ -62,6 +65,7 @@ pub fn storage() -> Value {
         expire("sources/", DAYS_SOURCES_ARE_KEPT),
         // From when a job last left it there, which most do.
         expire("caches/", DAYS_CACHES_ARE_KEPT),
+        expire("checkpoints/", DAYS_CHECKPOINTS_ARE_KEPT),
         // Only wanted while a stack is being changed.
         expire("templates/", DAYS_SOURCES_ARE_KEPT),
         json!({
