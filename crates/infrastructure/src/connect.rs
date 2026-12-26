@@ -4,7 +4,6 @@
 //! GitHub makes an App from a form that a browser sends it, and hands the
 //! browser back with a code. So this serves one page, to this machine only.
 
-use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 
 use clap::Args;
@@ -130,20 +129,36 @@ fn client_secret(options: &WebOptions, kept: &Kept, url: &str) -> Result<String>
     eprintln!("open {web}/{settings}/apps/{}, then:", kept.slug);
     eprintln!("1. set the callback URL to {url}/signed-in, and save");
     eprintln!("2. press \"Generate a new client secret\", and copy it");
-    let given = match std::io::stdin().is_terminal() {
-        true => rpassword::prompt_password("paste it here (it won't be shown): "),
-        false => std::io::read_to_string(std::io::stdin()),
-    };
-    let given = given.map_err(|e| format!("can't read it: {e}"))?;
+    eprintln!("3. paste it here, and press Enter:");
+    for line in std::io::stdin().lines() {
+        match checked(&line.map_err(|e| format!("can't read it: {e}"))?) {
+            Ok(secret) => return Ok(secret),
+            Err(why) => eprintln!("{why}; try again:"),
+        }
+    }
+    Err("no client secret was given".into())
+}
+
+/// A client secret, or what is wrong with it.
+fn checked(given: &str) -> Result<String> {
     let given = given.trim();
-    // Says nothing of what it was.
-    match given.len() >= 20
-        && given
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        true => Ok(given.into()),
-        false => Err("that isn't a client secret".into()),
+    let count = given.chars().count();
+    let good = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    // Enter pressed before it asked is an empty answer too.
+    if given.is_empty() {
+        Err("nothing was pasted".into())
+    } else if given.contains('*') {
+        Err("GitHub shows a whole client secret only once, and that one is hidden; generate a new one".into())
+    } else if given.starts_with("Iv") {
+        Err("that is the client ID; the client secret is further down the page".into())
+    } else if !given.chars().all(good) {
+        Err("that has more in it than a client secret; copy only the secret".into())
+    } else if count < 40 {
+        Err(format!(
+            "that has {count} characters, and a client secret has 40"
+        ))
+    } else {
+        Ok(given.into())
     }
 }
 
@@ -513,4 +528,25 @@ fn look(app: &App, owner: &str, wanted: &[String]) -> github::Result<Looked> {
         id: there.id,
         repositories: seen,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_client_secret_is_explained() {
+        let good = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(checked(&format!("\n {good}\r\n")).unwrap(), good);
+        for (bad, why) in [
+            ("\n", "nothing was pasted"),
+            ("*****89abcdef", "only once"),
+            ("Iv23liabcdefabcdefab", "client ID"),
+            ("0123456789abcdef 0123456789abcdef", "only the secret"),
+            ("89abcdef", "has 8 characters"),
+        ] {
+            let said = checked(bad).unwrap_err();
+            assert!(said.contains(why), "{said}");
+        }
+    }
 }

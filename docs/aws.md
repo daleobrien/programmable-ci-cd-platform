@@ -222,7 +222,7 @@ This says who may look, by their names on GitHub:
 cargo run -p infrastructure -- web --account <account> --person <name>
 ```
 
-The first time, it asks for two things that GitHub lets only the App's owner do. It prints the address of the page to do them on: set the App's callback URL, and generate a client secret. Paste the secret when it asks. It isn't shown, and goes straight to AWS Secrets Manager, for about $0.40 a month.
+The first time, it asks for two things that GitHub lets only the App's owner do. It prints the address of the page to do them on: set the App's callback URL, and generate a client secret. Paste the secret when it asks. It goes straight to AWS Secrets Manager, but stays on your screen until you clear the terminal. Keeping it costs about $0.40 a month.
 
 - **People are kept by GitHub's number for them**, as a name can be given up and taken by someone else.
 - **To add or remove someone, run it again** and name everyone who may look. It takes effect within a minute, also for someone who is signed in.
