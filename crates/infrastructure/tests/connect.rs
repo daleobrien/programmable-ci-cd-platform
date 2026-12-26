@@ -26,6 +26,9 @@ case "$*" in
     sts*) echo 111122223333;;
     *OutputKey*PipeGitHubKey*) echo the-secret;;
     *OutputKey*Url*) echo https://the-api;;
+    *OutputKey*Table*) echo the-table;;
+    *get-item*) if [ -e settings ]; then cat settings; else echo None; fi;;
+    *put-item*) echo "$4" > item;;
     *describe-secret*) if [ -e secret ]; then echo '{"1":["AWSCURRENT"]}'; else echo None; fi;;
     *get-secret-value*) cat secret;;
     *put-secret-value*) cat > secret; echo 1;;
@@ -42,6 +45,19 @@ impl World {
         let github = GitHub::new();
         github.state().repositories = vec![(1, "someone/thing".into())];
         Self { github, folder }
+    }
+
+    /// Asks for a repository's settings, or changes them.
+    fn repository(&self, arguments: &[&str]) -> (bool, String) {
+        let path = std::env::var("PATH").unwrap();
+        let ran = Command::new(env!("CARGO_BIN_EXE_pipe-aws"))
+            .args(["repository", "--account", "111122223333"])
+            .args(arguments)
+            .env("PATH", format!("{}:{path}", self.folder.display()))
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].concat();
+        (ran.status.success(), String::from_utf8(said).unwrap())
     }
 
     fn start(&self, arguments: &[&str]) -> (Child, BufReader<ChildStderr>) {
@@ -249,4 +265,45 @@ fn what_cannot_be_right_is_refused_before_anything_is_asked() {
         assert!(!worked && said.contains(why), "{said}");
     }
     assert_eq!(world.log(), "");
+}
+
+#[test]
+fn a_repositorys_settings_are_kept_unless_changed() {
+    let world = connected("settings");
+    let (worked, said) = world.repository(&["someone/thing"]);
+    assert!(!worked);
+    assert!(said.contains("there is no App yet"), "{said}");
+    let mut kept = world.secret();
+    kept["installed"] = serde_json::json!({
+        "id": 70, "repositories": [{ "id": 1, "full_name": "someone/thing" }],
+    });
+    fs::write(world.folder.join("secret"), kept.to_string()).unwrap();
+
+    let (worked, said) = world.repository(&["someone/other"]);
+    assert!(!worked && said.contains("isn't installed on someone/other"));
+    // Looking changes nothing.
+    let (worked, said) = world.repository(&["Someone/Thing"]);
+    assert!(worked, "{said}");
+    let expect = "someone/thing: on\nat once: 4 jobs, 16 CPUs\n\
+                  longest timeout: 2 hours\nleft out: nothing\n";
+    assert_eq!(said, expect);
+    assert!(!world.folder.join("item").exists());
+
+    let change = ["someone/thing", "--max-cpus", "96", "--leave-out", "ci.mac"];
+    let (worked, said) = world.repository(&change);
+    assert!(worked, "{said}");
+    let item = fs::read_to_string(world.folder.join("item")).unwrap();
+    let item: Value = serde_json::from_str(&item).unwrap();
+    assert_eq!(
+        (&item["pk"]["S"], &item["sk"]["S"]),
+        (&"REPO#1".into(), &"SETTINGS".into())
+    );
+    let note = item["note"]["S"].as_str().unwrap();
+    fs::write(world.folder.join("settings"), note).unwrap();
+    let (_, said) = world.repository(&["someone/thing", "--off"]);
+    let expect = "someone/thing: off\nat once: 4 jobs, 96 CPUs\n\
+                  longest timeout: 2 hours\nleft out: ci.mac\n";
+    assert_eq!(said, expect);
+    let (worked, said) = world.repository(&["someone/thing", "--leave-out", "mac"]);
+    assert!(!worked && said.contains("isn't a job"), "{said}");
 }

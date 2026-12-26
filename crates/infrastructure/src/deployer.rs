@@ -400,6 +400,7 @@ fn most_a_role_can_do() -> Vec<Value> {
     vec![
         allow(
             &[
+                "dynamodb:DeleteItem",
                 "dynamodb:GetItem",
                 "dynamodb:PutItem",
                 "dynamodb:Query",

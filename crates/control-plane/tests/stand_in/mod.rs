@@ -76,6 +76,9 @@ pub async fn aws(limits: Limits) -> Aws {
     s3.create_bucket().bucket(&name).send().await.unwrap();
     let sqs = aws_sdk_sqs::Client::new(&config);
     let queue = sqs.create_queue().queue_name(&name).send().await.unwrap();
+    let looks = sqs.create_queue().queue_name(format!("{name}.fifo"));
+    let looks = looks.attributes(aws_sdk_sqs::types::QueueAttributeName::FifoQueue, "true");
+    let looks = looks.send().await.unwrap();
     let machine = aws_sdk_sfn::Client::new(&config)
         .create_state_machine()
         .name(&name)
@@ -122,6 +125,7 @@ pub async fn aws(limits: Limits) -> Aws {
         table: name.clone(),
         bucket: name,
         queue: queue.queue_url.unwrap(),
+        looks: looks.queue_url.unwrap(),
         state_machine: machine.state_machine_arn,
         limits,
     };

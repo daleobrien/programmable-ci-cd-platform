@@ -10,6 +10,9 @@
 //! GROUP#<..>  GROUP       runs that mustn't overlap, in order; the first may go
 //! QUEUE       QUEUE       runs with a job that there is no room for
 //! PLATFORM    PLATFORM    jobs and CPUs in use, paused
+//! REPO#<id>   USE         jobs and CPUs in use by runs that GitHub started
+//!
+//! The rest of a repository is in `repositories.rs`.
 //! ```
 //!
 //! A job goes `pending` to `dispatched` to `running` to an end, or straight
@@ -29,6 +32,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use pipeline_ir::{Concurrency, Ended, Id, Pipeline, Scalar};
 use serde::{Deserialize, Serialize};
 
+use crate::repositories::{Repository, repository_key};
 use crate::{Error, Platform, Result, aws, hash, machines};
 
 /// DynamoDB changes at most 100 items at once, and the run and its group are
@@ -37,7 +41,10 @@ pub const MOST_JOBS: usize = 98;
 
 const QUEUE: &str = "QUEUE";
 
-type Item = HashMap<String, AttributeValue>;
+/// Why a job of a run that GitHub started never runs.
+const LEFT_OUT: &str = "left out by the repository's settings";
+
+pub(crate) type Item = HashMap<String, AttributeValue>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +89,28 @@ pub enum Priority {
     Low,
 }
 
+/// What happened on GitHub to start a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Happened {
+    Push,
+    PullRequest,
+    /// Nothing yet: this run works out which pipelines there are.
+    Evaluate,
+}
+
+/// Where a run came from, if GitHub started it. GitHub said all of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// The repository's number, which stays the same when it's renamed.
+    pub repository: u64,
+    /// The commit to show results on. A pull request's run uses another: what
+    /// it would be if merged.
+    pub head: String,
+    pub event: Happened,
+    pub pull_request: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Run {
     pub id: String,
@@ -111,9 +140,29 @@ pub struct Run {
     /// The newer run that is taking its place, or the ARN of who stopped it.
     pub cancelled_by: Option<String>,
     pub ended: Option<String>,
+    pub origin: Option<Origin>,
+    /// Jobs that the repository's settings leave out.
+    pub left_out: Vec<Id>,
 }
 
 impl Run {
+    /// What conditions see as the event.
+    pub(crate) fn event(&self) -> &'static str {
+        match self.origin.as_ref().map(|o| o.event) {
+            Some(Happened::Push) => "push",
+            Some(Happened::PullRequest) => "pull_request",
+            Some(Happened::Evaluate) | None => "manual",
+        }
+    }
+
+    /// The repository whose limits it counts against. Working out pipelines
+    /// doesn't, or a busy repository could never start anything new.
+    pub(crate) fn counts_for(&self) -> Option<u64> {
+        let origin = self.origin.as_ref();
+        let origin = origin.filter(|o| o.event != Happened::Evaluate);
+        origin.map(|o| o.repository)
+    }
+
     /// Its place in the queue: by priority, then the oldest first.
     pub(crate) fn place(&self) -> String {
         format!("{}#{}#{}", self.priority as u8, self.created, self.id)
@@ -146,6 +195,8 @@ pub struct Job {
     pub(crate) worker: Option<String>,
     /// Its worker is to stop it.
     pub(crate) stopping: bool,
+    /// Whose limits it counts against while it's in use.
+    pub(crate) repository: Option<u64>,
     /// Why it failed or was skipped.
     pub reason: Option<String>,
     /// Times, by what happened then.
@@ -162,8 +213,8 @@ pub enum Admission {
     NotPending,
     /// The platform is full, or paused.
     NoRoom,
-    /// More room wouldn't help: the run has as many jobs as it may, or is
-    /// cancelled, or the job is bigger than the platform.
+    /// More room wouldn't help: the run or its repository has as many jobs as
+    /// it may, or the run is cancelled, or the job is bigger than the platform.
     NotThisRun,
 }
 
@@ -175,7 +226,7 @@ pub fn now() -> String {
     time.expect("a time this century can be written")
 }
 
-fn text(value: impl Into<String>) -> AttributeValue {
+pub(crate) fn text(value: impl Into<String>) -> AttributeValue {
     AttributeValue::S(value.into())
 }
 
@@ -191,7 +242,7 @@ fn status(status: impl Serialize) -> AttributeValue {
     }
 }
 
-fn get(item: &Item, name: &str) -> Option<String> {
+pub(crate) fn get(item: &Item, name: &str) -> Option<String> {
     match item.get(name)? {
         AttributeValue::S(text) | AttributeValue::N(text) => Some(text.clone()),
         _ => None,
@@ -231,6 +282,13 @@ fn read_run(id: &str, item: &Item) -> Result<Run> {
         group: get(item, "concurrency_group"),
         cancelled_by: get(item, "cancelled_by"),
         ended: get(item, "ended"),
+        origin: get(item, "origin")
+            .map(|origin| serde_json::from_str(&origin))
+            .transpose()?,
+        left_out: match get(item, "left_out") {
+            Some(jobs) => serde_json::from_str(&jobs)?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -247,6 +305,7 @@ fn read_job(item: &Item) -> Result<Job> {
         task_token: get(item, "task_token"),
         worker: get(item, "worker"),
         stopping: item.contains_key("stopping"),
+        repository: get(item, "repository").map(|n| n.parse()).transpose()?,
         reason: get(item, "reason"),
         dispatched: get(item, "dispatched"),
         started: get(item, "started"),
@@ -362,8 +421,26 @@ impl Platform {
         if let Some(group) = &run.group {
             items[0].insert("concurrency_group".into(), text(group));
         }
+        if let Some(origin) = &run.origin {
+            let origin = serde_json::to_string(origin)?;
+            items[0].insert("origin".into(), text(origin));
+        }
+        if !run.left_out.is_empty() {
+            let jobs = serde_json::to_string(&run.left_out)?;
+            items[0].insert("left_out".into(), text(jobs));
+        }
         items.extend(pipeline.jobs.iter().map(|(id, job)| {
             let cpus = machines::cpus(job).unwrap_or(job.requires.cpus);
+            if run.left_out.contains(id) {
+                return HashMap::from([
+                    ("pk".to_string(), text(run_key(&run.id))),
+                    ("sk".into(), text(job_key(id))),
+                    ("status".into(), status(JobStatus::Skipped)),
+                    ("reason".into(), text(LEFT_OUT)),
+                    ("ended".into(), text(&run.created)),
+                    ("cpus".into(), number(cpus)),
+                ]);
+            }
             HashMap::from([
                 ("pk".to_string(), text(run_key(&run.id))),
                 ("sk".into(), text(job_key(id))),
@@ -532,52 +609,79 @@ impl Platform {
 
     /// Counts a job against the limits and marks it as dispatched, or does
     /// neither.
-    pub(crate) async fn admit(&self, run: &str, job: &Id, cpus: u64) -> Result<Admission> {
+    ///
+    /// `share` is the repository that it also counts against, and the most
+    /// that may have at once.
+    pub(crate) async fn admit(
+        &self,
+        run: &str,
+        job: &Id,
+        cpus: u64,
+        share: Option<(u64, &Repository)>,
+    ) -> Result<Admission> {
         let limits = &self.settings.limits;
         // A job bigger than the limit is refused when it's submitted, but
         // the limit may have come down since.
         let Some(cpus_left) = limits.cpus.checked_sub(cpus) else {
             return Ok(Admission::NotThisRun);
         };
-        let failed = self
-            .change([
-                Change::new(
-                    run_key(run),
-                    job_key(job),
-                    "SET #status = :dispatched, dispatched = :now",
-                    "#status = :pending",
-                )
-                .value(":pending", status(JobStatus::Pending))
-                .value(":dispatched", status(JobStatus::Dispatched))
-                .value(":now", text(now())),
-                Change::new(
-                    run_key(run),
-                    "RUN".into(),
-                    "ADD in_use :one",
-                    "in_use < :most AND attribute_not_exists(cancelled_by)",
-                )
-                .value(":one", number(1))
-                .value(":most", number(limits.jobs_per_run)),
-                Change::new(
-                    "PLATFORM".into(),
-                    "PLATFORM".into(),
-                    "ADD jobs :one, cpus :cpus",
-                    // It isn't there until something is first counted.
-                    "attribute_not_exists(paused) \
-                     AND (attribute_not_exists(jobs) OR jobs < :most) \
-                     AND (attribute_not_exists(cpus) OR cpus <= :left)",
-                )
+        // Neither is there until something is first counted.
+        const ROOM: &str = "(attribute_not_exists(jobs) OR jobs < :most) \
+                            AND (attribute_not_exists(cpus) OR cpus <= :left)";
+        let count = |key: String, sk: &str, condition: &str, most: u64, left: u64| {
+            Change::new(key, sk.into(), "ADD jobs :one, cpus :cpus", condition)
                 .value(":one", number(1))
                 .value(":cpus", number(cpus))
-                .value(":most", number(limits.jobs))
-                .value(":left", number(cpus_left)),
-            ])
-            .await?;
-        Ok(match failed.first() {
-            None => Admission::Admitted,
-            Some(0) => Admission::NotPending,
-            Some(1) => Admission::NotThisRun,
-            Some(_) => Admission::NoRoom,
+                .value(":most", number(most))
+                .value(":left", number(left))
+        };
+        let mut start = Change::new(
+            run_key(run),
+            job_key(job),
+            "SET #status = :dispatched, dispatched = :now",
+            "#status = :pending",
+        )
+        .value(":pending", status(JobStatus::Pending))
+        .value(":dispatched", status(JobStatus::Dispatched))
+        .value(":now", text(now()));
+        if let Some((repository, _)) = share {
+            start.update += ", repository = :repository";
+            start = start.value(":repository", number(repository));
+        }
+        let in_run = Change::new(
+            run_key(run),
+            "RUN".into(),
+            "ADD in_use :one",
+            "in_use < :most AND attribute_not_exists(cancelled_by)",
+        )
+        .value(":one", number(1))
+        .value(":most", number(limits.jobs_per_run));
+        let mut changes = vec![
+            start,
+            in_run,
+            count(
+                "PLATFORM".into(),
+                "PLATFORM",
+                &format!("attribute_not_exists(paused) AND {ROOM}"),
+                limits.jobs,
+                cpus_left,
+            ),
+        ];
+        if let Some((repository, most)) = share {
+            let Some(left) = most.cpus.checked_sub(cpus) else {
+                return Ok(Admission::NotThisRun);
+            };
+            let key = repository_key(repository);
+            changes.push(count(key, "USE", ROOM, most.jobs, left));
+        }
+        let failed = self.change(changes).await?;
+        Ok(match &failed[..] {
+            [] => Admission::Admitted,
+            [0, ..] => Admission::NotPending,
+            // Its repository being full comes before the platform being so, as
+            // others could then use the room.
+            [1, ..] | [.., 3] => Admission::NotThisRun,
+            _ => Admission::NoRoom,
         })
     }
 
@@ -700,43 +804,43 @@ impl Platform {
     pub(crate) async fn finish(
         &self,
         run: &str,
-        job: &Id,
-        cpus: u64,
+        id: &Id,
+        job: &Job,
         end: JobStatus,
         why: &str,
     ) -> Result<bool> {
-        let failed = self
-            .change([
-                Change::new(
-                    run_key(run),
-                    job_key(job),
-                    "SET #status = :end, reason = :why, ended = :now \
-                     REMOVE launch_secret, task_token, worker",
-                    "#status IN (:dispatched, :running)",
-                )
-                .value(":dispatched", status(JobStatus::Dispatched))
-                .value(":running", status(JobStatus::Running))
-                .value(":end", status(end))
-                .value(":why", text(why))
-                .value(":now", text(now())),
-                Change::new(
-                    run_key(run),
-                    "RUN".into(),
-                    "ADD in_use :less",
-                    "attribute_exists(pk)",
-                )
-                .value(":less", number(-1)),
-                Change::new(
-                    "PLATFORM".into(),
-                    "PLATFORM".into(),
-                    "ADD jobs :less, cpus :cpus",
-                    "attribute_exists(pk)",
-                )
+        let less = |key: String, sk: &str| {
+            let update = "ADD jobs :less, cpus :cpus";
+            Change::new(key, sk.into(), update, "attribute_exists(pk)")
                 .value(":less", number(-1))
-                .value(":cpus", number(-i128::from(cpus))),
-            ])
-            .await?;
-        Ok(failed.is_empty())
+                .value(":cpus", number(-i128::from(job.cpus)))
+        };
+        let mut changes = vec![
+            Change::new(
+                run_key(run),
+                job_key(id),
+                "SET #status = :end, reason = :why, ended = :now \
+                 REMOVE launch_secret, task_token, worker",
+                "#status IN (:dispatched, :running)",
+            )
+            .value(":dispatched", status(JobStatus::Dispatched))
+            .value(":running", status(JobStatus::Running))
+            .value(":end", status(end))
+            .value(":why", text(why))
+            .value(":now", text(now())),
+            Change::new(
+                run_key(run),
+                "RUN".into(),
+                "ADD in_use :less",
+                "attribute_exists(pk)",
+            )
+            .value(":less", number(-1)),
+            less("PLATFORM".into(), "PLATFORM"),
+        ];
+        if let Some(repository) = job.repository {
+            changes.push(less(repository_key(repository), "USE"));
+        }
+        Ok(self.change(changes).await?.is_empty())
     }
 
     /// Ends a run, and lets the next in its group go. False if it had ended,
@@ -784,7 +888,7 @@ impl Platform {
         Err(format!("run {} couldn't leave its group", run.id).into())
     }
 
-    async fn change<const N: usize>(&self, changes: [Change; N]) -> Result<Vec<usize>> {
+    async fn change(&self, changes: impl IntoIterator<Item = Change>) -> Result<Vec<usize>> {
         let mut writes = Vec::new();
         for change in changes {
             let (pk, sk) = change.key;

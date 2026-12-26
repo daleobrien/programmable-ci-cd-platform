@@ -217,7 +217,7 @@ async fn register(platform: &Platform, pass: &Pass, register: Register) -> Resul
         200,
         json!({
             "pipeline": pipeline,
-            "event": "manual",
+            "event": run.event(),
             "branch": run.branch,
             "commit": run.commit,
             "parameters": run.parameters,

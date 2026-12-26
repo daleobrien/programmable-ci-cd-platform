@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::launcher::SPARE_SECONDS;
 use crate::recorder::Tries;
-use crate::store::{Admission, run_at};
+use crate::store::{Admission, Happened, run_at};
 use crate::{Job, JobStatus, Platform, Result, Run, RunStatus, aws, hash};
 
 #[derive(Deserialize)]
@@ -90,6 +90,13 @@ async fn advance(platform: &Platform, id: &str) -> Result<Vec<String>> {
     if room != Room::Full {
         next.extend(platform.queue().await?.first().map(|first| run_at(first)));
     }
+    // The commit it works that out for is waiting. It may not be over, and
+    // then this does nothing.
+    if let Some(origin) = &run.origin
+        && origin.event == Happened::Evaluate
+    {
+        platform.tell_github(origin.repository, Some(id)).await?;
+    }
     Ok(next)
 }
 
@@ -119,7 +126,7 @@ async fn step(
         }
     }
     let start = Start {
-        event: "manual".into(),
+        event: run.event().into(),
         branch: run.branch.clone(),
         parameters: run.parameters.clone(),
     };
@@ -145,6 +152,11 @@ async fn step(
     let before = ended(&jobs);
     let in_use = |job: &&Job| matches!(job.status, JobStatus::Dispatched | JobStatus::Running);
     let mut in_use = jobs.values().filter(in_use).count() as u64;
+    let share = match run.counts_for() {
+        Some(id) => Some((id, platform.repository(id).await?)),
+        None => None,
+    };
+    let share = share.as_ref().map(|(id, most)| (*id, most));
     let mut room = Room::Enough;
     for (name, job) in &mut jobs {
         if job.status == JobStatus::Pending && pipeline.next(name, &before, &start) == Next::Run {
@@ -155,7 +167,7 @@ async fn step(
                 room = Room::Behind;
                 break;
             }
-            match platform.admit(id, name, job.cpus).await? {
+            match platform.admit(id, name, job.cpus, share).await? {
                 Admission::Admitted => {
                     job.status = JobStatus::Dispatched;
                     in_use += 1;

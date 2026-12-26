@@ -981,6 +981,7 @@ dependencies = [
  "aws-sdk-sfn",
  "aws-sdk-sqs",
  "aws-smithy-types",
+ "base64 0.22.1",
  "flate2",
  "getrandom 0.3.4",
  "github",
@@ -988,10 +989,12 @@ dependencies = [
  "links",
  "pipeline-api",
  "pipeline-ir",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
+ "tiny_http",
  "tokio",
 ]
 
@@ -1828,6 +1831,7 @@ dependencies = [
  "github",
  "links",
  "pipeline-api",
+ "pipeline-ir",
  "ring",
  "serde_json",
  "sha2 0.10.9",

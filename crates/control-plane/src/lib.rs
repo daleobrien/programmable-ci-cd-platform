@@ -9,8 +9,9 @@
 //! - **launcher** starts a machine for a job, and terminates it afterwards.
 //! - **worker** is what the program on that machine talks to.
 //! - **recorder** writes down how a job ended. Its state machine calls it.
-//! - **github** fetches source from GitHub, and has a machine work out which
-//!   pipelines it has. Only this one can read the App's key.
+//! - **github** asks GitHub what has changed, every few minutes, and starts
+//!   the pipelines that are for it. It fetches the source, and has a machine
+//!   work out which pipelines that has. Only this one can read the App's key.
 //! - **waker** runs each minute. It sends the message again for every active
 //!   run, so that a lost one delays a run rather than stopping it, and
 //!   terminates machines whose jobs are over.
@@ -24,13 +25,16 @@ mod evaluate;
 mod files;
 mod github;
 mod launcher;
+mod look;
 mod machines;
 mod recorder;
+mod repositories;
 mod scheduler;
 mod store;
 mod worker;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use aws_config::SdkConfig;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
@@ -41,6 +45,7 @@ use serde_json::{Value, json};
 pub use check::MOST_RETRIES;
 pub use check::check;
 pub use files::KEPT_DAYS;
+pub use repositories::{Repository, repository_key};
 pub use store::{Job, JobStatus, Priority, Run, RunStatus};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -66,6 +71,10 @@ pub struct Settings {
     pub queue: String,
     /// The ARN of the state machine for a job. Only the scheduler has it.
     pub state_machine: String,
+    /// The URL of the queue of repositories to look at. It's in order for each
+    /// one, so nothing else is looking at a repository at the same time. Only
+    /// those that use it have this.
+    pub looks: String,
     pub limits: Limits,
     /// The log group for what jobs print.
     pub job_logs: String,
@@ -83,6 +92,8 @@ pub struct GitHub {
     pub api: String,
     /// The AMI of ARM machines, which is part of what an answer depends on.
     pub image: String,
+    /// Between questions about something that GitHub is still working out.
+    pub wait: Duration,
 }
 
 /// What it takes to start a machine.
@@ -134,6 +145,7 @@ impl Settings {
                 key,
                 api: ::github::API.into(),
                 image: text("PIPE_IMAGE_AARCH64")?,
+                wait: Duration::from_secs(2),
             })
         });
         Ok(Self {
@@ -144,6 +156,7 @@ impl Settings {
             bucket: text("PIPE_BUCKET")?,
             queue: text("PIPE_QUEUE")?,
             state_machine: text("PIPE_STATE_MACHINE").unwrap_or_default(),
+            looks: text("PIPE_LOOKS").unwrap_or_default(),
             limits: Limits {
                 jobs: number("PIPE_MAX_JOBS")?,
                 jobs_per_run: number("PIPE_MAX_JOBS_PER_RUN")?,
@@ -230,6 +243,19 @@ impl Platform {
     /// Has the scheduler look at a run.
     async fn run_changed(&self, run: &str) -> Result<()> {
         self.tell_scheduler(json!({ "run": run })).await
+    }
+
+    /// Has the function for GitHub look at a repository, or at what became of
+    /// one of its runs.
+    async fn tell_github(&self, repository: u64, run: Option<&str>) -> Result<()> {
+        let message = json!({ "repository": repository, "run": run });
+        let send = self.sqs.send_message().queue_url(&self.settings.looks);
+        let send = send
+            .message_group_id(repository.to_string())
+            // The same again is not a repeat: something else may be new.
+            .message_deduplication_id(secret()?);
+        let sent = send.message_body(message.to_string()).send().await;
+        sent.map(drop).map_err(aws)
     }
 
     async fn tell_scheduler(&self, message: Value) -> Result<()> {

@@ -41,6 +41,7 @@ async fn connected(name: &str) -> Connected {
         key: secret.arn.unwrap(),
         api: github.url.clone(),
         image: "ami-1".into(),
+        wait: std::time::Duration::from_millis(10),
     });
     let function = Platform::new(&world.aws.config, settings);
     Connected {

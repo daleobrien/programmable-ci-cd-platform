@@ -96,7 +96,7 @@ pub struct Branch {
     pub commit: String,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PullRequest {
     pub number: u64,
     /// The commit that results are shown on.
@@ -118,6 +118,7 @@ pub enum Merge {
 }
 
 /// A server that acts as GitHub does.
+#[derive(Clone)]
 struct Server {
     api: String,
     agent: Agent,
@@ -286,7 +287,7 @@ impl App {
     }
 
     /// A token to read one repository.
-    pub fn token(&self, installation: u64, repository: &Repository) -> Result<Token<'_>> {
+    pub fn token(&self, installation: u64, repository: &Repository) -> Result<Token> {
         let limits = json!({
             "repository_ids": [repository.id],
             "permissions": { "contents": "read", "pull_requests": "read" },
@@ -294,7 +295,7 @@ impl App {
         // By its number, so that what is read is what was meant, whatever has
         // its name by now.
         Ok(Token {
-            server: &self.server,
+            server: self.server.clone(),
             token: self.ask(installation, &limits)?,
             path: format!("/repositories/{}", repository.id),
         })
@@ -312,13 +313,14 @@ impl App {
 }
 
 /// Leave to read one repository, for an hour.
-pub struct Token<'a> {
-    server: &'a Server,
+#[derive(Clone)]
+pub struct Token {
+    server: Server,
     token: String,
     path: String,
 }
 
-impl Token<'_> {
+impl Token {
     pub fn branches(&self) -> Result<Vec<Branch>> {
         #[derive(Deserialize)]
         struct Listed {

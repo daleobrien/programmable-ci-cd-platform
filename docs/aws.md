@@ -180,11 +180,44 @@ It prints an address to open. GitHub then asks you to approve the App, and where
 - Run it again to change the repositories, or with `--new` to replace an App that has been deleted.
 - Deleting the platform deletes the key, and leaves the App on GitHub for you to delete.
 
-**A push starts nothing yet.** The App's webhooks go to an address that answers "not found" until Phase 7's step 5.
+### Runs started by a push
+
+Every 5 minutes, the platform asks GitHub for the branches and open pull requests of each repository that the App is on. Any that has a new commit starts the pipelines that are [triggered by it](writing-pipelines.md#starting-a-run). **This has been tested only against Moto and a stand-in for GitHub.**
+
+- **What is there when a repository is first seen starts nothing.** Only what comes after does.
+- **Only the newest commit runs**, if there were several since the last look.
+- **A pull request runs as it would be if merged**, as on GitHub Actions. One that conflicts starts nothing until that is mended. It isn't run again when only the branch it is for has moved.
+- **Pull requests from forks are ignored**, as anyone can open one.
+- **A pull request's run has no branch**, so it starts with `main`'s caches and leaves none.
+- **The same commit on the same branch runs once.** Forcing a branch back to an earlier commit starts nothing.
+- While the platform is paused, nothing starts. Afterwards the newest of each does.
+- A pipeline that asks for `.git`, or has a parameter with no default, can't be started this way.
+
+### What a repository may do
+
+Anyone who can push to a repository can use whatever it is allowed here, so each has limits of its own as well as the platform's:
+
+```bash
+cargo run -p infrastructure -- repository --account <account> <owner/name> --max-cpus 32 --leave-out ci.mac-app
+```
+
+That prints the settings, after any change. What isn't given stays as it was.
+
+| Setting | At first |
+|---|---|
+| `--max-jobs`, at once | 4 |
+| `--max-cpus`, at once, so also the most that one job can have | 16 |
+| `--max-job-hours`, the longest timeout | 2 |
+| `--leave-out`, a job that isn't to run here | None. Jobs that need it are skipped |
+| `--off` and `--on` | On |
+
+- A pipeline with a job over the limits isn't started at all.
+- A job that waits for its repository's limit holds up nobody else, and starts within a minute of there being room.
+- Working out pipelines doesn't count towards these.
 
 ### Which pipelines a commit has
 
-A function called `Github` answers this, for a repository that the App is installed on. Nothing on the internet can call it, and nothing in the platform does yet. To ask by hand:
+A function called `Github` answers this, for a repository that the App is installed on. Nothing on the internet can call it. The platform asks it by itself. To ask by hand:
 
 ```bash
 aws lambda invoke --function-name <its name> --cli-binary-format raw-in-base64-out --payload '{"repository":"owner/name","commit":"<full commit ID>"}' /dev/stdout

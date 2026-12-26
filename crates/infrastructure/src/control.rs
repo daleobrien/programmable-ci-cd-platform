@@ -68,6 +68,7 @@ fn functions() -> [(&'static str, Vec<Value>); 7] {
     let pipelines = || below("bucket-arn", "/pipelines/*");
     let send = || allow(&["sqs:SendMessage"], arn("Changes"));
     let look = || allow(&["dynamodb:Query", "dynamodb:GetItem"], table());
+    let look_at = || allow(&["sqs:SendMessage"], arn("Looks"));
     let change = || {
         let actions = ["dynamodb:Query", "dynamodb:GetItem", "dynamodb:UpdateItem"];
         allow(&actions, table())
@@ -110,17 +111,19 @@ fn functions() -> [(&'static str, Vec<Value>); 7] {
             image("ImageX86"),
         ]),
     );
-    // To pause, and to put a run in its group. Never to change a run.
-    let mut update = allow(&["dynamodb:UpdateItem"], table());
-    update["Condition"] = json!({
-        "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["PLATFORM", "GROUP#*"] },
-    });
+    // Only items whose keys start like this. Never to change a run.
+    let only = |action: &str, keys: &[&str]| {
+        let mut only = allow(&[action], table());
+        only["Condition"] = json!({ "ForAllValues:StringLike": { "dynamodb:LeadingKeys": keys } });
+        only
+    };
     [
         (
             "Api",
             vec![
                 allow(&["dynamodb:Query", "dynamodb:PutItem"], table()),
-                update,
+                // To pause, and to put a run in its group.
+                only("dynamodb:UpdateItem", &["PLATFORM", "GROUP#*"]),
                 allow(
                     &["s3:PutObject", "s3:GetObject"],
                     json!([pipelines(), below("bucket-arn", "/sources/*")]),
@@ -135,6 +138,7 @@ fn functions() -> [(&'static str, Vec<Value>); 7] {
             vec![
                 allow(&["dynamodb:Query", "dynamodb:UpdateItem"], table()),
                 allow(&["s3:GetObject"], pipelines()),
+                look_at(),
                 allow(&["states:StartExecution"], json!({ "Ref": "Job" })),
                 allow(
                     &[
@@ -204,6 +208,17 @@ fn functions() -> [(&'static str, Vec<Value>); 7] {
             vec![
                 allow(&["secretsmanager:GetSecretValue"], import("github-key")),
                 allow(&["dynamodb:Query", "dynamodb:PutItem"], table()),
+                only("dynamodb:UpdateItem", &["GROUP#*"]),
+                only("dynamodb:DeleteItem", &["REPO#*"]),
+                look_at(),
+                allow(
+                    &[
+                        "sqs:ReceiveMessage",
+                        "sqs:DeleteMessage",
+                        "sqs:GetQueueAttributes",
+                    ],
+                    arn("Looks"),
+                ),
                 allow(
                     &["s3:GetObject", "s3:PutObject"],
                     json!([pipelines(), below("bucket-arn", "/sources/*")]),
@@ -246,6 +261,9 @@ fn function(name: &str, limits: &Limits) -> Value {
             .as_object_mut()
             .expect("just made")
             .extend(given);
+    }
+    if ["Scheduler", "Github"].contains(&name) {
+        environment["PIPE_LOOKS"] = json!({ "Ref": "Looks" });
     }
     if name == "Github" {
         environment["PIPE_GITHUB_KEY"] = import("github-key");
@@ -438,12 +456,24 @@ pub fn control(limits: &Limits) -> Value {
             },
         })),
     );
+    // Repositories to look at. What fails is dropped before long, as every one
+    // is looked at again anyway.
+    add(
+        "Looks".into(),
+        queue(json!({
+            // A queue in order has to have a name that ends like this.
+            "QueueName": format!("{NAME}-control-looks.fifo"),
+            "FifoQueue": true,
+            "VisibilityTimeout": GITHUB_SECONDS,
+            "MessageRetentionPeriod": 3 * GITHUB_SECONDS,
+        })),
+    );
     add(
         "ChangesPolicy".into(),
         json!({
             "Type": "AWS::SQS::QueuePolicy",
             "Properties": {
-                "Queues": [{ "Ref": "Changes" }, { "Ref": "FailedChanges" }],
+                "Queues": [{ "Ref": "Changes" }, { "Ref": "FailedChanges" }, { "Ref": "Looks" }],
                 "PolicyDocument": { "Version": "2012-10-17", "Statement": [{
                     "Sid": "OnlyEncryptedConnections",
                     "Effect": "Deny",
@@ -516,6 +546,20 @@ pub fn control(limits: &Limits) -> Value {
         }),
     );
 
+    add(
+        "GithubSource".into(),
+        json!({
+            "Type": "AWS::Lambda::EventSourceMapping",
+            "Properties": {
+                "EventSourceArn": arn("Looks"),
+                "FunctionName": { "Ref": "Github" },
+                "BatchSize": 1,
+                // Repositories at once. AWS takes no less than 2.
+                "ScalingConfig": { "MaximumConcurrency": 3 },
+            },
+        }),
+    );
+
     let functions = json!([arn("Launcher"), arn("Recorder")]);
     let call = allow(&["lambda:InvokeFunction"], functions);
     add("JobRole".into(), role("states.amazonaws.com", vec![call]));
@@ -564,7 +608,24 @@ pub fn control(limits: &Limits) -> Value {
             },
         }),
     );
+    // A webhook can be lost, and GitHub doesn't send it again.
+    add(
+        "EveryFiveMinutes".into(),
+        json!({
+            "Type": "AWS::Events::Rule",
+            "Properties": {
+                "ScheduleExpression": "rate(5 minutes)",
+                "Targets": [{
+                    "Id": "github",
+                    "Arn": arn("Github"),
+                    "Input": json!({ "look": "everywhere" }).to_string(),
+                }],
+            },
+        }),
+    );
     let events = "events.amazonaws.com";
+    let five = permission("Github", events, arn("EveryFiveMinutes"));
+    add("EveryFiveMinutesPermission".into(), five);
     let lost = permission("Recorder", events, arn("LostJobs"));
     add("LostJobsPermission".into(), lost);
     let minute = permission("Waker", events, arn("EveryMinute"));

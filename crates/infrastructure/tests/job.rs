@@ -277,10 +277,14 @@ async fn a_job_goes_through_what_the_templates_make() {
     });
     let functions = Functions(functions.collect());
     assert_eq!(functions.0.len(), 7);
-    // It has the key's name, and there is no key yet.
-    let event = json!({ "repository": "a/b", "commit": "0".repeat(40) });
-    let why = functions.call("github", event).await.unwrap_err();
-    assert!(why.to_string().contains("AWSCURRENT"), "{why}");
+    // Without an App, looking does nothing.
+    let every = || json!({ "look": "everywhere" });
+    functions.call("github", every()).await.unwrap();
+    // It is that secret that it reads.
+    let put = ["secretsmanager", "put-secret-value", "--secret-string", "x"];
+    aws(&[&put[..], &["--secret-id", GITHUB_KEY]].concat());
+    let why = functions.call("github", every()).await.unwrap_err();
+    assert_eq!(why.to_string(), "the App's secret can't be read");
 
     let evaluation = Pipelines::new().add("test", |p| {
         p.on_request();

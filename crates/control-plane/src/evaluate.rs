@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::files::output_key;
-use crate::store::now;
+use crate::store::{Origin, now};
 use crate::{Platform, Priority, Result, Run, RunStatus, aws, hash};
 
 /// As packed, and then as text.
@@ -97,6 +97,7 @@ fn pipeline() -> Result<Pipeline> {
 /// commit gets another try, in case it was the network.
 pub(crate) async fn evaluate(
     platform: &Platform,
+    origin: Origin,
     project: &str,
     commit: &str,
     pipe: &str,
@@ -134,6 +135,8 @@ pub(crate) async fn evaluate(
             group: None,
             cancelled_by: None,
             ended: None,
+            origin: Some(origin.clone()),
+            left_out: Vec::new(),
         };
         let (there, jobs) = match platform.run(&run.id).await? {
             Some(there) => there,

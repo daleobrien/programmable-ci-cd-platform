@@ -141,19 +141,15 @@ fn explain(error: &str, cause: &str) -> String {
     }
 }
 
-async fn status(platform: &Platform, run: &str, job: &Id) -> Result<(JobStatus, u64)> {
-    let job = platform.job(run, job).await?.ok_or("no such job")?;
-    Ok((job.status, job.cpus))
-}
-
 async fn finish(platform: &Platform, subject: Subject, end: JobStatus, why: &str) -> Result<()> {
-    let Subject { run, job } = subject;
-    let (_, cpus) = status(platform, &run, &job).await?;
-    if !platform.finish(&run, &job, cpus, end, why).await? {
+    let Subject { run, job: id } = subject;
+    let read = async || -> Result<_> { Ok(platform.job(&run, &id).await?.ok_or("no such job")?) };
+    let job = read().await?;
+    if !platform.finish(&run, &id, &job, end, why).await? {
         // The first account of how a job ended stands.
-        let (status, _) = status(platform, &run, &job).await?;
+        let status = read().await?.status;
         if status.ended().is_none() {
-            return Err(format!("job '{job}' can't end: it is {status:?}").into());
+            return Err(format!("job '{id}' can't end: it is {status:?}").into());
         }
     }
     // Even if it had ended, in case that is as far as an earlier attempt got.

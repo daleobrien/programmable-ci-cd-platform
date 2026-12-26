@@ -7,7 +7,8 @@
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use github::{App, Installed, Kept, Repository};
+use control_plane::Repository;
+use github::{App, Installed, Kept};
 use infrastructure::GITHUB_KEY;
 use links::Refused;
 use serde_json::json;
@@ -32,6 +33,105 @@ pub struct Options {
     github_api: String,
     #[arg(long, hide = true, default_value = "https://github.com")]
     github_web: String,
+}
+
+#[derive(Args)]
+pub struct RepositoryOptions {
+    /// The repository, such as someone/thing. The App must be installed on it
+    #[arg(value_name = "OWNER/NAME")]
+    name: String,
+    /// Start nothing for it
+    #[arg(long)]
+    off: bool,
+    /// Start its pipelines again
+    #[arg(long, conflicts_with = "off")]
+    on: bool,
+    /// Jobs at once [at first: 4]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    max_jobs: Option<u64>,
+    /// CPUs at once, so also the most for one job [at first: 16]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    max_cpus: Option<u64>,
+    /// The longest timeout a job may have [at first: 2]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=168))]
+    max_job_hours: Option<u64>,
+    /// A job that isn't to run here, as pipeline.job. Give every one, each with
+    /// an option of its own
+    #[arg(long, value_name = "PIPELINE.JOB")]
+    leave_out: Vec<String>,
+    /// Leave no job out
+    #[arg(long, conflicts_with = "leave_out")]
+    leave_none_out: bool,
+}
+
+/// Shows a repository's settings, after any change that was asked for.
+pub fn repository(place: &Place, options: &RepositoryOptions) -> Result<()> {
+    let name = &options.name;
+    owner(std::slice::from_ref(name))?;
+    if let Some(wrong) = options.leave_out.iter().find(|job| !is_job(job)) {
+        return Err(format!("'{wrong}' isn't a job, such as ci.build"));
+    }
+    check_account(place)?;
+    let region = &place.region;
+    let secret = stack_output(region, "storage", GITHUB_KEY)?;
+    let kept = read(region, &secret)?.and_then(|kept| kept.installed);
+    let installed = kept.ok_or("there is no App yet; run pipe-aws github first")?;
+    let mut ours = installed.repositories.iter();
+    let ours = ours.find(|r| r.full_name.eq_ignore_ascii_case(name));
+    let ours = ours.ok_or_else(|| format!("the App isn't installed on {name}"))?;
+
+    let table = stack_output(region, "storage", "Table")?;
+    let key = json!({
+        "pk": { "S": control_plane::repository_key(ours.id) },
+        "sk": { "S": "SETTINGS" },
+    });
+    let named = ["--table-name", table.as_str()];
+    let get = ["dynamodb", "get-item", "--query", "Item.note.S", "--key"];
+    let saved = aws(region, &[&get[..], &[&key.to_string()], &named].concat())?;
+    let saved: Repository = match saved.as_str() {
+        "None" => Repository::default(),
+        text => serde_json::from_str(text).map_err(|e| format!("its settings: {e}"))?,
+    };
+    let leave_out = match (options.leave_none_out, &options.leave_out[..]) {
+        (true, _) => Vec::new(),
+        (false, []) => saved.leave_out.clone(),
+        (false, jobs) => jobs.to_vec(),
+    };
+    let new = Repository {
+        enabled: (saved.enabled || options.on) && !options.off,
+        jobs: options.max_jobs.unwrap_or(saved.jobs),
+        cpus: options.max_cpus.unwrap_or(saved.cpus),
+        job_hours: options.max_job_hours.unwrap_or(saved.job_hours),
+        leave_out,
+    };
+    if new != saved {
+        let mut item = key;
+        item["note"] = json!({ "S": serde_json::to_string(&new).map_err(|e| e.to_string())? });
+        let put = ["dynamodb", "put-item", "--item"];
+        aws(region, &[&put[..], &[&item.to_string()], &named].concat())?;
+    }
+    let Repository {
+        enabled,
+        jobs,
+        cpus,
+        job_hours,
+        leave_out,
+    } = new;
+    println!("{}: {}", ours.full_name, if enabled { "on" } else { "off" });
+    println!("at once: {jobs} jobs, {cpus} CPUs");
+    println!("longest timeout: {job_hours} hours");
+    match &leave_out[..] {
+        [] => println!("left out: nothing"),
+        jobs => println!("left out: {}", jobs.join(", ")),
+    }
+    Ok(())
+}
+
+fn is_job(text: &str) -> bool {
+    text.split_once('.').is_some_and(|(pipeline, job)| {
+        let is_id = |text: &str| pipeline_ir::Id::try_from(text.to_string()).is_ok();
+        is_id(pipeline) && is_id(job)
+    })
 }
 
 pub fn connect(place: &Place, options: &Options) -> Result<()> {
@@ -275,7 +375,7 @@ fn look(app: &App, owner: &str, wanted: &[String]) -> github::Result<Looked> {
         return Ok(Err(None));
     };
     let seen = app.repositories(there.id)?;
-    let same = |a: &String, b: &Repository| a.eq_ignore_ascii_case(&b.full_name);
+    let same = |a: &String, b: &github::Repository| a.eq_ignore_ascii_case(&b.full_name);
     let missing: Vec<&str> = wanted
         .iter()
         .filter(|name| !seen.iter().any(|r| same(name, r)))

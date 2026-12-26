@@ -57,6 +57,16 @@ enum Action {
         #[command(flatten)]
         options: connect::Options,
     },
+    /// Show what a repository on GitHub may do here, or change it
+    ///
+    /// Anyone who can push to the repository can use all of it. What isn't
+    /// given stays as it is.
+    Repository {
+        #[command(flatten)]
+        place: Place,
+        #[command(flatten)]
+        options: connect::RepositoryOptions,
+    },
     /// Delete the platform, with every run and image it has
     Destroy {
         #[command(flatten)]
@@ -192,6 +202,7 @@ fn main() -> ExitCode {
         Action::Deploy { place, from } => deploy(&place, from.as_deref()),
         Action::Build { folder } => build(&folder),
         Action::Github { place, options } => connect::connect(&place, &options),
+        Action::Repository { place, options } => connect::repository(&place, &options),
         Action::Destroy { place } => destroy(&place),
     };
     match done {

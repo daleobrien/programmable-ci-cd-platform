@@ -317,6 +317,8 @@ async fn submit(platform: &Platform, request: &Request) -> Result<(u16, Value)> 
         submitted_by: caller.into(),
         created: now(),
         ended: None,
+        origin: None,
+        left_out: Vec::new(),
     };
     let (created, there, jobs) = platform.begin(&run, &pipeline).await?;
     if there.request != run.request {
@@ -370,6 +372,9 @@ async fn view(platform: &Platform, run: &Run, jobs: &BTreeMap<Id, Job>) -> Resul
         "ended": run.ended,
         "waiting_for": waiting_for,
         "cancelled_by": run.cancelled_by,
+        "event": run.event(),
+        "pull_request": run.origin.as_ref().and_then(|o| o.pull_request),
+        "left_out": run.left_out,
         "jobs": jobs.collect::<serde_json::Map<_, _>>(),
     }))
 }
