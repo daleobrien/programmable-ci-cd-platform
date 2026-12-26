@@ -47,6 +47,8 @@ pub(crate) struct Offer {
     pub branch: String,
     /// The branch's newest, when it was asked for.
     pub commit: Option<String>,
+    /// Whether that was on the default branch, as GitHub said then.
+    trusted: bool,
     pub stage: Stage,
     /// Runs that couldn't be started, with why.
     #[serde(default)]
@@ -111,6 +113,7 @@ pub(crate) async fn act(
                 asked: now(),
                 branch,
                 commit: None,
+                trusted: false,
                 stage: Stage::Looking(None),
                 refused: BTreeMap::new(),
             };
@@ -183,6 +186,7 @@ async fn start(
             head: commit.clone(),
             event: Happened::Manual,
             pull_request: None,
+            trusted: offer.trusted,
         },
     };
     submit(platform, repository, &settings, wanted, &pipeline).await
@@ -232,17 +236,19 @@ async fn stage(
         };
         let wanted = offer.branch.clone();
         let found = blocking(move || {
+            let default = token.default_branch()?;
             let name = match wanted.is_empty() {
-                true => token.default_branch()?,
+                true => default.clone(),
                 false => wanted,
             };
             let there = token.branches()?.into_iter().find(|b| b.name == name);
-            Ok((name, there))
+            Ok((name == default, name, there))
         });
-        let Some((name, there)) = now_or_later(found.await?)? else {
+        let Some((trusted, name, there)) = now_or_later(found.await?)? else {
             return later();
         };
         offer.branch = name;
+        offer.trusted = trusted;
         match there {
             Some(branch) => offer.commit = Some(branch.commit),
             None => return trouble("there is no such branch"),
@@ -264,6 +270,7 @@ async fn stage(
         head: commit.clone(),
         event: Happened::Evaluate,
         pull_request: None,
+        trusted: false,
     };
     let project = project(repository);
     let all = match evaluate(platform, origin, &project, &commit, pipe).await? {

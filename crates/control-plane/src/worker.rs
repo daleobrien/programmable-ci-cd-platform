@@ -213,6 +213,10 @@ async fn register(platform: &Platform, pass: &Pass, register: Register) -> Resul
     let (run, jobs) = platform.run(run).await?.ok_or("the run has gone")?;
     let attempt = jobs[job].attempt;
     let pipeline = platform.load_pipeline(&run.digest).await?;
+    let (secrets, refused) = match platform.secrets_for(&run, &pipeline.jobs[job]).await? {
+        Ok(secrets) => (secrets, None),
+        Err(why) => (Default::default(), Some(why)),
+    };
     Ok((
         200,
         json!({
@@ -222,6 +226,8 @@ async fn register(platform: &Platform, pass: &Pass, register: Register) -> Resul
             "commit": run.commit,
             "parameters": run.parameters,
             "attempt": attempt,
+            "secrets": secrets,
+            "refused": refused,
             "use_caches": run.use_caches,
             "keeps_no_caches": keeps_no_caches(&run),
         }),

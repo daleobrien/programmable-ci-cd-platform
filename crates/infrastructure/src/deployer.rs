@@ -3,6 +3,7 @@
 //! Only `pipe-aws install` changes it, with a person's own credentials. The
 //! pipeline can't, so it can't give itself more than it has here.
 
+use limits::SECRETS;
 use serde_json::{Value, json};
 
 use crate::{GITHUB_HOOK, GITHUB_KEY, NAME, WEB_SIGN_IN, export};
@@ -46,6 +47,11 @@ fn global(service: &str, resource: &str) -> Value {
 
 fn s3(path: &str) -> Value {
     sub(&format!("arn:${{AWS::Partition}}:s3:::{path}"))
+}
+
+/// Those that people give for their jobs.
+pub fn job_secrets() -> Value {
+    here("secretsmanager", &format!("secret:{SECRETS}*"))
 }
 
 /// The secrets that the platform has.
@@ -417,6 +423,7 @@ fn most_a_role_can_do() -> Vec<Value> {
         allow(&["s3:GetObject", "s3:PutObject"], s3(&format!("{kept}/*"))),
         allow(&["s3:GetObject"], s3("ec2imagebuilder*")),
         allow(&["secretsmanager:GetSecretValue"], secrets()),
+        allow(&["secretsmanager:GetSecretValue"], job_secrets()),
         allow(
             &[
                 "sqs:DeleteMessage",

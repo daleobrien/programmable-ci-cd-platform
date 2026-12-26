@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::deployer::boundary;
+use crate::deployer::{boundary, job_secrets};
 use crate::{DAYS_LOGS_ARE_KEPT, Limits, NAME, arn, import};
 
 const FUNCTION_SECONDS: u32 = 30;
@@ -215,6 +215,9 @@ fn functions() -> [(&'static str, Vec<Value>); 9] {
                     &["logs:CreateLogStream", "logs:PutLogEvents"],
                     arn("JobLogs"),
                 ),
+                // Those for jobs. Nothing else can read them, and this
+                // can't read the platform's own.
+                allow(&["secretsmanager:GetSecretValue"], job_secrets()),
             ],
         ),
         (

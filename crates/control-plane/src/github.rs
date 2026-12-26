@@ -167,6 +167,7 @@ async fn answer(platform: &Platform, hub: &Hub, asked: Asked) -> Result<Value> {
         head: commit.clone(),
         event: Happened::Evaluate,
         pull_request: None,
+        trusted: false,
     };
     let answer = match evaluate(platform, origin, &project(named), &commit, pipe).await? {
         Answer::Waiting(run) => json!({ "state": "waiting", "run": run }),

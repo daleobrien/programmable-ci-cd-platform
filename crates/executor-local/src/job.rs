@@ -88,12 +88,15 @@ impl<'a> Running<'a> {
         let log = Mutex::new(files::at(&folder, File::create(folder.join("log")))?);
         let (listener, secrets, name) =
             (shared.listener.clone(), shared.secrets.clone(), id.clone());
+        let parts = secrets.values().flat_map(|secret| secret.lines());
+        let parts = parts.map(|part| part.trim().to_string());
+        let mut hidden: Vec<String> = parts.filter(|part| !part.is_empty()).collect();
+        // One may have another in it, and the rest of it would be left.
+        hidden.sort_by_key(|part| std::cmp::Reverse(part.len()));
         let say: Sink = Arc::new(move |line: &str| {
             let mut line = line.to_string();
-            for secret in secrets.values() {
-                for part in secret.lines().filter(|part| !part.trim().is_empty()) {
-                    line = line.replace(part, "***");
-                }
+            for part in &hidden {
+                line = line.replace(part, "***");
             }
             // Held while telling the listener too, so both have the same order.
             let mut log = log.lock().unwrap_or_else(|e| e.into_inner());

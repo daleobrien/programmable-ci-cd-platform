@@ -112,7 +112,7 @@ A job can still use the internet, on ports 80 and 443.
 
 | What | For now |
 |---|---|
-| Secrets and containers | Refused when the run is submitted |
+| Containers | Refused when the run is submitted |
 | Outputs over 5 GB, or kept over 365 days | The job fails, or is refused |
 | Logs over 50 MB | The rest is dropped, and the log says so |
 
@@ -132,7 +132,7 @@ A job can still use the internet, on ports 80 and 443.
 
 A budget only sends emails, and can be hours behind. Use the pause switch to stop spending. It does not stop jobs that have already started; [`pipe cancel`](#stopping-a-run) does. The budget covers the whole account, not just this platform.
 
-With nothing running, expect one or two dollars a month: eleven alarms at about $0.10 each, $0.40 for each of two secrets, and storage for two images. That is an estimate from US prices, not a bill. Machines are nearly all of the cost of anything more.
+With nothing running, expect one or two dollars a month: eleven alarms at about $0.10 each, $0.40 for each secret, of which the platform has up to three, and storage for two images. That is an estimate from US prices, not a bill. Machines are nearly all of the cost of anything more.
 
 ## Deploying
 
@@ -274,6 +274,26 @@ That prints the settings, after any change. What isn't given stays as it was.
 - A pipeline with a job over the limits isn't started at all.
 - A job that waits for its repository's limit holds up nobody else, and starts within a minute of there being room.
 - Working out pipelines doesn't count towards these.
+
+### Secrets for jobs
+
+A [job that names a secret](writing-pipelines.md#values) gets its value from AWS Secrets Manager. Each repository has its own. To give one, or a new value for it:
+
+```bash
+cargo run -p infrastructure -- secret --account <account> <owner/name> --set deploy-token
+```
+
+It asks for the value, which can be seen as you type it. For one with several lines, or to keep it off the screen, add `< file`. With no option it names the secrets there are, and `--remove` removes one, which AWS can restore for 30 days. Each costs about $0.40 a month.
+
+- **Only runs that GitHub started for the default branch get any**: a push to it, or a [start by hand](#starting-a-pipeline-by-hand) on it. In a run for a pull request or another branch, or from `pipe run --aws`, a job that asks for one fails before it has a machine.
+- **So anyone who can push to the default branch can use them.** Protect that branch if that is too many people.
+- **A machine is given only what its own job names**, once, as it takes the job. The worker keeps them in memory, and only the commands that name one get it.
+- Of the platform's functions, only the one that answers machines can read them.
+- **In logs each line of a secret is shown as `***`.** That is for accidents. A job that writes one in another form, such as Base64, or puts it in an output, cache or checkpoint, does show it.
+- A job whose secret nobody has given fails, and says which. That takes a machine.
+- Deleting the platform removes them too.
+
+**This has been tested only against Moto.**
 
 ### Which pipelines a commit has
 

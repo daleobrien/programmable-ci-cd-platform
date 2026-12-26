@@ -1,6 +1,6 @@
 //! What this platform can't do, found before a run is taken.
 
-use pipeline_ir::{Environment, Os, Pipeline, Problem, Value};
+use pipeline_ir::{Environment, Os, Pipeline, Problem};
 
 use crate::files::kept_days;
 use crate::store::MOST_JOBS;
@@ -42,10 +42,6 @@ pub fn check(pipeline: &Pipeline, limits: &Limits) -> Vec<Problem> {
         if job.retry.infrastructure_loss.max(job.retry.command_failure) > MOST_RETRIES {
             let why = format!("may be retried at most {MOST_RETRIES} times for each reason");
             refuse(at(), why);
-        }
-        let mut values = job.actions.iter().flat_map(|a| a.env.values());
-        if values.any(|v| matches!(v, Value::Secret(_))) {
-            refuse(at(), "secrets are not supported on AWS yet".into());
         }
         if job
             .outputs

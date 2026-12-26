@@ -35,6 +35,12 @@ case "$*" in
     *describe-secret*) if [ -e secret ]; then echo '{"1":["AWSCURRENT"]}'; else echo None; fi;;
     *get-secret-value*the-web*) cat web;;
     *get-secret-value*) cat secret;;
+    *list-secrets*DeletedDate*) k=${5##*Values=}; grep -h "^$k	" jobs gone 2>/dev/null || true;;
+    *list-secrets*) k=${4##*Values=}; cut -f1 jobs 2>/dev/null | grep "^$k" || true;;
+    *create-secret*) printf '%s\tNone\n' "$4" >> jobs; cat > value;;
+    *restore-secret*) printf '%s\tNone\n' "$4" >> jobs; rm gone;;
+    *delete-secret*) grep -v "^$4	" jobs > left; mv left jobs; printf '%s\t2026-12-26\n' "$4" > gone;;
+    *put-secret-value*pipe/*) cat > value; echo 1;;
     *put-secret-value*the-hook*) cat > hook; echo 1;;
     *put-secret-value*the-web*) cat > web; echo 1;;
     *put-secret-value*) cat > secret; echo 1;;
@@ -73,6 +79,25 @@ impl World {
         let mut child = Command::new(env!("CARGO_BIN_EXE_pipe-aws"))
             .args(["web", "--account", "111122223333"])
             .args(["--github-api", api, "--github-web", web])
+            .args(arguments)
+            .env("PATH", format!("{}:{path}", self.folder.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It may have ended without reading any.
+        let _ = child.stdin.take().unwrap().write_all(given.as_bytes());
+        let ended = child.wait_with_output().unwrap();
+        let said = [ended.stdout, ended.stderr].concat();
+        (ended.status.success(), String::from_utf8(said).unwrap())
+    }
+
+    /// Gives a secret for jobs, or asks which there are.
+    fn job_secret(&self, arguments: &[&str], given: &str) -> (bool, String) {
+        let path = std::env::var("PATH").unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pipe-aws"))
+            .args(["secret", "--account", "111122223333"])
             .args(arguments)
             .env("PATH", format!("{}:{path}", self.folder.display()))
             .stdin(Stdio::piped())
@@ -430,4 +455,50 @@ fn only_those_named_can_look_at_the_pages() {
     let (good, said) = world.web(&["--person", "ann"], fake::CLIENT_SECRET);
     assert!(good, "{said}");
     assert_eq!(web()["client_secret"], fake::CLIENT_SECRET);
+}
+
+#[test]
+fn a_secret_for_jobs_is_given_and_removed() {
+    let world = World::new("job-secrets");
+    let kept = serde_json::json!({
+        "app": 1, "slug": "pipe-someone", "key": "k",
+        "installed": { "id": 2, "repositories": [{ "id": 7, "full_name": "someone/thing" }] },
+    });
+    fs::write(world.folder.join("secret"), kept.to_string()).unwrap();
+    let value = || fs::read_to_string(world.folder.join("value")).unwrap();
+    let thing = "someone/thing";
+    let none = "someone/thing has no secrets\n";
+    assert_eq!(world.job_secret(&[thing], ""), (true, none.into()));
+
+    let set = [thing, "--set", "deploy-key"];
+    let has = (true, "someone/thing has: deploy-key\n".to_string());
+    assert_eq!(world.job_secret(&set, "line one\nline two\n"), has);
+    assert_eq!(value(), "line one\nline two");
+    assert_eq!(world.job_secret(&set, "a new one"), has);
+    assert_eq!(value(), "a new one");
+    let (good, said) = world.job_secret(&set, " \n");
+    assert!(!good && said.contains("no value was given"), "{said}");
+    assert_eq!(value(), "a new one");
+
+    let remove = [thing, "--remove", "deploy-key"];
+    assert_eq!(world.job_secret(&remove, ""), (true, none.into()));
+    assert!(!world.job_secret(&remove, "").0);
+    assert_eq!(world.job_secret(&set, "back again"), has);
+    assert_eq!(value(), "back again");
+
+    for wrong in [
+        &["someone/other", "--set", "a"][..],
+        &[thing, "--set", "../7/a"],
+        &[thing, "--set", "a", "--remove", "a"],
+    ] {
+        assert!(!world.job_secret(wrong, "x").0, "{wrong:?}");
+    }
+    let log = world.log();
+    assert!(
+        log.contains("create-secret --name pipe/7/deploy-key"),
+        "{log}"
+    );
+    for secret in ["line one", "a new one", "back again"] {
+        assert!(!log.contains(secret), "{log}");
+    }
 }

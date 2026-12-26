@@ -116,6 +116,10 @@ pub struct Origin {
     pub head: String,
     pub event: Happened,
     pub pull_request: Option<u64>,
+    /// Whether it's of a commit that was on the repository's default branch.
+    /// Only then do its jobs get the secrets that they name.
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -898,6 +902,11 @@ impl Platform {
     /// False if the job wasn't waiting.
     pub(crate) async fn skip(&self, run: &str, job: &Id, why: &str) -> Result<bool> {
         self.drop_job(run, job, JobStatus::Skipped, why).await
+    }
+
+    /// Ends one that can't be started, whatever machine it had.
+    pub(crate) async fn refuse(&self, run: &str, job: &Id, why: &str) -> Result<bool> {
+        self.drop_job(run, job, JobStatus::Failed, why).await
     }
 
     /// Ends a job that hasn't started. False if it wasn't waiting.

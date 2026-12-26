@@ -4,6 +4,7 @@
 //! GitHub makes an App from a form that a browser sends it, and hands the
 //! browser back with a code. So this serves one page, to this machine only.
 
+use std::io::{IsTerminal, Read};
 use std::time::{Duration, Instant};
 
 use clap::Args;
@@ -212,6 +213,145 @@ fn settings_of(api: &str, owner: &str) -> Result<String> {
     })
 }
 
+/// A repository that the App can see.
+fn installed(region: &str, name: &str) -> Result<github::Repository> {
+    let secret = stack_output(region, "storage", GITHUB_KEY)?;
+    let kept = read(region, &secret)?.and_then(|kept: Kept| kept.installed);
+    let installed = kept.ok_or("there is no App yet; run pipe-aws github first")?;
+    let mut ours = installed.repositories.into_iter();
+    let ours = ours.find(|r| r.full_name.eq_ignore_ascii_case(name));
+    ours.ok_or_else(|| format!("the App isn't installed on {name}"))
+}
+
+#[derive(Args)]
+pub struct SecretOptions {
+    /// The repository, such as someone/thing
+    name: String,
+    /// Give this secret a value, or a new one. It asks for the value, or reads
+    /// it from a file with `< file`
+    #[arg(long, value_name = "SECRET", value_parser = is_secret)]
+    set: Option<String>,
+    /// Remove this one. AWS can still restore it for 30 days
+    #[arg(long, value_name = "SECRET", value_parser = is_secret, conflicts_with = "set")]
+    remove: Option<String>,
+}
+
+fn is_secret(text: &str) -> Result<String> {
+    let id = pipeline_ir::Id::try_from(text.to_string()).map_err(|e| e.to_string())?;
+    Ok(id.to_string())
+}
+
+/// Names the secrets that a repository's jobs can have, after any change.
+pub fn secret(place: &Place, options: &SecretOptions) -> Result<()> {
+    owner(std::slice::from_ref(&options.name))?;
+    check_account(place)?;
+    let region = &place.region;
+    let ours = installed(region, &options.name)?;
+    if let Some(name) = &options.set {
+        let value = value_of(name)?;
+        let key = limits::secret_key(ours.id, name);
+        match secret_there(region, &key)? {
+            Some(removed) => {
+                if removed {
+                    aws(
+                        region,
+                        &["secretsmanager", "restore-secret", "--secret-id", &key],
+                    )?;
+                }
+                put(region, &key, &value)?;
+            }
+            None => {
+                let create = ["secretsmanager", "create-secret", "--name", &key];
+                let from = ["--secret-string", "file:///dev/stdin", "--query", "Name"];
+                aws_given(region, &[&create[..], &from].concat(), &value)?;
+            }
+        }
+    }
+    if let Some(name) = &options.remove {
+        let key = limits::secret_key(ours.id, name);
+        if secret_there(region, &key)? != Some(false) {
+            return Err(format!("{} has no secret '{name}'", ours.full_name));
+        }
+        remove_secret(region, &key)?;
+    }
+    let all = secrets(region, &limits::secret_key(ours.id, ""))?;
+    match &all[..] {
+        [] => println!("{} has no secrets", ours.full_name),
+        all => println!("{} has: {}", ours.full_name, all.join(", ")),
+    }
+    Ok(())
+}
+
+/// What someone types, or what is in a file. It's never an argument, which any
+/// program could read and the shell would remember.
+fn value_of(name: &str) -> Result<String> {
+    let mut value = String::new();
+    let mut from = std::io::stdin();
+    let read = match from.is_terminal() {
+        true => {
+            eprint!("{name} (it will be seen here): ");
+            from.read_line(&mut value)
+        }
+        false => from.read_to_string(&mut value),
+    };
+    read.map_err(|e| format!("can't read the value: {e}"))?;
+    // Every editor ends a file with a new line, which is not part of it.
+    let value = value.trim_end_matches(['\r', '\n']);
+    match value.trim().is_empty() {
+        true => Err("no value was given".into()),
+        false => Ok(value.into()),
+    }
+}
+
+/// Nothing if there never was one, or whether it has been removed.
+fn secret_there(region: &str, key: &str) -> Result<Option<bool>> {
+    let filter = format!("Key=name,Values={key}");
+    let query = format!("SecretList[?Name=='{key}'].[Name, DeletedDate]");
+    let list = [
+        "secretsmanager",
+        "list-secrets",
+        "--include-planned-deletion",
+    ];
+    let found = aws(
+        region,
+        &[&list[..], &["--filters", &filter, "--query", &query]].concat(),
+    )?;
+    let mut words = found.split_whitespace();
+    Ok(words
+        .next()
+        .map(|_| words.next().is_some_and(|date| date != "None")))
+}
+
+fn remove_secret(region: &str, key: &str) -> Result<()> {
+    let delete = ["secretsmanager", "delete-secret", "--secret-id", key];
+    let kept = ["--recovery-window-in-days", "30", "--query", "Name"];
+    aws(region, &[&delete[..], &kept].concat()).map(drop)
+}
+
+/// Those that start with this, without it.
+fn secrets(region: &str, start: &str) -> Result<Vec<String>> {
+    let filter = format!("Key=name,Values={start}");
+    let list = ["secretsmanager", "list-secrets", "--filters", &filter];
+    let found = aws(
+        region,
+        &[&list[..], &["--query", "SecretList[].[Name]"]].concat(),
+    )?;
+    let names = found.split_whitespace();
+    let names = names.filter_map(|name| name.strip_prefix(start));
+    let mut names: Vec<String> = names.map(String::from).collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Removes every secret that anyone gave for their jobs.
+pub fn remove_secrets(region: &str) -> Result<()> {
+    for name in secrets(region, limits::SECRETS)? {
+        eprintln!("removing the secret {name}");
+        remove_secret(region, &format!("{}{name}", limits::SECRETS))?;
+    }
+    Ok(())
+}
+
 /// Shows a repository's settings, after any change that was asked for.
 pub fn repository(place: &Place, options: &RepositoryOptions) -> Result<()> {
     let name = &options.name;
@@ -221,12 +361,7 @@ pub fn repository(place: &Place, options: &RepositoryOptions) -> Result<()> {
     }
     check_account(place)?;
     let region = &place.region;
-    let secret = stack_output(region, "storage", GITHUB_KEY)?;
-    let kept = read(region, &secret)?.and_then(|kept: Kept| kept.installed);
-    let installed = kept.ok_or("there is no App yet; run pipe-aws github first")?;
-    let mut ours = installed.repositories.iter();
-    let ours = ours.find(|r| r.full_name.eq_ignore_ascii_case(name));
-    let ours = ours.ok_or_else(|| format!("the App isn't installed on {name}"))?;
+    let ours = installed(region, name)?;
 
     let table = stack_output(region, "storage", "Table")?;
     let key = json!({

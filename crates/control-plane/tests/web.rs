@@ -727,3 +727,39 @@ async fn a_repositorys_limits_hold_for_what_is_started_by_hand() {
     assert_eq!(start.status, 404);
     assert!(all.runs().await.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn only_the_default_branch_gets_secrets_by_hand() {
+    let (pages, ann, _) = pressed().await;
+    let all = &pages.all;
+    let mut made = pipeline(|p| {
+        p.on_request();
+        let key = p.secret("deploy-key", "Lets it publish");
+        let job = p.job("send", Machine::linux(Arch::Any));
+        job.run("a", "true").env("KEY", &key);
+    });
+    made["name"] = "release".into();
+    all.push("main", &all.commit("1", &[made.clone()]));
+    all.push("side", &all.commit("2", &[made]));
+    all.look().await;
+    for (branch, status) in [
+        ("", "dispatched"),
+        ("main", "dispatched"),
+        ("side", "failed"),
+    ] {
+        let more = format!("&branch={branch}");
+        let got = pages
+            .press("/start", "See its pipelines", &more, &ann)
+            .await;
+        all.settle().await;
+        let got = pages.press(&got.to, "Start release", "", &ann).await;
+        all.settle().await;
+        let run = got.to.split("run=").nth(1).unwrap();
+        assert_eq!(
+            all.run(run).await["jobs"]["send"]["status"],
+            status,
+            "{branch}"
+        );
+    }
+}

@@ -77,7 +77,17 @@ enum Action {
         #[command(flatten)]
         options: connect::WebOptions,
     },
-    /// Delete the platform, with every run and image it has
+    /// Name the secrets that a repository's jobs can have, or change one
+    ///
+    /// Anyone who can push to its default branch can use them. Each costs about
+    /// $0.40 a month. Their values are never shown.
+    Secret {
+        #[command(flatten)]
+        place: Place,
+        #[command(flatten)]
+        options: connect::SecretOptions,
+    },
+    /// Delete the platform, with every run, image and secret it has
     Destroy {
         #[command(flatten)]
         place: Place,
@@ -214,6 +224,7 @@ fn main() -> ExitCode {
         Action::Github { place, options } => connect::connect(&place, &options),
         Action::Repository { place, options } => connect::repository(&place, &options),
         Action::Web { place, options } => connect::web(&place, &options),
+        Action::Secret { place, options } => connect::secret(&place, &options),
         Action::Destroy { place } => destroy(&place),
     };
     match done {
@@ -538,6 +549,7 @@ fn destroy(place: &Place) -> Result<()> {
         }
         remove(&place.region, "storage")?;
     }
+    connect::remove_secrets(&place.region)?;
     remove(BUDGET_REGION, "budget")?;
     // CloudFormation deleted the others with this one's role.
     remove(&place.region, "deployer")

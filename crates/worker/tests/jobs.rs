@@ -107,3 +107,92 @@ async fn a_job_stops_when_told_or_when_its_machine_is_going() {
     assert_eq!(ended["reason"], "AWS took its machine back");
     assert!(began.elapsed() < Duration::from_secs(20));
 }
+
+/// Says that GitHub started a run, and whether of the default branch.
+async fn from_github(world: &world::World, run: &str, repository: u64, trusted: bool) {
+    use aws_sdk_dynamodb::types::AttributeValue::S;
+    let origin = json!({
+        "repository": repository, "head": "0".repeat(40), "event": "push",
+        "pull_request": null, "trusted": trusted,
+    });
+    let update = aws_sdk_dynamodb::Client::new(&world.aws.config).update_item();
+    let update = update.table_name(&world.aws.settings.table);
+    let update = update.key("pk", S(format!("RUN#{run}")));
+    let update = update.key("sk", S("RUN".into()));
+    let update = update.update_expression("SET origin = :o");
+    let update = update.expression_attribute_values(":o", S(origin.to_string()));
+    update.send().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_job_gets_only_the_secrets_that_it_names() {
+    let world = world("secrets").await;
+    // Other tests share the stand-in, and this repository is only here.
+    let secrets = aws_sdk_secretsmanager::Client::new(&world.aws.config);
+    for (name, value) in [
+        ("pipe/7001/key", "first-line\nfirst-line-and-more"),
+        ("pipe/7001/other", "not-for-this-job"),
+        ("pipe/7002/key", "of-another-repository"),
+    ] {
+        let create = secrets.create_secret().name(name);
+        create.secret_string(value).send().await.unwrap();
+    }
+    let one = pipeline(|p| {
+        p.on_request();
+        let key = p.secret("key", "What it needs");
+        let other = p.secret("other", "For another job");
+        let missing = p.secret("missing", "Nobody gave it");
+        let uses = p.job("uses", Machine::linux(Arch::Any));
+        uses.run("a", "[ ${#KEY} = 30 ]; echo \"it is $KEY\"; env")
+            .env("KEY", &key);
+        uses.run("b", "[ -z \"${KEY-}\" ]; echo nothing here");
+        let later = p.job("later", Machine::linux(Arch::Any));
+        later.run("a", "true").env("KEY", &other);
+        let none = p.job("none", Machine::linux(Arch::Any));
+        none.run("a", "true").env("KEY", &missing);
+    });
+    let run = &world.submit(one, &[]).await;
+    from_github(&world, run, 7001, true).await;
+    let ended = world.work(run, "uses").await;
+    let log = world.log(run, "uses").await.join("\n");
+    assert_eq!(ended["status"], "succeeded", "{log}");
+    assert!(log.contains("it is ***\n***"), "{log}");
+    for secret in ["first-line", "and-more", "not-for-this-job", "of-another"] {
+        assert!(!log.contains(secret), "{log}");
+    }
+    let ended = world.work(run, "none").await;
+    assert_eq!(ended["status"], "broken");
+    let why = ended["reason"].as_str().unwrap();
+    assert!(why.contains("secret 'missing'"), "{why}");
+
+    // It was let in, and is still given nothing if the run isn't trusted.
+    world.schedule(run).await;
+    from_github(&world, run, 7001, false).await;
+    let first = json!({ "attempt": 1, "lost": 0, "failed": 0 });
+    let ended = world.attempt(run, "later", &first).await.0;
+    assert_eq!(ended["status"], "broken");
+    let why = ended["reason"].as_str().unwrap();
+    assert!(why.contains("default branch"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn a_run_that_only_says_it_is_of_main_gets_no_secrets() {
+    let world = world("claims").await;
+    let one = pipeline(|p| {
+        p.on_request();
+        let key = p.secret("key", "What it needs");
+        p.job("uses", Machine::linux(Arch::Any))
+            .run("a", "true")
+            .env("KEY", &key);
+    });
+    let with = json!({ "project": "github.com/someone/thing", "branch": "main" });
+    let run = &world.submit_with(one, &[], with).await;
+    world.schedule(run).await;
+    let there = world
+        .api("GET /runs/{run}", json!({ "run": run }), json!({}))
+        .await;
+    assert_eq!(there["jobs"]["uses"]["status"], "failed", "{there}");
+    assert_eq!(there["status"], "failed");
+}

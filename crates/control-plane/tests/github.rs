@@ -850,3 +850,51 @@ async fn without_a_secret_nobody_can_sign() {
     let old = connected::signed("one", "push", "a", &body);
     assert_eq!(status(&old).await, 401);
 }
+
+/// One whose second job asks for a secret.
+fn publishes() -> Value {
+    named("ci", |p| {
+        p.on_push(["main", "side"]).on_pull_request().on_request();
+        let key = p.secret("deploy-key", "Lets it publish");
+        let build = job(p, "build");
+        let publish = job(p, "publish");
+        publish.needs(&build);
+        publish.run("b", "true").env("KEY", &key);
+        job(p, "after").needs(&publish);
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a stand-in for AWS"]
+async fn only_the_default_branch_gets_secrets() {
+    let all = connected(LIMITS).await;
+    let commits = ["1", "2", "3"].map(|n| all.commit(n, &[publishes()]));
+    all.push("main", &commits[0]);
+    all.push("side", &commits[1]);
+    let pull = ready(9, &"4".repeat(40), &commits[2]);
+    all.pull(pull);
+    all.look().await;
+    let runs = all.runs().await;
+    assert_eq!(runs.len(), 3);
+    for run in runs {
+        let id = run["run"].as_str().unwrap();
+        all.end(id, "build", "succeeded").await;
+        all.settle().await;
+        let run = all.run(id).await;
+        let publish = &run["jobs"]["publish"];
+        if run["commit"] == commits[0] {
+            assert_eq!(publish["status"], "dispatched", "{run}");
+            continue;
+        }
+        // It had no machine, and nothing goes on after it.
+        assert_eq!(publish["status"], "failed", "{run}");
+        let why = publish["reason"].as_str().unwrap();
+        assert!(why.contains("default branch"), "{why}");
+        assert_eq!(run["jobs"]["after"]["status"], "skipped");
+        assert_eq!(run["status"], "failed");
+        let started = all.started().await;
+        assert!(!started.contains(&(id.to_string(), "publish".into())));
+    }
+    let shown = all.shows(&"4".repeat(40)).join("\n");
+    assert!(shown.contains("publish (pull request): failure"), "{shown}");
+}

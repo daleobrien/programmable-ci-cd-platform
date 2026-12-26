@@ -475,3 +475,23 @@ fn a_provider_that_is_there_already_is_left_alone() {
         "Provider"
     );
 }
+
+#[test]
+fn only_what_answers_machines_can_read_secrets_for_jobs() {
+    let theirs = |text: &str| text.contains("secret:pipe/");
+    let control = control(&LIMITS);
+    for (name, role) in of_type(&control, "AWS::IAM::Role") {
+        let text = role.to_string();
+        assert_eq!(theirs(&text), name == "WorkerRole", "{name}");
+        if name == "WorkerRole" {
+            // Nor can it read the platform's own.
+            assert!(!text.contains("github-") && !text.contains("web-sign-in"));
+        }
+    }
+    let template = the_deployer();
+    for (name, role) in of_type(&template, "AWS::IAM::Role") {
+        assert!(!theirs(&role.to_string()), "{name}");
+    }
+    let boundary = template["Resources"]["Boundary"].to_string();
+    assert!(theirs(&boundary));
+}

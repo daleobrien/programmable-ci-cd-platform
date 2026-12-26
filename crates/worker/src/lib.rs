@@ -73,6 +73,11 @@ struct Assignment {
     parameters: std::collections::BTreeMap<Id, Scalar>,
     attempt: u64,
     use_caches: bool,
+    #[serde(default)]
+    secrets: std::collections::BTreeMap<Id, String>,
+    /// Why it can't be done at all, if so.
+    #[serde(default)]
+    refused: Option<String>,
     /// Why not, if so.
     keeps_no_caches: Option<String>,
 }
@@ -119,7 +124,7 @@ pub fn work(settings: &Settings) -> Result<(), String> {
             branch: assignment.branch,
             parameters: assignment.parameters,
         },
-        secrets: Default::default(),
+        secrets: assignment.secrets,
         run_id: run.into(),
         commit: assignment.commit,
         attempt: assignment.attempt,
@@ -127,7 +132,7 @@ pub fn work(settings: &Settings) -> Result<(), String> {
         bring: None,
         begun: Arc::default(),
     };
-    let not_kept = assignment.keeps_no_caches;
+    let (not_kept, refused) = (assignment.keeps_no_caches, assignment.refused);
 
     let api = Api::new(&settings.url, &format!("{run}.{job}.{token}"));
     let stop = Stop::default();
@@ -136,7 +141,16 @@ pub fn work(settings: &Settings) -> Result<(), String> {
         scope.spawn(|| stay_in_touch(&api, settings.heartbeat, &stop, &over));
         scope.spawn(|| watch_for_notice(&settings.metadata, &stop, &notices, &over));
         let logs = Logs::start(api.clone());
-        let mut report = attempt(&api, single, not_kept, &stop, &notices, &logs);
+        let mut report = match refused {
+            None => attempt(&api, single, not_kept, &stop, &notices, &logs),
+            Some(reason) => {
+                logs.say(&format!("== {reason}"));
+                Report {
+                    status: BROKEN,
+                    reason,
+                }
+            }
+        };
         if notices.going() && report.status != "succeeded" {
             report = lost("AWS took its machine back".into());
             logs.say(&report.reason);

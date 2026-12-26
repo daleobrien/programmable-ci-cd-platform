@@ -35,6 +35,8 @@ struct Target {
     head: String,
     branch: String,
     pull_request: Option<u64>,
+    /// Whether it's the default branch.
+    trusted: bool,
 }
 
 /// What came of the commit that was last seen there.
@@ -144,13 +146,17 @@ pub(crate) async fn look(platform: &Platform, hub: &Hub, repository: &Named) -> 
         return Ok(());
     };
     let asked = token.clone();
-    let found = blocking(move || Ok((asked.branches()?, asked.pull_requests()?)));
-    let Some((branches, pulls)) = now_or_later(found.await?)? else {
+    let found = blocking(move || {
+        let default = asked.default_branch()?;
+        Ok((default, asked.branches()?, asked.pull_requests()?))
+    });
+    let Some((default, branches, pulls)) = now_or_later(found.await?)? else {
         return Ok(());
     };
     let branches = branches.into_iter().map(|branch| Target {
         name: format!("REF#branch {}", branch.name),
         head: branch.commit,
+        trusted: branch.name == default,
         branch: branch.name,
         pull_request: None,
     });
@@ -161,6 +167,7 @@ pub(crate) async fn look(platform: &Platform, hub: &Hub, repository: &Named) -> 
         head: pull.head,
         branch: String::new(),
         pull_request: Some(pull.number),
+        trusted: false,
     });
     let targets: Vec<Target> = branches.chain(pulls).collect();
 
@@ -335,6 +342,7 @@ impl New<'_> {
             head: target.head.clone(),
             event: Happened::Evaluate,
             pull_request: target.pull_request,
+            trusted: false,
         };
         let project = project(repository);
         let pipelines = match evaluate(platform, origin.clone(), &project, commit, pipe).await? {
@@ -374,6 +382,7 @@ impl New<'_> {
                         Some(_) => Happened::PullRequest,
                         None => Happened::Push,
                     },
+                    trusted: target.trusted,
                     ..origin.clone()
                 },
             };

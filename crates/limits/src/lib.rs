@@ -27,6 +27,15 @@ pub const KEPT_DAYS: [u64; 5] = [7, 14, 30, 90, 365];
 /// A run can be run again for this long after it was first started.
 pub const DAYS_SOURCES_ARE_KEPT: u64 = 30;
 
+/// What the name of every secret for a job starts with, in Secrets Manager.
+/// The platform's own have no `/`.
+pub const SECRETS: &str = "pipe/";
+
+/// Where one is, by its repository's number and what jobs call it.
+pub fn secret_key(repository: u64, name: &str) -> String {
+    format!("{SECRETS}{repository}/{name}")
+}
+
 /// What a repository may do here. Anyone who can push to it can use all of it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

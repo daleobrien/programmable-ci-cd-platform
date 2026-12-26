@@ -56,6 +56,7 @@ const WORKING: &str = r#"case "$*" in
     *OutputKey*Table*) echo the-table;;
     *OutputKey*pipe-machines*|*pipe-machines*OutputKey*) echo a-value;;
     *describe-instances*) echo i-1 i-2;;
+    *list-secrets*) echo pipe/7/deploy-key;;
     *OutputKey*Url*) echo https://the-api;;
     *OutputKey*Settings*) echo '{"alert_email":"saved@example.com","monthly_dollars":20,"github_subject":"repo:a@1/b@2","max_jobs":3,"max_jobs_per_run":2,"max_cpus":16,"max_job_hours":5}';;
     *OutputKey*Changer*) echo the-changer;;
@@ -110,6 +111,8 @@ fn deleting_stops_what_acts_first_and_the_deployer_last() {
             "cloudformation list-stacks",
             "cloudformation delete-stack --stack-name pipe-storage",
             "cloudformation wait stack-delete-complete --stack-name pipe-storage",
+            "secretsmanager list-secrets",
+            "secretsmanager delete-secret --secret-id pipe/7/deploy-key --recovery-window-in-days 30",
             "cloudformation list-stacks",
             "cloudformation delete-stack --stack-name pipe-budget --region us-east-1",
             "cloudformation wait stack-delete-complete --stack-name pipe-budget",
@@ -124,6 +127,7 @@ fn deleting_stops_what_acts_first_and_the_deployer_last() {
 #[test]
 fn deleting_what_is_not_there_does_nothing() {
     let none = WORKING.replace("echo 1;", "echo 0;");
+    let none = none.replace("echo pipe/7/deploy-key;", "true;");
     let (worked, error, log) = Fake::new("nothing", &none).run(&["destroy"]);
     assert!(worked, "{error}");
     assert!(

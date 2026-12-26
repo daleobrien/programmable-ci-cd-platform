@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::files::source_key;
 use crate::launcher::SPARE_SECONDS;
 use crate::recorder::Tries;
+use crate::secrets;
 use crate::store::{Admission, run_at};
 use crate::{Job, JobStatus, Platform, Result, Run, RunStatus, aws, hash};
 
@@ -243,6 +244,14 @@ async fn step(
                 // the same: how earlier jobs ended doesn't change.
                 platform.skip(id, name, &why).await?;
                 job.status = JobStatus::Skipped;
+            }
+            // Before it has a machine. What gives secrets out checks this too.
+            if job.status == JobStatus::Pending
+                && secrets::kept_from(run, &pipeline.jobs[name])
+                && pipeline.next(name, &before, &start) == Next::Run
+            {
+                platform.refuse(id, name, secrets::NOT_HERE).await?;
+                job.status = JobStatus::Failed;
             }
         }
         if ended(&jobs).len() == before.len() {
