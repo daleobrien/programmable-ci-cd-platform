@@ -1294,7 +1294,7 @@ Everything here is built, and Phase 6 is done but for what has only been tried a
 
 ### Phase 7 — Runs started by GitHub
 
-**Status:** planned on 26 December 2026. Step 0 is done. Steps 1 to 5 are deployed, and work with a small private repository. The buttons have yet to be pressed there. It replaces an earlier plan for this phase, in which our machines ran GitHub's own runner.
+**Status:** planned on 26 December 2026. Step 0 is done. Steps 1 to 5 are deployed, and work with a small private repository. Running jobs again works there too. "Cancel" is untested on real GitHub. It replaces an earlier plan for this phase, in which our machines ran GitHub's own runner.
 
 **What it is for**
 
@@ -1359,9 +1359,9 @@ Each is useful, tested and committed before the next.
 0. **Try the App by hand.** *Done on 26 December 2026, but for a pull request from a fork, which needs a second account. What it showed is below.*
 1. **Create the App and a client for GitHub.** *Built on 26 December 2026. The client has read the trial repository. The command has made an App only from a stand-in for GitHub.* `pipe-aws github` prints what to approve, and stores the keys without showing them. It goes no further if the App can see a repository that was not named, as GitHub's page offers all of them. The client makes tokens, lists branches and pull requests, and fetches source.
 2. **Evaluate `.pipe` on a machine**, and keep the answer. *[Built](docs/aws.md#which-pipelines-a-commit-has) on 26 December 2026, and tested only against Moto.* eCad's names `pipeline-api` by its path on disk, so it must name a commit of this repository instead.
-3. **Start runs by looking every 5 minutes**, with a repository's settings and limits. *[Built](docs/aws.md#runs-started-by-a-push) on 26 December 2026, and tested only against stand-ins. It changes what roles may do, so `install.sh` must be run before it is pushed.* *From here a push starts a run, up to 5 minutes late.*
-4. **Show results on GitHub**, with "Re-run", and buttons to cancel a job and to run one again. Before acting on a press, ask GitHub whether that person can write to the repository. *[Built](docs/aws.md#results-on-github) on 26 December 2026, and tested only against stand-ins. From here it can be used without a web page.*
-5. **Add the webhook**, to take the wait away. *[Built](docs/aws.md#who-can-call-the-webhook) on 26 December 2026, and tested only against stand-ins. It adds a secret, so `install.sh` must be run before it is pushed.*
+3. **Start runs by looking every 5 minutes**, with a repository's settings and limits. *[Built](docs/aws.md#runs-started-by-a-push) on 26 December 2026, and works on real GitHub.* *From here a push starts a run, up to 5 minutes late.*
+4. **Show results on GitHub**, with "Re-run", and buttons to cancel a job and to run one again. Before acting on a press, ask GitHub whether that person can write to the repository. *[Built](docs/aws.md#results-on-github) on 26 December 2026, and works on real GitHub, except that "Cancel" is untested there. From here it can be used without a web page.*
+5. **Add the webhook**, to take the wait away. *[Built](docs/aws.md#who-can-call-the-webhook) on 26 December 2026, and works on real GitHub.*
 6. **Use it for eCad's Linux jobs**, beside its workflow until both agree. *Needs the owner's approval, as it changes eCad's repository.*
 7. **Add the web pages**, to read only: runs, a run's graph and jobs, logs, the queue, and what is in use. Sign in with GitHub. The API must first be able to list runs.
 8. **Add buttons to them:** cancel, run again, pause, and start a pipeline by hand with its parameters.

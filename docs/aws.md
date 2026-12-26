@@ -196,7 +196,7 @@ GitHub calls the platform's webhook, `POST /github`, when something is pushed or
 
 ### Results on GitHub
 
-Each job has a check on the commit, such as `ci / build`, that changes as the job goes. A pull request's say `(pull request)` after that. Another, `pipe`, says which pipelines were started, or why none could be. **The checks work on real GitHub.** The buttons have been tested only against a stand-in.
+Each job has a check on the commit, such as `ci / build`, that changes as the job goes. A pull request's say `(pull request)` after that. Another, `pipe`, says which pipelines were started, or why none could be. **The checks work on real GitHub.** So does running jobs again, which took 20 to 30 seconds from the press to the job running. **"Cancel" is untested there**: it has only been pressed on a stand-in for GitHub.
 
 - **A job that failed shows the end of its log**, up to 60,000 characters. On a public repository, anyone can read that.
 - A job that may fail, and does, is shown as neutral.
