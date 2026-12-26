@@ -2,12 +2,9 @@
 
 use pipeline_ir::{Environment, Os, Pipeline, Problem, Value};
 
-use crate::files::{KEPT_DAYS, kept_days};
+use crate::files::kept_days;
 use crate::store::MOST_JOBS;
-use crate::{Limits, machines};
-
-/// Of each kind. Every one can cost as much as the first try.
-pub const MOST_RETRIES: u64 = 5;
+use crate::{KEPT_DAYS, Limits, MOST_RETRIES, machines};
 
 /// Everything that stops a checked pipeline from running here.
 pub fn check(pipeline: &Pipeline, limits: &Limits) -> Vec<Problem> {

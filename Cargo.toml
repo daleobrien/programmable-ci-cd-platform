@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/backend-github", "crates/cli", "crates/control-plane", "crates/executor-local", "crates/github", "crates/infrastructure", "crates/links", "crates/pipeline-api", "crates/pipeline-ir", "crates/worker"]
+members = ["crates/backend-github", "crates/cli", "crates/control-plane", "crates/executor-local", "crates/github", "crates/infrastructure", "crates/limits", "crates/links", "crates/pipeline-api", "crates/pipeline-ir", "crates/worker"]
 
 [workspace.package]
 version = "0.1.0"

@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use control_plane::KEPT_DAYS;
+use limits::KEPT_DAYS;
 
 use crate::{
     DAYS_CACHES_ARE_KEPT, DAYS_CHECKPOINTS_ARE_KEPT, DAYS_PIPELINES_ARE_KEPT,

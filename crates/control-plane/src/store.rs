@@ -35,8 +35,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use pipeline_ir::{Concurrency, Ended, Id, Pipeline, Scalar};
 use serde::{Deserialize, Serialize};
 
-use crate::repositories::{Repository, repository_key};
-use crate::{Error, Platform, Result, aws, hash, machines};
+use crate::{Error, Platform, Repository, Result, aws, hash, machines, repository_key};
 
 /// DynamoDB changes at most 100 items at once, and the run and its group are
 /// two.

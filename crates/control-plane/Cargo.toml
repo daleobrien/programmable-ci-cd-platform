@@ -20,6 +20,7 @@ base64 = "0.22"
 flate2 = "1"
 getrandom = "0.3"
 github = { path = "../github" }
+limits = { path = "../limits" }
 links = { path = "../links" }
 lambda_runtime = "1"
 pipeline-api = { path = "../pipeline-api" }

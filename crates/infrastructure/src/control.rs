@@ -18,7 +18,7 @@ const GITHUB_SECONDS: u32 = 300;
 const SILENCE_SECONDS: u32 = 240;
 
 /// Retries of a job, for each reason, and the first try.
-const MOST_TRIES: u64 = 2 * control_plane::MOST_RETRIES + 1;
+const MOST_TRIES: u64 = 2 * limits::MOST_RETRIES + 1;
 
 /// What comes from the machines stack. As parameters, because AWS won't
 /// change an export while another stack uses it, and images do change.

@@ -19,8 +19,8 @@ mod machines;
 mod storage;
 
 pub use control::{FROM_MACHINES, control};
-pub use control_plane::Limits;
 pub use deployer::deployer;
+pub use limits::Limits;
 pub use machines::machines;
 pub use storage::{budget, storage};
 

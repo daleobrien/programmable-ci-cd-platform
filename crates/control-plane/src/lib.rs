@@ -48,26 +48,12 @@ use aws_sdk_s3::config::RequestChecksumCalculation;
 use pipeline_ir::{Id, Pipeline};
 use serde_json::{Value, json};
 
-pub use check::MOST_RETRIES;
 pub use check::check;
-pub use files::KEPT_DAYS;
-pub use repositories::{Repository, repository_key};
+pub use limits::{KEPT_DAYS, Limits, MOST_RETRIES, Repository, repository_key};
 pub use store::{Job, JobStatus, Priority, Run, RunStatus};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;
-
-/// What stops the platform from spending without end.
-#[derive(Clone, Debug)]
-pub struct Limits {
-    /// Jobs at once, for every run together.
-    pub jobs: u64,
-    pub jobs_per_run: u64,
-    /// CPUs at once, for every run together.
-    pub cpus: u64,
-    /// The longest timeout a job may have.
-    pub job_hours: u64,
-}
 
 #[derive(Clone, Debug)]
 pub struct Settings {

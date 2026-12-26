@@ -15,44 +15,11 @@
 //! at a time for a repository.
 
 use aws_sdk_dynamodb::types::AttributeValue;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 use crate::store::{get, text};
-use crate::{Platform, Result, aws};
-
-/// What a repository may do here. Anyone who can push to it can use all of it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Repository {
-    /// Whether pushes and pull requests start anything.
-    pub enabled: bool,
-    /// Jobs at once.
-    pub jobs: u64,
-    /// CPUs at once, so also the most that one job can have.
-    pub cpus: u64,
-    /// The longest timeout that a job may have.
-    pub job_hours: u64,
-    /// Jobs that aren't to run here, each as `pipeline.job`.
-    pub leave_out: Vec<String>,
-}
-
-impl Default for Repository {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            jobs: 4,
-            cpus: 16,
-            job_hours: 2,
-            leave_out: Vec::new(),
-        }
-    }
-}
-
-/// Where a repository's items are.
-pub fn repository_key(id: u64) -> String {
-    format!("REPO#{id}")
-}
+use crate::{Platform, Repository, Result, aws, repository_key};
 
 impl Platform {
     pub(crate) async fn repository(&self, id: u64) -> Result<Repository> {

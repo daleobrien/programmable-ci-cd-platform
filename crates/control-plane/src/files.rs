@@ -8,10 +8,7 @@ use pipeline_ir::{Id, Output};
 use serde_json::{Value, json};
 
 use crate::store::Run;
-use crate::{Platform, Result, aws, hash};
-
-/// How long outputs can be kept. The bucket has a rule for each.
-pub const KEPT_DAYS: [u64; 5] = [7, 14, 30, 90, 365];
+use crate::{KEPT_DAYS, Platform, Result, aws, hash};
 
 /// Long enough to move 5 GB, the most that one upload can be.
 const LINK_LASTS: Duration = Duration::from_secs(3600);

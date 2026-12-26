@@ -7,9 +7,9 @@
 use std::time::{Duration, Instant};
 
 use clap::Args;
-use control_plane::Repository;
 use github::{App, Installed, Kept};
 use infrastructure::{GITHUB_HOOK, GITHUB_KEY};
+use limits::Repository;
 use links::Refused;
 use serde_json::json;
 use tiny_http::{Header, Response, Server};
@@ -82,7 +82,7 @@ pub fn repository(place: &Place, options: &RepositoryOptions) -> Result<()> {
 
     let table = stack_output(region, "storage", "Table")?;
     let key = json!({
-        "pk": { "S": control_plane::repository_key(ours.id) },
+        "pk": { "S": limits::repository_key(ours.id) },
         "sk": { "S": "SETTINGS" },
     });
     let named = ["--table-name", table.as_str()];

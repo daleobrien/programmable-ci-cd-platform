@@ -1021,7 +1021,7 @@ programmable-ci/
 └── Cargo.toml
 ```
 
-This is the eventual shape. `pipeline-ir`, which includes validation and graph logic, exists. So do `pipeline-api`, `executor-local`, `backend-github`, `control-plane`, `infrastructure`, `worker`, `links`, `github`, `cli` and `examples/ecad`. Add others when a phase needs them.
+This is the eventual shape. `pipeline-ir`, which includes validation and graph logic, exists. So do `pipeline-api`, `executor-local`, `backend-github`, `control-plane`, `infrastructure`, `worker`, `limits`, `links`, `github`, `cli` and `examples/ecad`. Add others when a phase needs them.
 
 ---
 

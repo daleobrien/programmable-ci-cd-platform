@@ -79,5 +79,6 @@ has the full list.
 | `backend-github` | Writes GitHub Actions workflows |
 | `control-plane` | The AWS functions: takes runs, starts jobs and records how they end |
 | `worker` | Runs one job on its AWS machine. It has no AWS credentials |
+| `limits` | What the control plane and `infrastructure` must agree on, without the AWS SDKs |
 | `links` | Moves files over the links that the control plane gives |
 | `infrastructure` | Makes the CloudFormation templates, and deploys them |
