@@ -24,8 +24,7 @@ fn main() -> std::process::ExitCode {
         let code = p.source("code");
         let make = p.job("make", Machine::linux(Arch::Any));
         make.input(&code, "code");
-        make.run("say", "cat code/new.txt; ls -A code; mkdir out; echo \"for $WHO\" > out/page")
-            .env("WHO", &who);
+        make.run("say", sh("cat code/new.txt; ls -A code; mkdir out; echo \"for $WHO\" > out/page").env("WHO", &who));
         let page = make.directory("page", "out");
         let take = p.job("take", Machine::linux(Arch::Any));
         take.input(&page, "in").run("look", "cat in/page; exit 4");

@@ -584,7 +584,7 @@ fn release() -> Value {
         let many = p.integer_parameter("many", "How many").default(2);
         let job = p.job("send", Machine::linux(Arch::Any).cpus(4));
         job.timeout(minutes(10));
-        job.run("a", "true").env("TO", &to).env("MANY", &many);
+        job.run("a", sh("true").env("TO", &to).env("MANY", &many));
     });
     made["name"] = "release".into();
     made
@@ -737,7 +737,7 @@ async fn only_the_default_branch_gets_secrets_by_hand() {
         p.on_request();
         let key = p.secret("deploy-key", "Lets it publish");
         let job = p.job("send", Machine::linux(Arch::Any));
-        job.run("a", "true").env("KEY", &key);
+        job.run("a", sh("true").env("KEY", &key));
     });
     made["name"] = "release".into();
     all.push("main", &all.commit("1", &[made.clone()]));

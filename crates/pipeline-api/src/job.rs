@@ -66,6 +66,10 @@ pub(crate) struct Draft {
     infrastructure_loss: Option<u64>,
     backoff_seconds: Option<u64>,
     working_directory: Option<RelPath>,
+    /// The folder that paths start in, if not the workspace.
+    checkout: Option<RelPath>,
+    /// Whether any path has been given, so that a checkout is too late.
+    has_paths: bool,
 }
 
 impl Draft {
@@ -102,6 +106,23 @@ impl Draft {
             infrastructure_loss: None,
             backoff_seconds: None,
             working_directory: None,
+            checkout: None,
+            has_paths: false,
+        }
+    }
+
+    /// A path in the workspace. It starts in the checkout, if there is one,
+    /// and `../` is then the workspace itself.
+    fn path(&mut self, state: &mut State, at: &str, text: &str, place: At) -> RelPath {
+        self.has_paths = true;
+        match &self.checkout {
+            // Left as it is, to be refused as it was written.
+            Some(_) if text.starts_with('/') => state.path(at, text, place),
+            Some(folder) => match text.strip_prefix("../") {
+                Some(beside) => state.path(at, beside, place),
+                None => state.path(at, &format!("{folder}/{text}"), place),
+            },
+            None => state.path(at, text, place),
         }
     }
 
@@ -132,6 +153,9 @@ impl Draft {
 ///
 /// Unless changed it may take an hour, has 10 seconds to stop when cancelled,
 /// and starts again up to twice if its machine is lost.
+///
+/// Every method gives the job back, so a job can be written as one chain. It
+/// is a handle: a copy is the same job.
 #[derive(Clone)]
 pub struct Job {
     pub(crate) owner: Shared,
@@ -139,17 +163,17 @@ pub struct Job {
 }
 
 impl Job {
-    fn edit(&self, change: impl FnOnce(&mut Draft)) -> &Self {
+    fn edit(&self, change: impl FnOnce(&mut Draft)) -> Self {
         self.with(|_, draft, _| change(draft))
     }
 
     /// Changes the job, with the pipeline there to report mistakes to.
-    fn with(&self, change: impl FnOnce(&mut State, &mut Draft, &str)) -> &Self {
+    fn with(&self, change: impl FnOnce(&mut State, &mut Draft, &str)) -> Self {
         let mut state = self.owner.borrow_mut();
         let mut draft = state.jobs.remove(&self.id).expect("a handle's job exists");
         change(&mut state, &mut draft, &format!("jobs.{}", self.id));
         state.jobs.insert(self.id.clone(), draft);
-        self
+        self.clone()
     }
 
     /// Whether something declared elsewhere can be used in this job.
@@ -164,20 +188,49 @@ impl Job {
         false
     }
 
-    pub fn description(&self, text: &str) -> &Self {
+    pub fn description(&self, text: &str) -> Self {
         self.edit(|d| d.job.description = text.into())
+    }
+
+    /// Puts a source in a folder with its name, and starts there: commands run
+    /// in it, and every path given to the job is from it. A path that starts
+    /// with `../` is beside it. This comes before the job's other paths.
+    #[track_caller]
+    pub fn checkout(&self, source: &Source) -> Self {
+        let place = Location::caller();
+        if !self.owns(&source.owner, &format!("source '{}'", source.id), place) {
+            return self.clone();
+        }
+        self.with(|state, draft, at| {
+            if draft.checkout.is_some() {
+                let message = "a job has one checkout; put other sources beside it with `input`";
+                return state.mistake(at, message, place);
+            }
+            if draft.has_paths {
+                let message =
+                    "the checkout must come before the job's other paths, which start there";
+                return state.mistake(at, message, place);
+            }
+            let folder = state.path(at, source.id.as_str(), place);
+            draft.job.inputs.push(ir::Input {
+                from: ir::Origin::Source(source.id.clone()),
+                path: folder.clone(),
+            });
+            draft.working_directory = Some(folder.clone());
+            draft.checkout = Some(folder);
+        })
     }
 
     /// Puts a [`Source`], or another job's [`Output`], at `path` in the
     /// workspace. Taking an output also waits for the job that makes it.
     #[track_caller]
-    pub fn input(&self, from: impl Into<Input>, path: &str) -> &Self {
+    pub fn input(&self, from: impl Into<Input>, path: &str) -> Self {
         let (place, from) = (Location::caller(), from.into());
         if !self.owns(&from.owner, &from.what, place) {
-            return self;
+            return self.clone();
         }
         self.with(|state, draft, at| {
-            let path = state.path(at, path, place);
+            let path = draft.path(state, at, path, place);
             draft.job.inputs.push(ir::Input {
                 from: from.origin,
                 path,
@@ -187,9 +240,9 @@ impl Job {
 
     /// Waits for a job without taking anything from it.
     #[track_caller]
-    pub fn needs(&self, job: &Job) -> &Self {
+    pub fn needs(&self, job: &Job) -> Self {
         if !self.owns(&job.owner, &format!("job '{}'", job.id), Location::caller()) {
-            return self;
+            return self.clone();
         }
         self.edit(|d| {
             if !d.job.needs.contains(&job.id) {
@@ -201,45 +254,55 @@ impl Job {
     /// Where commands run, unless they say otherwise. The workspace itself
     /// if this isn't called.
     #[track_caller]
-    pub fn working_directory(&self, path: &str) -> &Self {
+    pub fn working_directory(&self, path: &str) -> Self {
         let place = Location::caller();
         self.with(|state, draft, at| {
-            draft.working_directory = Some(state.path(at, path, place));
+            draft.working_directory = Some(draft.path(state, at, path, place));
         })
     }
 
-    /// Runs a script with bash, which stops at the first error, unset
-    /// variable or failed pipe. Give it data through [`Action::env`], never
-    /// by building the script from it.
+    /// Adds a command: a script for bash, or an [`sh`] or [`program`] with
+    /// settings of its own.
+    ///
+    /// What follows in the chain is about the job, not the command. So
+    /// `.run("tell", sh("./tell").on_failure())` runs one command after a
+    /// failure, and `.run("tell", "./tell").on_failure()` the whole job.
     #[track_caller]
-    pub fn run(&self, name: &str, script: &str) -> Action {
-        let script = script.into();
-        self.action(name, ir::Command::Shell { script }, Location::caller())
-    }
-
-    /// Runs a program directly, with no shell.
-    #[track_caller]
-    pub fn exec<'a>(&self, name: &str, argv: impl IntoIterator<Item = &'a str>) -> Action {
-        let argv = argv.into_iter().map(String::from).collect();
-        self.action(name, ir::Command::Exec { argv }, Location::caller())
-    }
-
-    fn action(&self, name: &str, command: ir::Command, place: At) -> Action {
-        let mut index = 0;
-        self.with(|state, draft, at| {
-            index = draft.job.actions.len();
-            draft.job.actions.push(ir::Action {
-                id: state.id(at, name, place),
-                command,
-                working_directory: None,
-                env: BTreeMap::new(),
-                run_on: ir::RunOn::Success,
-            });
-        });
-        Action {
-            job: self.clone(),
-            index,
+    pub fn run(&self, name: &str, command: impl Into<Command>) -> Self {
+        let (place, command) = (Location::caller(), command.into());
+        let mut env = Vec::new();
+        for (name, value, place) in command.env {
+            if value
+                .owner
+                .as_ref()
+                .is_none_or(|owner| self.owns(owner, &value.what, place))
+            {
+                env.push((name, value.ir, place));
+            }
         }
+        self.with(|state, draft, at| {
+            let mut action = ir::Action {
+                id: state.id(at, name, place),
+                command: command.ir,
+                working_directory: command
+                    .working_directory
+                    .map(|(path, place)| draft.path(state, at, &path, place)),
+                env: BTreeMap::new(),
+                run_on: command.run_on,
+            };
+            for (name, value, place) in env {
+                match EnvName::try_from(name.clone()) {
+                    Err(problem) => state.mistake(at, problem, place),
+                    Ok(key) => {
+                        if action.env.insert(key, value).is_some() {
+                            let message = format!("action '{}' sets {name} twice", action.id);
+                            state.mistake(at, message, place);
+                        }
+                    }
+                }
+            }
+            draft.job.actions.push(action);
+        })
     }
 
     /// Leaves a file for other jobs, kept for 14 days.
@@ -259,7 +322,7 @@ impl Job {
         self.with(|state, draft, at| {
             let name = state.declare(&format!("{at}.outputs"), name, place);
             let output = ir::Output {
-                path: state.path(at, path, place),
+                path: draft.path(state, at, path, place),
                 kind,
                 retention_days: 14,
             };
@@ -274,21 +337,31 @@ impl Job {
 
     /// Installs the Rust toolchain a `rust-toolchain.toml` names.
     #[track_caller]
-    pub fn toolchain_file(&self, path: &str) -> &Self {
+    pub fn toolchain_file(&self, path: &str) -> Self {
         let place = Location::caller();
-        self.with(|state, draft, at| match &mut draft.job.environment {
-            ir::Environment::Machine { toolchain_files } => {
-                toolchain_files.push(state.path(at, path, place));
-            }
-            ir::Environment::Container { .. } => {
-                state.mistake(at, "a container brings its own toolchain", place);
+        self.with(|state, draft, at| {
+            let path = draft.path(state, at, path, place);
+            match &mut draft.job.environment {
+                ir::Environment::Machine { toolchain_files } => toolchain_files.push(path),
+                ir::Environment::Container { .. } => {
+                    state.mistake(at, "a container brings its own toolchain", place);
+                }
             }
         })
     }
 
+    /// Sets the job up for the Cargo project it checked out: installs the
+    /// toolchain that `rust-toolchain.toml` names, and keeps a
+    /// [`DependencyCache::cargo`] called `cargo`.
+    #[track_caller]
+    pub fn rust_project(&self) -> Self {
+        self.toolchain_file("rust-toolchain.toml")
+            .cache("cargo", DependencyCache::cargo())
+    }
+
     /// Runs in an image, which must be pinned: `name@sha256:...`.
     #[track_caller]
-    pub fn container(&self, image: &str) -> &Self {
+    pub fn container(&self, image: &str) -> Self {
         let place = Location::caller();
         self.with(|state, draft, at| {
             if matches!(&draft.job.environment, ir::Environment::Machine { toolchain_files } if !toolchain_files.is_empty())
@@ -303,14 +376,14 @@ impl Job {
 
     /// Skips the job unless this holds. Called again, every condition must.
     #[track_caller]
-    pub fn when(&self, condition: Condition) -> &Self {
+    pub fn when(&self, condition: Condition) -> Self {
         let place = Location::caller();
         if !condition
             .owners
             .iter()
             .all(|owner| self.owns(owner, "a parameter", place))
         {
-            return self;
+            return self.clone();
         }
         self.edit(|d| {
             d.job.when = Some(match d.job.when.take() {
@@ -321,39 +394,39 @@ impl Job {
     }
 
     /// Runs only if a job before it failed.
-    pub fn on_failure(&self) -> &Self {
+    pub fn on_failure(&self) -> Self {
         self.edit(|d| d.job.run_on = ir::RunOn::Failure)
     }
 
     /// Runs whatever happened before it, unless the run was cancelled.
-    pub fn always(&self) -> &Self {
+    pub fn always(&self) -> Self {
         self.edit(|d| d.job.run_on = ir::RunOn::Always)
     }
 
     /// The run carries on as if the job had succeeded when it fails.
-    pub fn allow_failure(&self) -> &Self {
+    pub fn allow_failure(&self) -> Self {
         self.edit(|d| d.job.allow_failure = true)
     }
 
     /// Says the job changes something outside the run, such as a website.
     /// Local runs leave it out unless asked. It isn't started again if its
     /// machine is lost, and uses On-Demand capacity, unless you say otherwise.
-    pub fn external_effects(&self) -> &Self {
+    pub fn external_effects(&self) -> Self {
         self.edit(|d| d.job.external_effects = true)
     }
 
     /// Uses capacity that isn't taken away part way through.
-    pub fn on_demand(&self) -> &Self {
+    pub fn on_demand(&self) -> Self {
         self.edit(|d| d.capacity = Some(ir::Capacity::OnDemand))
     }
 
     /// Uses Spot capacity where there is some.
-    pub fn spot(&self) -> &Self {
+    pub fn spot(&self) -> Self {
         self.edit(|d| d.capacity = Some(ir::Capacity::SpotPreferred))
     }
 
     #[track_caller]
-    pub fn timeout(&self, limit: Duration) -> &Self {
+    pub fn timeout(&self, limit: Duration) -> Self {
         let place = Location::caller();
         self.with(|state, draft, at| {
             draft.job.timeout_seconds = whole(state, at, limit, place);
@@ -362,7 +435,7 @@ impl Job {
 
     /// How long a cancelled command has to stop.
     #[track_caller]
-    pub fn cancel_grace(&self, limit: Duration) -> &Self {
+    pub fn cancel_grace(&self, limit: Duration) -> Self {
         let place = Location::caller();
         self.with(|state, draft, at| {
             draft.job.cancel_grace_seconds = whole(state, at, limit, place);
@@ -370,18 +443,18 @@ impl Job {
     }
 
     /// How often to start again after losing the machine.
-    pub fn retry_lost_machine(&self, times: u64) -> &Self {
+    pub fn retry_lost_machine(&self, times: u64) -> Self {
         self.edit(|d| d.infrastructure_loss = Some(times))
     }
 
     /// How often to start again after a command fails. Never, unless asked.
-    pub fn retry_failure(&self, times: u64) -> &Self {
+    pub fn retry_failure(&self, times: u64) -> Self {
         self.edit(|d| d.job.retry.command_failure = times)
     }
 
     /// How long to wait before starting again.
     #[track_caller]
-    pub fn retry_after(&self, wait: Duration) -> &Self {
+    pub fn retry_after(&self, wait: Duration) -> Self {
         let place = Location::caller();
         self.with(|state, draft, at| {
             draft.backoff_seconds = Some(whole(state, at, wait, place));
@@ -391,11 +464,11 @@ impl Job {
     /// Saves a folder while the job runs, and puts it back before the next
     /// attempt. The job must cope with a copy taken part way through a write.
     #[track_caller]
-    pub fn checkpoint(&self, path: &str, every: Duration) -> &Self {
+    pub fn checkpoint(&self, path: &str, every: Duration) -> Self {
         let place = Location::caller();
         self.with(|state, draft, at| {
             draft.job.checkpoint = Some(ir::Checkpoint {
-                path: state.path(at, path, place),
+                path: draft.path(state, at, path, place),
                 interval_seconds: whole(state, at, every, place),
             });
         })
@@ -404,19 +477,22 @@ impl Job {
     /// Keeps files between runs to save time. The result must be the same
     /// without them.
     #[track_caller]
-    pub fn cache(&self, name: &str, cache: DependencyCache) -> &Self {
+    pub fn cache(&self, name: &str, cache: DependencyCache) -> Self {
         let place = Location::caller();
         self.with(|state, draft, at| {
             let name = state.declare(&format!("{at}.caches"), name, place);
             let paths = cache.paths.iter().map(|(base, path)| ir::CachePath {
                 base: *base,
-                path: state.path(at, path, place),
+                path: match base {
+                    ir::CacheBase::Home => state.path(at, path, place),
+                    ir::CacheBase::Workspace => draft.path(state, at, path, place),
+                },
             });
             let paths = paths.collect();
             let key_files = cache
                 .key_files
                 .iter()
-                .map(|path| state.path(at, path, place))
+                .map(|path| draft.path(state, at, path, place))
                 .collect();
             draft
                 .job
@@ -427,13 +503,13 @@ impl Job {
 
     /// Lets an earlier result stand in for running the job. This asserts that
     /// the job depends on nothing it doesn't declare.
-    pub fn result_cache(&self) -> &Self {
+    pub fn result_cache(&self) -> Self {
         self.edit(|d| d.job.result_cache = true)
     }
 
     /// Settings only one backend understands.
     #[track_caller]
-    pub fn extension(&self, backend: &str, settings: serde_json::Value) -> &Self {
+    pub fn extension(&self, backend: &str, settings: serde_json::Value) -> Self {
         let place = Location::caller();
         self.with(|state, draft, at| {
             if let Some((id, map)) = state.extension(at, backend, settings, place) {
@@ -508,62 +584,91 @@ impl Output {
     }
 }
 
-/// One command of a job.
-pub struct Action {
-    job: Job,
-    index: usize,
+/// A command for [`Job::run`]. Text alone is a script, as from [`sh`].
+#[derive(Clone)]
+#[must_use = "give it to `Job::run`"]
+pub struct Command {
+    ir: ir::Command,
+    working_directory: Option<(String, At)>,
+    env: Vec<(String, EnvValue, At)>,
+    run_on: ir::RunOn,
 }
 
-impl Action {
-    fn with(&self, change: impl FnOnce(&mut State, &mut ir::Action, &str)) -> &Self {
-        self.job
-            .with(|state, draft, at| change(state, &mut draft.job.actions[self.index], at));
-        self
+/// A script for bash, which stops at the first error, unset variable or failed
+/// pipe. Give it data through [`Command::env`], never by building the script
+/// from it.
+pub fn sh(script: impl Into<String>) -> Command {
+    Command::new(ir::Command::Shell {
+        script: script.into(),
+    })
+}
+
+/// A program and its arguments, run with no shell.
+pub fn program<'a>(argv: impl IntoIterator<Item = &'a str>) -> Command {
+    Command::new(ir::Command::Exec {
+        argv: argv.into_iter().map(String::from).collect(),
+    })
+}
+
+impl Command {
+    fn new(ir: ir::Command) -> Self {
+        Self {
+            ir,
+            working_directory: None,
+            env: Vec::new(),
+            run_on: ir::RunOn::Success,
+        }
     }
 
     /// Sets an environment variable to text, or to a [`Param`], [`Secret`] or
     /// [`Context`](crate::Context) value.
     #[track_caller]
-    pub fn env(&self, name: &str, value: impl Into<EnvValue>) -> &Self {
-        let (place, value) = (Location::caller(), value.into());
-        if let Some(owner) = &value.owner
-            && !self.job.owns(owner, &value.what, place)
-        {
-            return self;
-        }
-        self.with(
-            |state, action, at| match EnvName::try_from(name.to_string()) {
-                Err(problem) => state.mistake(at, problem, place),
-                Ok(key) => {
-                    if action.env.insert(key, value.ir).is_some() {
-                        let message = format!("action '{}' sets {name} twice", action.id);
-                        state.mistake(at, message, place);
-                    }
-                }
-            },
-        )
+    pub fn env(mut self, name: &str, value: impl Into<EnvValue>) -> Self {
+        self.env
+            .push((name.into(), value.into(), Location::caller()));
+        self
     }
 
+    /// Where this command runs, in place of the job's working directory.
     #[track_caller]
-    pub fn working_directory(&self, path: &str) -> &Self {
-        let place = Location::caller();
-        self.with(|state, action, at| {
-            action.working_directory = Some(state.path(at, path, place));
-        })
+    pub fn working_directory(mut self, path: &str) -> Self {
+        self.working_directory = Some((path.into(), Location::caller()));
+        self
     }
 
     /// Runs only if a command before it failed.
-    pub fn on_failure(&self) -> &Self {
-        self.with(|_, action, _| action.run_on = ir::RunOn::Failure)
+    pub fn on_failure(mut self) -> Self {
+        self.run_on = ir::RunOn::Failure;
+        self
     }
 
     /// Runs whatever happened before it, unless the run was cancelled.
-    pub fn always(&self) -> &Self {
-        self.with(|_, action, _| action.run_on = ir::RunOn::Always)
+    pub fn always(mut self) -> Self {
+        self.run_on = ir::RunOn::Always;
+        self
+    }
+}
+
+impl From<&str> for Command {
+    fn from(script: &str) -> Self {
+        sh(script)
+    }
+}
+
+impl From<&String> for Command {
+    fn from(script: &String) -> Self {
+        sh(script)
+    }
+}
+
+impl From<String> for Command {
+    fn from(script: String) -> Self {
+        sh(script)
     }
 }
 
 /// What an environment variable can be set to.
+#[derive(Clone)]
 pub struct EnvValue {
     ir: ir::Value,
     owner: Option<Shared>,
@@ -622,12 +727,25 @@ impl DependencyCache {
         Self::default()
     }
 
+    /// What Cargo downloads and builds, afresh when `Cargo.lock` or
+    /// `rust-toolchain.toml` changes. For a job that checked out a project
+    /// with both at its top.
+    pub fn cargo() -> Self {
+        Self::new()
+            .home_path(".cargo/registry")
+            .path("target")
+            .key_file("Cargo.lock")
+            .key_file("rust-toolchain.toml")
+    }
+
+    /// Keeps a folder that is in the home folder.
     pub fn home_path(mut self, path: &str) -> Self {
         self.paths.push((ir::CacheBase::Home, path.into()));
         self
     }
 
-    pub fn workspace_path(mut self, path: &str) -> Self {
+    /// Keeps a folder of the job's.
+    pub fn path(mut self, path: &str) -> Self {
         self.paths.push((ir::CacheBase::Workspace, path.into()));
         self
     }

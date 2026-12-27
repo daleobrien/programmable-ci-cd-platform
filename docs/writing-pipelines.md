@@ -24,8 +24,6 @@ pipeline-api = { path = "../../programmable-ci-cd-platform/crates/pipeline-api" 
 The path is to a clone of this repository. Then `.pipe/src/main.rs`:
 
 ```rust
-use std::process::ExitCode;
-
 use pipeline_api::*;
 
 fn main() -> ExitCode {
@@ -37,16 +35,18 @@ fn site(p: &Pipeline) {
     p.extension("github", json!({})); // have `pipe compile` make a workflow
     let code = p.source("code");
 
-    let build = p.job("build", Machine::any());
-    build.input(&code, "code").working_directory("code");
-    build.run("build", "mkdir site && tr a-z A-Z < page.txt > site/index.html");
-    let page = build.directory("page", "code/site");
+    let page = p
+        .job("build", Machine::any())
+        .checkout(&code)
+        .run("build", "mkdir site && tr a-z A-Z < page.txt > site/index.html")
+        .directory("page", "site");
 
     let token = p.secret("deploy-token", "Lets the job publish");
-    let publish = p.job("publish", Machine::any());
-    publish.input(&page, "site").external_effects();
-    publish.when(branch().equals("main"));
-    publish.run("publish", "ls site").env("TOKEN", &token);
+    p.job("publish", Machine::any())
+        .external_effects()
+        .when(branch().equals("main"))
+        .input(&page, "site")
+        .run("publish", sh("ls site").env("TOKEN", &token));
 }
 ```
 
@@ -100,9 +100,23 @@ compares.
 `.cpus(n)`, `.memory_gib(n)` and `.disk_gib(n)`. Unless changed that is 2 CPUs,
 4 GiB of memory and 12 GiB of disk.
 
-Its commands run in order in one workspace, and the first to fail fails the
-job. `run` takes a bash script, which stops at the first error, unset variable
-or failed pipe. `exec` runs a program with no shell.
+A job is written as one chain. Its commands run in order in one workspace, and
+the first to fail fails the job. `run(name, script)` takes a bash script, which
+stops at the first error, unset variable or failed pipe.
+
+A command with settings of its own is an `sh`, or a `program` to run with no
+shell:
+
+```rust
+job.run("build", "make site")
+    .run("sign", sh("./sign site").env("KEY", &key))
+    .run("list", program(["ls", "site"]).working_directory("out"))
+    .run("tell", sh("./tell-someone").on_failure());
+```
+
+What follows `run` in the chain is about the job. So
+`.run("tell", "./tell-someone").on_failure()` would run the whole job only after
+another had failed.
 
 Jobs run at the same time unless one takes another's output or `needs` it. The
 order they are written in means nothing.
@@ -121,6 +135,7 @@ order they are written in means nothing.
 | `on_demand()`, `spot()` | Which AWS capacity to use | Spot, or On-Demand with external effects |
 | `container(image)` | Runs in an image, pinned as `name@sha256:...` | On the machine itself |
 | `toolchain_file(path)` | Installs the Rust that a `rust-toolchain.toml` names | None |
+| `rust_project()` | Uses the checkout's `rust-toolchain.toml`, and caches what Cargo makes | Neither |
 
 ## Files
 
@@ -129,20 +144,28 @@ order they are written in means nothing.
 | `p.source("code")` | The revision that started the run |
 | `p.git_source(name, url, commit)` | Another repository, at one commit |
 | `.keep_git()` | Gives jobs a source's `.git` folder too |
+| `job.checkout(&source)` | Puts a source in a folder with its name, and starts there |
 | `job.input(&from, "path")` | Puts a source, or another job's output, in the workspace |
 | `job.file(name, path)`, `job.directory(name, path)` | Leaves an output for other jobs, kept for 14 days or `.keep_days(n)` |
 | `job.cache(name, cache)` | Keeps folders between runs to save time |
 | `job.checkpoint(path, every)` | Saves a folder as the job runs, for its next attempt |
 
-A cache says what to keep, and which files start it afresh when they change:
+A job's commands run in its checkout, and every path given to the job starts
+there. `../` is beside it, for a second source: `job.input(&corpus, "../corpus")`.
+The checkout comes before the job's other paths. Without one, paths start in
+the workspace.
+
+A cache says what to keep, and which files start it afresh when they change.
+This one is `DependencyCache::cargo()`, which `rust_project()` uses:
 
 ```rust
 job.cache(
     "cargo",
     DependencyCache::new()
         .home_path(".cargo/registry")
-        .workspace_path("code/target")
-        .key_file("code/Cargo.lock"),
+        .path("target")
+        .key_file("Cargo.lock")
+        .key_file("rust-toolchain.toml"),
 );
 ```
 
@@ -167,10 +190,13 @@ script from it:
 ```rust
 let count = p.integer_parameter("count", "How many to make").range(1..=10).default(3);
 let token = p.secret("deploy-token", "Lets the job publish");
-job.run("make", r#"./make "$COUNT""#)
-    .env("COUNT", &count)
-    .env("TOKEN", &token)
-    .env("COMMIT", Context::Commit);
+job.run(
+    "make",
+    sh(r#"./make "$COUNT""#)
+        .env("COUNT", &count)
+        .env("TOKEN", &token)
+        .env("COMMIT", Context::Commit),
+);
 ```
 
 There are also `text_parameter`, which can have `.choices([...])`, and

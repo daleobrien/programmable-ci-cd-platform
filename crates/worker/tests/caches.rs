@@ -21,7 +21,7 @@ fn counts(end: &str) -> Value {
         p.on_request();
         let job = p.job("job", Machine::linux(Arch::Any));
         job.input(&p.source("code"), "code");
-        let cache = DependencyCache::new().workspace_path("code/kept");
+        let cache = DependencyCache::new().path("code/kept");
         job.cache("kept", cache.key_file("code/key"));
         job.run("a", &script);
     })
@@ -115,7 +115,7 @@ fn two_caches(does: &str) -> Value {
         let job = p.job("job", Machine::linux(Arch::Any));
         job.input(&p.source("code"), "code");
         for name in ["one", "two"] {
-            let cache = DependencyCache::new().workspace_path(&format!("code/{name}"));
+            let cache = DependencyCache::new().path(&format!("code/{name}"));
             job.cache(name, cache.key_file("code/key"));
         }
         job.run("a", &script);

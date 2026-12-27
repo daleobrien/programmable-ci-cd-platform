@@ -62,10 +62,10 @@ fn a_job_uses_what_was_put_there_and_leaves_its_outputs() {
         take.input(&source, "code").input(&page, "got");
         take.run(
             "b",
-            "cat code/file got; echo $N $R; mkdir new; echo x > new/y",
-        )
-        .env("N", Context::Attempt)
-        .env("R", Context::RunId);
+            sh("cat code/file got; echo $N $R; mkdir new; echo x > new/y")
+                .env("N", Context::Attempt)
+                .env("R", Context::RunId),
+        );
         take.directory("new", "new");
     });
     let inputs = single.pipeline.jobs[&single.job].inputs.clone();

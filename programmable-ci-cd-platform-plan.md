@@ -244,15 +244,18 @@ fn publish_web(p: &Pipeline) {
     let core = core_tests(p, &ecad, "core-x86", Arch::X86_64); // shared between pipelines
     let page = web_page(p, &ecad);
 
-    let publish = p.job("publish", Machine::linux(Arch::Any).cpus(2).memory_gib(4));
-    publish.external_effects().when(branch().equals("main"));
-    publish.input(&ecad, "ecad").input(&page, "ecad/build/web"); // an output: also a dependency
-    publish.needs(&core); // ordering only
-    publish.working_directory("ecad");
-    publish.run("fingerprint", "python3 web/fingerprint.py build/web build/site");
-    publish
-        .run("deploy", "npx --yes wrangler@4 deploy --config web/wrangler.jsonc")
-        .env("CLOUDFLARE_API_TOKEN", &token);
+    p.job("publish", Machine::linux(Arch::Any))
+        .external_effects()
+        .when(branch().equals("main"))
+        .needs(&core) // ordering only
+        .checkout(&ecad) // commands and paths start here
+        .input(&page, "build/web") // an output: also a dependency
+        .run("fingerprint", "python3 web/fingerprint.py build/web build/site")
+        .run(
+            "deploy",
+            sh("npx --yes wrangler@4 deploy --config web/wrangler.jsonc")
+                .env("CLOUDFLARE_API_TOKEN", &token),
+        );
 }
 ```
 

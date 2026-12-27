@@ -859,7 +859,7 @@ fn publishes() -> Value {
         let build = job(p, "build");
         let publish = job(p, "publish");
         publish.needs(&build);
-        publish.run("b", "true").env("KEY", &key);
+        publish.run("b", sh("true").env("KEY", &key));
         job(p, "after").needs(&publish);
     })
 }

@@ -6,13 +6,13 @@
 <text x="78" y="181"><tspan font-weight="bold">let</tspan> core = core_tests(p, &amp;ecad, "core-x86", X86_64);</text>
 <text x="78" y="213"><tspan font-weight="bold">let</tspan> page = web_page(p, &amp;ecad);</text>
 <text x="78" y="245"></text>
-<text x="78" y="277"><tspan font-weight="bold">let</tspan> publish = p.job("publish", Machine::linux(Any));</text>
-<text x="78" y="309">publish.external_effects();</text>
-<text x="78" y="341">publish.when(branch().equals("main"));</text>
-<text x="78" y="373">publish.needs(&amp;core);</text>
-<text x="78" y="405">publish.input(&amp;page, "ecad/build/web");</text>
-<text x="78" y="437">publish.run("deploy", "npx wrangler deploy")</text>
-<text x="124" y="469">.env("CLOUDFLARE_API_TOKEN", &amp;token);</text>
+<text x="78" y="277">p.job("publish", Machine::linux(Any))</text>
+<text x="124" y="309">.external_effects()</text>
+<text x="124" y="341">.when(branch().equals("main"))</text>
+<text x="124" y="373">.needs(&amp;core).checkout(&amp;ecad)</text>
+<text x="124" y="405">.input(&amp;page, "build/web")</text>
+<text x="124" y="437">.run("deploy", sh("npx wrangler deploy")</text>
+<text x="170" y="469">.env("CLOUDFLARE_API_TOKEN", &amp;token));</text>
 </g>
 <g fill="none" stroke="#111" stroke-width="3"><path d="M925 230 C985 230 985 320 1036 320" stroke-dasharray="8 7"/><path d="M925 410 C985 410 985 320 1036 320"/></g><path d="M1034 310 L1054 320 L1034 330 Z" fill="#111"/>
 <g font-family="Menlo, DejaVu Sans Mono, monospace" text-anchor="middle">

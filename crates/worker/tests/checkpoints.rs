@@ -23,7 +23,7 @@ fn adds(every: u64, then: &str) -> Value {
         job.retry_failure(3).retry_after(seconds(0));
         job.cancel_grace(seconds(3));
         job.checkpoint("at", seconds(every));
-        job.run("a", &script).env("N", Context::Attempt);
+        job.run("a", sh(&script).env("N", Context::Attempt));
     })
 }
 

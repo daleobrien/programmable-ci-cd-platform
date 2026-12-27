@@ -6,7 +6,7 @@
 //! ```no_run
 //! use pipeline_api::*;
 //!
-//! fn main() -> std::process::ExitCode {
+//! fn main() -> ExitCode {
 //!     Pipelines::new().add("site", site).write()
 //! }
 //!
@@ -14,16 +14,18 @@
 //!     p.on_push(["main"]);
 //!     let code = p.source("code");
 //!
-//!     let build = p.job("build", Machine::linux(Arch::X86_64).cpus(4));
-//!     build.input(&code, "code").working_directory("code");
-//!     build.run("build", "make site");
-//!     let page = build.directory("page", "code/site");
+//!     let page = p
+//!         .job("build", Machine::linux(Arch::X86_64).cpus(4))
+//!         .checkout(&code)
+//!         .run("build", "make site")
+//!         .directory("page", "site");
 //!
 //!     let token = p.secret("deploy-token", "Lets the job publish");
-//!     let publish = p.job("publish", Machine::linux(Arch::Any));
-//!     publish.input(&page, "site").external_effects();
-//!     publish.when(branch().equals("main"));
-//!     publish.run("publish", "./publish site").env("TOKEN", &token);
+//!     p.job("publish", Machine::linux(Arch::Any))
+//!         .external_effects()
+//!         .when(branch().equals("main"))
+//!         .input(&page, "site")
+//!         .run("publish", sh("./publish site").env("TOKEN", &token));
 //! }
 //! ```
 //!
@@ -48,11 +50,12 @@ pub use condition::{Condition, Event, Operand, Param, branch, event};
 pub use evaluate::{
     Evaluated, Evaluation, FORMAT, Mistake, OUTPUT_VARIABLE, Pipelines, Place, read,
 };
-pub use job::{Action, DependencyCache, EnvValue, Input, Job, Machine, Output};
+pub use job::{Command, DependencyCache, EnvValue, Input, Job, Machine, Output, program, sh};
 pub use pipeline::{Concurrency, Pipeline, Secret, Source};
 
 pub use pipeline_ir::{Arch, ContextValue as Context};
 pub use serde_json::json;
+pub use std::process::ExitCode;
 
 use std::time::Duration;
 

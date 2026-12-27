@@ -464,17 +464,20 @@ async fn commands_find_the_same_around_them() {
         let yes = p.boolean_parameter("yes", "").default(true);
         let show = p.job("show", Machine::any());
         show.run("names", "env | cut -d= -f1 | sort; ls -A ~ \"$TMPDIR\"");
-        show.run("values", "echo \"$A|$B|$C|$D|$E|$F|$G\"")
-            .env("A", &word)
-            .env("B", &number)
-            .env("C", &yes)
-            .env("D", Context::Commit)
-            .env("E", Context::Branch)
-            .env("F", Context::JobId)
-            .env("G", Context::Attempt);
-        show.exec("exec", ["printf", "%s\n", "$HOME", "a  b", ""]);
+        show.run(
+            "values",
+            sh("echo \"$A|$B|$C|$D|$E|$F|$G\"")
+                .env("A", &word)
+                .env("B", &number)
+                .env("C", &yes)
+                .env("D", Context::Commit)
+                .env("E", Context::Branch)
+                .env("F", Context::JobId)
+                .env("G", Context::Attempt),
+        );
+        show.run("exec", program(["printf", "%s\n", "$HOME", "a  b", ""]));
         show.run("makes", "mkdir deep; touch deep/here");
-        show.run("inside", "ls").working_directory("deep");
+        show.run("inside", sh("ls").working_directory("deep"));
     });
     let came = came.await;
     let printed = &came.jobs["show"].printed;
@@ -489,8 +492,8 @@ async fn a_jobs_commands_fail_the_same() {
     let came = both("commands", |p| {
         let steps = job(p, "steps", "echo one; exit 5");
         steps.run("b", "echo not this");
-        steps.run("c", "echo mend; exit 6").on_failure();
-        steps.run("d", "echo last").always();
+        steps.run("c", sh("echo mend; exit 6").on_failure());
+        steps.run("d", sh("echo last").always());
         job(p, "pipe", "false | true; echo not this");
         job(
             p,
@@ -500,9 +503,9 @@ async fn a_jobs_commands_fail_the_same() {
         .allow_failure();
         job(p, "signal", "kill -9 $$");
         let nowhere = p.job("nowhere", Machine::any());
-        nowhere.run("a", "true").working_directory("not/there");
+        nowhere.run("a", sh("true").working_directory("not/there"));
         let missing = p.job("missing", Machine::any());
-        missing.exec("a", ["no-such-program-anywhere"]);
+        missing.run("a", program(["no-such-program-anywhere"]));
         job(p, "leaves", "(sleep 1; echo not this) & echo done");
     });
     let came = came.await;
@@ -522,7 +525,7 @@ async fn time_runs_out_the_same() {
     let came = both("time", |p| {
         let slow = job(p, "slow", "echo began; sleep 20");
         slow.timeout(seconds(1)).cancel_grace(seconds(1));
-        slow.run("b", "echo not this").always();
+        slow.run("b", sh("echo not this").always());
         job(p, "alarm", "true").needs(&slow).on_failure();
     });
     let came = came.await;
@@ -536,7 +539,7 @@ async fn retries_are_the_same() {
     let came = both("retries", |p| {
         let again = |name: &str, script: &str, times: u64| {
             let job = p.job(name, Machine::any());
-            job.run("a", script).env("N", Context::Attempt);
+            job.run("a", sh(script).env("N", Context::Attempt));
             job.retry_failure(times).retry_after(seconds(0));
             job
         };
@@ -580,7 +583,7 @@ async fn caches_save_the_same_work() {
     let printed = again("caches", &changes, |p| {
         let make = p.job("make", Machine::any());
         make.input(&p.source("code"), "code");
-        let cache = DependencyCache::new().workspace_path("code/built");
+        let cache = DependencyCache::new().path("code/built");
         make.cache("built", cache.key_file("code/.gitignore"));
         make.run(
             "a",
@@ -598,7 +601,7 @@ async fn cancelling_is_the_same() {
             "trap 'echo tidied; exit 0' TERM; echo '{CANCEL}'; sleep 30 & wait; echo not this"
         );
         let long = job(p, "long", &script);
-        long.run("b", "echo not this").always();
+        long.run("b", sh("echo not this").always());
         long.retry_failure(2).cancel_grace(seconds(5));
         job(p, "after", "true").needs(&long);
         job(p, "tidy", "true").needs(&long).always();
