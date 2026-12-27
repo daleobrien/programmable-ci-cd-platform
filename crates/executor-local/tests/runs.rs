@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use executor_local::{Event, Host, Outcome, Report, Settings, Stop, run};
 use pipeline_api::{
-    Arch, Context, DependencyCache, Job, Machine, Operand, Pipeline, Pipelines, branch, seconds,
+    Arch, Context, DependencyCache, Job, Machine, Operand, Pipeline, Pipelines, branch, seconds, sh,
 };
 use pipeline_ir::{Os, parse};
 
@@ -234,10 +234,12 @@ fn a_source_is_the_working_files_less_those_git_ignores() {
             .working_directory("code");
         plain.run("list", "echo $(ls -A); cat link; test -x new; test -L link");
         plain.run("time", "test -n \"$(find tracked -mtime -1)\"");
-        plain
-            .run("context", "echo \"$BRANCH ${#COMMIT}\"")
-            .env("BRANCH", Context::Branch)
-            .env("COMMIT", Context::Commit);
+        plain.run(
+            "context",
+            sh("echo \"$BRANCH ${#COMMIT}\"")
+                .env("BRANCH", Context::Branch)
+                .env("COMMIT", Context::Commit),
+        );
         let git = job(p, "git");
         git.input(&p.source("with-git").keep_git(), "code");
         git.run(
@@ -259,8 +261,8 @@ fn failure_spreads_as_the_plan_says() {
         let bad = job(p, "bad");
         bad.run("one", "echo before; exit 3");
         bad.run("two", "echo never");
-        bad.run("three", "echo cleanup").on_failure();
-        bad.run("four", "echo ${UNSET}; echo never").always();
+        bad.run("three", sh("echo cleanup").on_failure());
+        bad.run("four", sh("echo ${UNSET}; echo never").always());
         let after = job(p, "after");
         after.needs(&bad).run("a", "true");
         let last = job(p, "last");
@@ -376,7 +378,7 @@ fn a_job_out_of_time_is_stopped_with_all_it_started() {
             mark.display()
         );
         slow.run("wait", &script);
-        slow.run("after", "echo never").always();
+        slow.run("after", sh("echo never").always());
     });
     assert_eq!(
         outcome(&report, "slow"),
@@ -417,7 +419,7 @@ fn cancelling_gives_commands_time_to_stop() {
             "wait",
             "trap 'echo tidying; exit 0' TERM; echo ready; while :; do sleep 0.05; done",
         );
-        long.run("after", "echo never").always();
+        long.run("after", sh("echo never").always());
         job(p, "next").needs(&long).always().run("a", "echo never");
     });
     asker.join().unwrap();
@@ -435,13 +437,14 @@ fn a_failure_is_retried_afresh_but_for_its_checkpoint() {
         let shaky = job(p, "shaky");
         shaky.retry_failure(2).retry_after(seconds(0));
         shaky.checkpoint("saved", seconds(60));
-        shaky
-            .run(
-                "try",
+        shaky.run(
+            "try",
+            sh(
                 "test ! -e litter; touch litter; mkdir -p saved; echo $N >> saved/tries
                  test $N = 3; echo $(cat saved/tries)",
             )
-            .env("N", Context::Attempt);
+            .env("N", Context::Attempt),
+        );
         let hopeless = job(p, "hopeless");
         hopeless.retry_failure(1).retry_after(seconds(0));
         hopeless.run("try", "exit 7");
@@ -459,7 +462,7 @@ fn caches_last_until_their_key_files_change() {
             let counter = job(p, "job");
             counter.input(&p.source("code"), "code");
             let cache = DependencyCache::new()
-                .workspace_path("code/built")
+                .path("code/built")
                 .home_path(".tool/cache")
                 .key_file("code/tracked");
             counter.cache("built", cache);
@@ -494,7 +497,7 @@ fn made(bench: &mut Bench, first: &str) -> Vec<String> {
         let make = job(p, "make");
         make.input(&p.source("code"), "code");
         let cache = |path: &str| {
-            let cache = DependencyCache::new().workspace_path(path);
+            let cache = DependencyCache::new().path(path);
             cache.key_file("code/Makefile")
         };
         make.cache("built", cache("code/built"));
@@ -599,7 +602,7 @@ fn cargo_builds_only_what_changed() {
         let report = bench.run(|p| {
             let build = job(p, "build");
             build.input(&p.source("code"), "code");
-            let cache = DependencyCache::new().workspace_path("code/target");
+            let cache = DependencyCache::new().path("code/target");
             build.cache("cargo", cache.key_file("code/Cargo.toml"));
             build.run("a", "cd code; cargo build --offline 2>&1 | grep -o 'Compiling [a-z]*' || true; target/debug/two");
         });
@@ -649,10 +652,13 @@ fn parameters_conditions_and_secrets_reach_the_job() {
         let token = p.secret("token", "");
         let main = job(p, "main");
         main.when(branch().equals("main").and(count.equals(5)));
-        main.run("say", "echo \"$COUNT $WHO ${#TOKEN} $TOKEN\"")
-            .env("COUNT", &count)
-            .env("WHO", &who)
-            .env("TOKEN", &token);
+        main.run(
+            "say",
+            sh("echo \"$COUNT $WHO ${#TOKEN} $TOKEN\"")
+                .env("COUNT", &count)
+                .env("WHO", &who)
+                .env("TOKEN", &token),
+        );
         let other = job(p, "other");
         other.when(!branch().equals("main")).run("a", "true");
     };
@@ -693,8 +699,7 @@ fn the_branch_and_commit_are_known_without_a_source() {
     let define = |p: &Pipeline| {
         let main = job(p, "main");
         main.when(branch().equals("main"));
-        main.run("a", "echo ${#COMMIT}")
-            .env("COMMIT", Context::Commit);
+        main.run("a", sh("echo ${#COMMIT}").env("COMMIT", Context::Commit));
     };
     let report = bench.run(define);
     assert_eq!(outcome(&report, "main"), &Outcome::Succeeded);

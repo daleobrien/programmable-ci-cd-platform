@@ -176,7 +176,7 @@ fn differences_that_change_no_result_are_warnings() {
         }
         let last = job(p, "last");
         last.when(branch().equals("main")).retry_lost_machine(0);
-        last.run("b", "true").env("TOKEN", &token);
+        last.run("b", sh("true").env("TOKEN", &token));
     })
     .unwrap();
     assert_eq!(
@@ -250,11 +250,14 @@ fn values_come_from_where_github_has_them() {
             .default("it's");
         let job = job(p, "job");
         job.when(event().equals(Event::Request).or(!dry.equals(true)));
-        job.run("b", "true")
-            .env("WHO", &who)
-            .env("BRANCH", Context::Branch)
-            .env("COMMIT", Context::Commit)
-            .env("JOB", Context::JobId);
+        job.run(
+            "b",
+            sh("true")
+                .env("WHO", &who)
+                .env("BRANCH", Context::Branch)
+                .env("COMMIT", Context::Commit)
+                .env("JOB", Context::JobId),
+        );
     });
     let on = &made["on"];
     assert_eq!(on["push"]["branches"][0], "a\\+b");
@@ -303,10 +306,11 @@ fn text_survives_being_written_as_yaml() {
     let made = workflow(|p| {
         p.on_request();
         let job = p.job("job", Machine::any());
-        let action = job.run("a", "true");
+        let mut command = sh("true");
         for (n, text) in awkward.iter().enumerate() {
-            action.env(&format!("V{n}"), *text);
+            command = command.env(&format!("V{n}"), *text);
         }
+        job.run("a", command);
     });
     let env = &made["jobs"]["job"]["steps"][0]["env"];
     for (n, text) in awkward.iter().enumerate() {
@@ -467,9 +471,11 @@ fn commands_get_exactly_the_text_they_were_given() {
     let made = workflow(|p| {
         p.on_request();
         let job = p.job("job", Machine::any());
-        job.exec("exec", ["printf", "%s|", odd, "", "two\nlines"]);
-        job.run("env", "printf '%s|' \"$ODD\"; printf '%s' '${{ x }}'")
-            .env("ODD", odd);
+        job.run("exec", program(["printf", "%s|", odd, "", "two\nlines"]));
+        job.run(
+            "env",
+            sh("printf '%s|' \"$ODD\"; printf '%s' '${{ x }}'").env("ODD", odd),
+        );
         job.run("strict", "echo \"$UNSET\"; echo never");
     });
     let github = Github::new("text", &[]);
@@ -488,7 +494,7 @@ fn a_run_given_the_wrong_things_stops_at_once() {
         let count = p.integer_parameter("how-many", "").range(-1..=9).default(4);
         let token = p.secret("a-token", "");
         let job = p.job("job", Machine::any());
-        job.run("a", "echo ran").env("N", &count).env("T", &token);
+        job.run("a", sh("echo ran").env("N", &count).env("T", &token));
     });
     let run = |count, token| {
         let values = [("inputs.how-many", count), ("secrets.A_TOKEN", token)];

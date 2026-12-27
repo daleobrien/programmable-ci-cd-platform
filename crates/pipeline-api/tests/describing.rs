@@ -63,12 +63,222 @@ fn a_working_directory_applies_to_earlier_commands_too_but_not_over_their_own() 
         p.on_request();
         let job = p.job("job", machine());
         job.run("before", "true");
-        job.run("own", "true").working_directory("b");
+        job.run("own", sh("true").working_directory("b"));
         job.working_directory("a");
     });
     let actions = &ir["jobs"]["job"]["actions"];
     assert_eq!(actions[0]["working_directory"], "a");
     assert_eq!(actions[1]["working_directory"], "b");
+}
+
+#[test]
+fn a_checkout_is_where_a_jobs_paths_start() {
+    let ir = ir(|p| {
+        p.on_request();
+        let code = p.source("code");
+        let corpus = p.git_source("corpus", "https://example.com/corpus", &"a".repeat(40));
+        p.job("job", machine())
+            .checkout(&code)
+            .rust_project()
+            .input(&corpus, "../corpus")
+            .checkpoint("part", minutes(1))
+            .run("top", "true")
+            .run("deep", sh("true").working_directory("deep"))
+            .file("page", "out/page");
+    });
+    let job = &ir["jobs"]["job"];
+    assert_eq!(job["inputs"][0]["path"], "code");
+    assert_eq!(job["inputs"][1]["path"], "corpus");
+    assert_eq!(job["checkpoint"]["path"], "code/part");
+    assert_eq!(job["actions"][0]["working_directory"], "code");
+    assert_eq!(job["actions"][1]["working_directory"], "code/deep");
+    assert_eq!(job["outputs"]["page"]["path"], "code/out/page");
+    assert_eq!(
+        job["environment"]["toolchain_files"],
+        json!(["code/rust-toolchain.toml"])
+    );
+    // The home folder isn't in the checkout.
+    assert_eq!(
+        job["dependency_caches"]["cargo"],
+        json!({
+            "paths": [
+                { "base": "home", "path": ".cargo/registry" },
+                { "base": "workspace", "path": "code/target" },
+            ],
+            "key_files": ["code/Cargo.lock", "code/rust-toolchain.toml"],
+        })
+    );
+}
+
+#[test]
+fn a_checkout_comes_first_and_once() {
+    mistake("must come before the job's other paths", 7, |p| {
+        p.on_request();
+        let code = p.source("code");
+        p.job("job", machine())
+            .run("a", "true")
+            .file("page", "page")
+            .job()
+            .checkout(&code);
+    });
+    mistake("a job has one checkout", 5, |p| {
+        p.on_request();
+        let code = p.source("code");
+        p.job("job", machine())
+            .checkout(&code)
+            .checkout(&code)
+            .run("a", "true");
+    });
+    for path in ["../../up", "/up", "../"] {
+        mistake("is not a relative path", 5, |p| {
+            p.on_request();
+            let code = p.source("code");
+            p.job("job", machine())
+                .checkout(&code)
+                .working_directory(path)
+                .run("a", "true");
+        });
+    }
+}
+
+#[test]
+fn settings_after_a_command_are_the_jobs_and_inside_it_are_its_own() {
+    let ir = ir(|p| {
+        p.on_request();
+        let first = p.job("first", machine()).run("a", "true");
+        p.job("own", machine())
+            .run("a", "true")
+            .run("b", sh("true").always());
+        p.job("whole", machine())
+            .needs(&first)
+            .run("a", program(["true"]))
+            .always();
+    });
+    let run_on = |job: &str| {
+        let job = &ir["jobs"][job];
+        let last = job["actions"].as_array().unwrap().last().unwrap();
+        (job["run_on"].clone(), last["run_on"].clone())
+    };
+    assert_eq!(run_on("own"), (json!("success"), json!("always")));
+    assert_eq!(run_on("whole"), (json!("always"), json!("success")));
+}
+
+#[test]
+fn a_copy_is_another_job_that_can_differ() {
+    let ir = ir(|p| {
+        p.on_request();
+        let code = p.source("code");
+        let word = p.text_parameter("word", "").default("a");
+        let first = p
+            .job("first", machine())
+            .checkout(&code)
+            .rust_project()
+            .run("lint", "lint")
+            .run("test", sh("test").env("WORD", &word).env("N", "1"))
+            .run("pack", "pack");
+        first.directory("page", "page");
+        let second = first
+            .copy("second")
+            .machine(Machine::macos(Arch::Aarch64))
+            .without("lint")
+            .change("test", |test| {
+                test.script("test --all").env("N", "2").env("M", "3")
+            })
+            .change("pack", |_| sh("pack --small").working_directory("deep"));
+        first.timeout(minutes(5));
+        p.job("last", machine())
+            .input(&second.output("page"), "page")
+            .run("a", "true");
+    });
+    let (first, second) = (&ir["jobs"]["first"], &ir["jobs"]["second"]);
+    assert_eq!(first["requires"]["os"], "linux");
+    assert_eq!(second["requires"]["os"], "macos");
+    assert_eq!(first["timeout_seconds"], 300);
+    assert_eq!(second["timeout_seconds"], 3600);
+    for same in ["inputs", "outputs", "environment", "dependency_caches"] {
+        assert_eq!(first[same], second[same]);
+    }
+    assert_eq!(first["actions"].as_array().unwrap().len(), 3);
+    assert_eq!(first["actions"][1]["env"]["N"], json!({ "literal": "1" }));
+    let [test, pack] = &second["actions"].as_array().unwrap()[..] else {
+        panic!("expected two actions: {second:#}");
+    };
+    assert_eq!(test["id"], "test");
+    assert_eq!(test["command"]["script"], "test --all");
+    assert_eq!(
+        test["env"],
+        json!({
+            "WORD": { "param": "word" },
+            "N": { "literal": "2" },
+            "M": { "literal": "3" },
+        })
+    );
+    assert_eq!(pack["working_directory"], "code/deep");
+    assert_eq!(
+        ir["jobs"]["last"]["inputs"][0]["from"],
+        json!({ "job_output": { "job": "second", "output": "page" } })
+    );
+}
+
+#[test]
+fn what_jobs_share_can_be_a_function() {
+    fn careful(job: Job) -> Job {
+        job.timeout(minutes(5)).run("look", "true")
+    }
+    let ir = ir(|p| {
+        p.on_request();
+        p.job("job", machine()).apply(careful).run("a", "true");
+    });
+    assert_eq!(ir["jobs"]["job"]["timeout_seconds"], 300);
+    assert_eq!(ir["jobs"]["job"]["actions"][0]["id"], "look");
+}
+
+#[test]
+fn mistakes_in_altering_a_job_are_reported_once() {
+    mistake("no command 'tset'; there are: test, pack", 5, |p| {
+        p.on_request();
+        p.job("job", machine())
+            .run("test", "true")
+            .run("pack", "true")
+            .change("tset", |test| test.env("A", "1"));
+    });
+    mistake("no command 'a'; there are: none yet", 2, |p| {
+        p.on_request();
+        p.job("job", machine()).without("a").run("a", "true");
+    });
+    mistake("no output 'pgae'", 4, |p| {
+        p.on_request();
+        let job = p.job("job", machine()).run("a", "true");
+        job.file("page", "page");
+        let page = job.output("pgae");
+        p.job("next", machine())
+            .input(&page, "page")
+            .run("a", "true");
+    });
+    mistake("action 'a' sets X twice", 4, |p| {
+        p.on_request();
+        p.job("job", machine())
+            .run("a", sh("true").env("X", "1"))
+            .change("a", |a| a.env("X", "2").env("X", "3"));
+    });
+    mistake("\"A-B\" is not an environment variable name", 3, |p| {
+        p.on_request();
+        p.job("job", machine())
+            .run("a", sh("true").env("A-B", "1"))
+            .change("a", |a| a.always());
+    });
+    mistake("jobs: 'job' is already declared at ", 3, |p| {
+        p.on_request();
+        let job = p.job("job", machine()).run("a", "true");
+        job.copy("job");
+    });
+    mistake("'page' is already declared at ", 5, |p| {
+        p.on_request();
+        let job = p.job("job", machine()).run("a", "true");
+        job.file("page", "page");
+        let copy = job.copy("copy");
+        copy.file("page", "other");
+    });
 }
 
 #[test]
@@ -121,7 +331,7 @@ fn names_are_checked_where_they_are_given() {
     mistake("\"A-B\" is not an environment variable name", 3, |p| {
         p.on_request();
         let job = p.job("job", machine());
-        job.run("a", "true").env("A-B", "1");
+        job.run("a", sh("true").env("A-B", "1"));
     });
 }
 
@@ -135,7 +345,7 @@ fn the_same_name_twice_is_a_mistake() {
     mistake("action 'a' sets X twice", 3, |p| {
         p.on_request();
         let job = p.job("job", machine());
-        job.run("a", "true").env("X", "1").env("X", "2");
+        job.run("a", sh("true").env("X", "1").env("X", "2"));
     });
     let evaluation = Pipelines::new()
         .add("test", |p| {
@@ -170,7 +380,7 @@ fn handles_belong_to_their_pipeline() {
             let job = p.job("job", machine());
             job.input(&code, "code").input(&page, "page").needs(&build);
             job.when(dry.equals(true));
-            job.run("a", "true").env("TOKEN", &token);
+            job.run("a", sh("true").env("TOKEN", &token));
         })
         .evaluate();
     let mistakes = evaluation.pipelines.remove(1).mistakes;

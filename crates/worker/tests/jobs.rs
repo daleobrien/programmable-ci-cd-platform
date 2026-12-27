@@ -23,16 +23,15 @@ async fn files_and_logs_go_from_job_to_job() {
         let code = p.source("code");
         let make = p.job("make", Machine::linux(Arch::Any));
         make.input(&code, "code");
-        make.run("build", "cat code/src/main; mkdir -p site/a; echo x > site/a/b; chmod 750 site/a/b; ln -s a/b site/link")
-            .env("RUN", Context::RunId);
+        make.run("build", sh("cat code/src/main; mkdir -p site/a; echo x > site/a/b; chmod 750 site/a/b; ln -s a/b site/link").env("RUN", Context::RunId));
         let site = make.directory("site", "site");
         let take = p.job("take", Machine::linux(Arch::Any));
         take.input(&site, "in");
         take.run(
             "look",
-            "readlink in/link; cat in/link; [ -x in/a/b ]; echo; echo \"$N é\"",
-        )
-        .env("N", Context::Attempt);
+            sh("readlink in/link; cat in/link; [ -x in/a/b ]; echo; echo \"$N é\"")
+                .env("N", Context::Attempt),
+        );
     });
     let run = &world.submit(one, &[("src/main", "hello\n")]).await;
     let succeeded = json!({ "status": "succeeded", "reason": "" });
@@ -144,13 +143,15 @@ async fn a_job_gets_only_the_secrets_that_it_names() {
         let other = p.secret("other", "For another job");
         let missing = p.secret("missing", "Nobody gave it");
         let uses = p.job("uses", Machine::linux(Arch::Any));
-        uses.run("a", "[ ${#KEY} = 30 ]; echo \"it is $KEY\"; env")
-            .env("KEY", &key);
+        uses.run(
+            "a",
+            sh("[ ${#KEY} = 30 ]; echo \"it is $KEY\"; env").env("KEY", &key),
+        );
         uses.run("b", "[ -z \"${KEY-}\" ]; echo nothing here");
         let later = p.job("later", Machine::linux(Arch::Any));
-        later.run("a", "true").env("KEY", &other);
+        later.run("a", sh("true").env("KEY", &other));
         let none = p.job("none", Machine::linux(Arch::Any));
-        none.run("a", "true").env("KEY", &missing);
+        none.run("a", sh("true").env("KEY", &missing));
     });
     let run = &world.submit(one, &[]).await;
     from_github(&world, run, 7001, true).await;
@@ -184,8 +185,7 @@ async fn a_run_that_only_says_it_is_of_main_gets_no_secrets() {
         p.on_request();
         let key = p.secret("key", "What it needs");
         p.job("uses", Machine::linux(Arch::Any))
-            .run("a", "true")
-            .env("KEY", &key);
+            .run("a", sh("true").env("KEY", &key));
     });
     let with = json!({ "project": "github.com/someone/thing", "branch": "main" });
     let run = &world.submit_with(one, &[], with).await;

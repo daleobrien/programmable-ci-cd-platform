@@ -45,7 +45,7 @@ impl State {
         });
     }
 
-    fn stand_in(&mut self) -> Id {
+    pub fn stand_in(&mut self) -> Id {
         let id = Id::try_from(format!("refused-{}", self.stand_ins.len() + 1))
             .expect("a stand-in is a name");
         self.stand_ins.push(id.clone());
@@ -82,6 +82,16 @@ impl State {
         }
         self.places.insert(format!("{group}.{id}"), place);
         id
+    }
+
+    /// Has what was declared in one group count as declared in another.
+    pub fn copy_places(&mut self, from: &str, to: &str) {
+        let copied: Vec<_> = self
+            .places
+            .iter()
+            .filter_map(|(at, place)| Some((format!("{to}{}", at.strip_prefix(from)?), *place)))
+            .collect();
+        self.places.extend(copied);
     }
 
     pub fn extension(

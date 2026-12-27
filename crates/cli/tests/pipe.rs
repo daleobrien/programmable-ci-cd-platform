@@ -230,12 +230,12 @@ fn main() -> std::process::ExitCode {
         let word = p.text_parameter("word", "").default("hello");
         let small = || Machine::any().cpus(1).memory_gib(1).disk_gib(1);
         let make = p.job("make", small());
-        make.run("make", "echo $WORD > page").env("WORD", &word);
+        make.run("make", sh("echo $WORD > page").env("WORD", &word));
         let page = make.file("page", "page");
         let show = p.job("show", small());
         show.input(&page, "page").run("show", "cat page; test $(cat page) != bad");
         p.job("publish", small()).external_effects()
-            .run("publish", "echo $TOKEN").env("TOKEN", &p.secret("a-token", ""));
+            .run("publish", sh("echo $TOKEN").env("TOKEN", &p.secret("a-token", "")));
         p.job("wait", small()).when(word.equals("wait")).run("wait", "echo ready; sleep 30");
     }).write()
 }

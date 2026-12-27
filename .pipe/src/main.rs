@@ -3,8 +3,6 @@
 //!
 //! After a change here, run: cargo run -p pipe-cli -- compile --target github
 
-use std::process::ExitCode;
-
 use pipeline_api::*;
 
 /// Where install.sh sets the platform up.
@@ -42,20 +40,20 @@ fn deploy(p: &Pipeline) {
 
     // It runs only what was built, so that nothing being compiled can use
     // its way into AWS.
-    let deploy = p.job("deploy", Machine::linux(Arch::X86_64));
-    deploy.description("Update the platform's stacks on AWS");
-    deploy.extension("github", json!({ "id_token": true }));
-    deploy.external_effects().timeout(minutes(110));
-    deploy
+    p.job("deploy", Machine::linux(Arch::X86_64))
+        .description("Update the platform's stacks on AWS")
+        .extension("github", json!({ "id_token": true }))
+        .external_effects()
+        .timeout(minutes(110))
         .when(branch().equals("main"))
         .needs(&checked)
-        .needs(&tested);
-    deploy.input(&programs, "programs");
-    // GitHub says who this is, and AWS gives it two hours as the role.
-    deploy
+        .needs(&tested)
+        .input(&programs, "programs")
+        // GitHub says who this is, and AWS gives it two hours as the role.
         .run(
             "deploy",
-            r#"token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            sh(
+                r#"token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
   "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -er .value)
 keys=$(aws sts assume-role-with-web-identity --role-arn "$ROLE" \
   --role-session-name "pipe-$COMMIT" --web-identity-token "$token" --duration-seconds 7200 \
@@ -64,99 +62,94 @@ read -r AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN <<<"$keys"
 export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
 account=$(cut -d: -f5 <<<"$ROLE")
 programs/pipe-aws deploy --from programs --region "$AWS_REGION" --account "$account""#,
-        )
-        .env("ROLE", &role)
-        .env("COMMIT", Context::Commit)
-        .env("AWS_REGION", REGION);
+            )
+            .env("ROLE", &role)
+            .env("COMMIT", Context::Commit)
+            .env("AWS_REGION", REGION),
+        );
 }
 
 fn check(p: &Pipeline, source: &Source) -> Job {
-    let job = p.job("check", Machine::linux(Arch::X86_64));
-    job.description("Format, lint and test, and see that the workflows are up to date");
-    rust(&job, source, "cargo-small");
-    job.run(
-        "format",
-        "cargo fmt --all --check\ncargo fmt --manifest-path .pipe/Cargo.toml --check",
-    );
-    small(&job.run(
-        "clippy",
-        "cargo clippy --locked --workspace --all-targets -- -D warnings",
-    ));
-    small(&job.run("test", "cargo test --locked --workspace"));
-    small(&job.run(
-        "workflows",
-        "cargo run --locked -p pipe-cli -- --locked compile --target github --check",
-    ));
-    job
+    rust(p, source, "check", "cargo-small")
+        .description("Format, lint and test, and see that the workflows are up to date")
+        .run(
+            "format",
+            "cargo fmt --all --check\ncargo fmt --manifest-path .pipe/Cargo.toml --check",
+        )
+        .run(
+            "clippy",
+            small("cargo clippy --locked --workspace --all-targets -- -D warnings"),
+        )
+        .run("test", small("cargo test --locked --workspace"))
+        .run(
+            "workflows",
+            small("cargo run --locked -p pipe-cli -- --locked compile --target github --check"),
+        )
 }
 
 /// The tests that `cargo test` leaves out, as they need something to act like
 /// AWS. Nothing here can reach the real one.
 fn test_aws(p: &Pipeline, source: &Source) -> Job {
-    let job = p.job("test-aws", Machine::linux(Arch::X86_64));
-    job.description("Test the AWS parts against Moto, which stands in for it");
-    rust(&job, source, "cargo-small");
-    job.run(
-        "tools",
-        "python3 -m venv ../tools
+    rust(p, source, "test-aws", "cargo-small")
+        .description("Test the AWS parts against Moto, which stands in for it")
+        .run(
+            "tools",
+            "python3 -m venv ../tools
 ../tools/bin/pip install --quiet --require-hashes --only-binary :all: -r .pipe/test-tools.txt",
-    );
-    // In one command, as what a command leaves running is stopped. The tests
-    // that are skipped build every program for AWS, which the build job does.
-    let test = job.run(
-        "test",
-        r#"../tools/bin/moto_server -p 5555 >../moto.log 2>&1 &
+        )
+        // In one command, as what a command leaves running is stopped. The
+        // tests that are skipped build every program for AWS, which the build
+        // job does.
+        .run(
+            "test",
+            small(
+                r#"../tools/bin/moto_server -p 5555 >../moto.log 2>&1 &
 trap "kill $!" EXIT
 curl -fsS --retry 30 --retry-delay 1 --retry-connrefused -o /dev/null "$PIPE_TEST_AWS/moto-api/"
 cargo test --locked --workspace -- --ignored --skip installing"#,
-    );
-    small(&test).env("PIPE_TEST_AWS", "http://127.0.0.1:5555");
-    job
+            )
+            .env("PIPE_TEST_AWS", "http://127.0.0.1:5555"),
+        )
 }
 
 /// Everything that a deployment uses.
 fn build(p: &Pipeline, source: &Source) -> Output {
-    let job = p.job("build", Machine::linux(Arch::X86_64));
-    job.description("Build the programs that run on AWS, and the one that deploys them");
-    rust(&job, source, "cargo");
-    job.run(
-        "tools",
-        "python3 -m venv ../tools
+    rust(p, source, "build", "cargo")
+        .description("Build the programs that run on AWS, and the one that deploys them")
+        .run(
+            "tools",
+            "python3 -m venv ../tools
 ../tools/bin/pip install --quiet --require-hashes --only-binary :all: -r .pipe/build-tools.txt",
-    );
-    job.run(
-        "build",
-        r#"export PATH="$PWD/../tools/bin:$PATH"
+        )
+        .run(
+            "build",
+            r#"export PATH="$PWD/../tools/bin:$PATH"
 cargo build --release --locked -p infrastructure
 target/release/pipe-aws build programs
 cp target/release/pipe-aws programs/"#,
-    );
-    job.directory("programs", "pipe/programs").keep_days(7)
+        )
+        .directory("programs", "programs")
+        .keep_days(7)
 }
 
 /// Has Cargo leave out what only a debugger or a later build in the same folder
 /// would use. That is over half of a cache, and GitHub keeps 10 GB in all. Each
 /// command of a job needs it, or Cargo builds everything twice.
-fn small(action: &Action) -> &Action {
-    action
+fn small(script: &str) -> Command {
+    sh(script)
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .env("CARGO_INCREMENTAL", "0")
 }
 
-/// The cache's name is part of its key, so a new one is needed when what the
-/// job builds changes, but Cargo.lock doesn't.
-fn rust(job: &Job, source: &Source, cache: &str) {
-    // From nothing a job takes 10 to 20 minutes, nearly all of it on
-    // dependencies that a change to Cargo.lock leaves as they were.
-    job.extension("github", json!({ "older_caches": true }));
-    job.input(source, "pipe").working_directory("pipe");
-    job.toolchain_file("pipe/rust-toolchain.toml");
-    job.cache(
-        cache,
-        DependencyCache::new()
-            .home_path(".cargo/registry")
-            .workspace_path("pipe/target")
-            .key_file("pipe/Cargo.lock")
-            .key_file("pipe/rust-toolchain.toml"),
-    );
+/// A job that compiles this repository. The cache's name is part of its key,
+/// so a new one is needed when what the job builds changes, but Cargo.lock
+/// doesn't.
+fn rust(p: &Pipeline, source: &Source, name: &str, cache: &str) -> Job {
+    p.job(name, Machine::linux(Arch::X86_64))
+        // From nothing a job takes 10 to 20 minutes, nearly all of it on
+        // dependencies that a change to Cargo.lock leaves as they were.
+        .extension("github", json!({ "older_caches": true }))
+        .checkout(source)
+        .toolchain_file("rust-toolchain.toml")
+        .cache(cache, DependencyCache::cargo())
 }
