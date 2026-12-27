@@ -3,7 +3,7 @@
 <rect x="1" y="1" width="1278" height="638" rx="18" fill="#fff" stroke="#d0d7de" stroke-width="2"/>
 <rect x="50" y="135" width="680" height="370" rx="12" fill="#f6f8fa"/>
 <g font-family="Menlo, DejaVu Sans Mono, monospace" font-size="19" fill="#111" xml:space="preserve">
-<text x="78" y="181"><tspan font-weight="bold">let</tspan> core = core_tests(p, &amp;ecad, "core-x86", X86_64);</text>
+<text x="78" y="181"><tspan font-weight="bold">let</tspan> core = core_tests(p, &amp;ecad);</text>
 <text x="78" y="213"><tspan font-weight="bold">let</tspan> page = web_page(p, &amp;ecad);</text>
 <text x="78" y="245"></text>
 <text x="78" y="277">p.job("publish", Machine::linux(Any))</text>

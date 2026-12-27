@@ -241,7 +241,7 @@ fn publish_web(p: &Pipeline) {
     let ecad = p.source("ecad");
     let token = p.secret("cloudflare-api-token", "Workers Scripts: Edit");
 
-    let core = core_tests(p, &ecad, "core-x86", Arch::X86_64); // shared between pipelines
+    let core = core_tests(p, &ecad); // shared between pipelines
     let page = web_page(p, &ecad);
 
     p.job("publish", Machine::linux(Arch::Any))

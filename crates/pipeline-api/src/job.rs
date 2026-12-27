@@ -60,8 +60,11 @@ impl Machine {
 
 /// A job as described so far. What's `None` depends on the rest of the job,
 /// so it is settled at the end.
+#[derive(Clone)]
 pub(crate) struct Draft {
     job: ir::Job,
+    /// What each of the job's actions was made from.
+    commands: Vec<Command>,
     capacity: Option<ir::Capacity>,
     infrastructure_loss: Option<u64>,
     backoff_seconds: Option<u64>,
@@ -102,6 +105,7 @@ impl Draft {
                 dependency_caches: BTreeMap::new(),
                 extensions: BTreeMap::new(),
             },
+            commands: Vec::new(),
             capacity: None,
             infrastructure_loss: None,
             backoff_seconds: None,
@@ -124,6 +128,52 @@ impl Draft {
             },
             None => state.path(at, text, place),
         }
+    }
+
+    /// The action a command comes to, and the command without its mistakes, so
+    /// that changing it doesn't report them again.
+    fn action(
+        &mut self,
+        state: &mut State,
+        at: &str,
+        id: Id,
+        mut command: Command,
+    ) -> (ir::Action, Command) {
+        let mut action = ir::Action {
+            id,
+            command: command.ir.clone(),
+            working_directory: None,
+            env: BTreeMap::new(),
+            run_on: command.run_on,
+        };
+        if let Some((path, place)) = &command.working_directory {
+            let mistakes = state.mistakes.len();
+            action.working_directory = Some(self.path(state, at, path, place));
+            if state.mistakes.len() > mistakes {
+                command.working_directory = None;
+            }
+        }
+        let mut given: Vec<(usize, (String, EnvValue, At))> = Vec::new();
+        for (n, (name, value, place)) in command.env.into_iter().enumerate() {
+            match EnvName::try_from(name.clone()) {
+                Err(problem) => state.mistake(at, problem, place),
+                Ok(key) => {
+                    action.env.insert(key, value.ir.clone());
+                    let earlier = given.iter().position(|(_, (other, ..))| *other == name);
+                    if let Some(earlier) = earlier {
+                        let (n, _) = given.remove(earlier);
+                        // Changing a command may give a variable another value.
+                        if n >= command.inherited {
+                            let message = format!("action '{}' sets {name} twice", action.id);
+                            state.mistake(at, message, place);
+                        }
+                    }
+                    given.push((n, (name, value, place)));
+                }
+            }
+        }
+        command.env = given.into_iter().map(|(_, value)| value).collect();
+        (action, command)
     }
 
     pub fn finish(&self) -> ir::Job {
@@ -155,7 +205,7 @@ impl Draft {
 /// and starts again up to twice if its machine is lost.
 ///
 /// Every method gives the job back, so a job can be written as one chain. It
-/// is a handle: a copy is the same job.
+/// is a handle: a clone is the same job, and [`copy`](Self::copy) makes another.
 #[derive(Clone)]
 pub struct Job {
     pub(crate) owner: Shared,
@@ -269,55 +319,143 @@ impl Job {
     /// failure, and `.run("tell", "./tell").on_failure()` the whole job.
     #[track_caller]
     pub fn run(&self, name: &str, command: impl Into<Command>) -> Self {
-        let (place, command) = (Location::caller(), command.into());
-        let mut env = Vec::new();
-        for (name, value, place) in command.env {
-            if value
-                .owner
-                .as_ref()
-                .is_none_or(|owner| self.owns(owner, &value.what, place))
-            {
-                env.push((name, value.ir, place));
-            }
-        }
+        let place = Location::caller();
+        let command = self.given(command.into());
         self.with(|state, draft, at| {
-            let mut action = ir::Action {
-                id: state.id(at, name, place),
-                command: command.ir,
-                working_directory: command
-                    .working_directory
-                    .map(|(path, place)| draft.path(state, at, &path, place)),
-                env: BTreeMap::new(),
-                run_on: command.run_on,
-            };
-            for (name, value, place) in env {
-                match EnvName::try_from(name.clone()) {
-                    Err(problem) => state.mistake(at, problem, place),
-                    Ok(key) => {
-                        if action.env.insert(key, value).is_some() {
-                            let message = format!("action '{}' sets {name} twice", action.id);
-                            state.mistake(at, message, place);
-                        }
-                    }
-                }
-            }
+            let id = state.id(at, name, place);
+            let (action, command) = draft.action(state, at, id, command);
             draft.job.actions.push(action);
+            draft.commands.push(command);
         })
+    }
+
+    /// The command without the values it can't be given, which are mistakes.
+    fn given(&self, mut command: Command) -> Command {
+        command.env.retain(|(_, value, place)| {
+            let owner = value.owner.as_ref();
+            owner.is_none_or(|owner| self.owns(owner, &value.what, place))
+        });
+        command
+    }
+
+    /// Alters a command that the job already has, which keeps its name and its
+    /// place among the others:
+    ///
+    /// ```no_run
+    /// # use pipeline_api::*;
+    /// # fn f(job: &Job) {
+    /// job.change("test", |test| test.env("RUST_BACKTRACE", "1"));
+    /// job.change("clippy", |_| sh("cargo clippy"));
+    /// # }
+    /// ```
+    #[track_caller]
+    pub fn change(&self, name: &str, how: impl FnOnce(Command) -> Command) -> Self {
+        let Some(index) = self.find(name, Location::caller()) else {
+            return self.clone();
+        };
+        let mut command = self.owner.borrow().jobs[&self.id].commands[index].clone();
+        command.inherited = command.env.len();
+        let command = self.given(how(command));
+        self.with(|state, draft, at| {
+            let id = draft.job.actions[index].id.clone();
+            let (action, command) = draft.action(state, at, id, command);
+            draft.job.actions[index] = action;
+            draft.commands[index] = command;
+        })
+    }
+
+    /// Leaves out a command that the job already has.
+    #[track_caller]
+    pub fn without(&self, name: &str) -> Self {
+        match self.find(name, Location::caller()) {
+            None => self.clone(),
+            Some(index) => self.edit(|d| {
+                d.job.actions.remove(index);
+                let _ = d.commands.remove(index);
+            }),
+        }
+    }
+
+    /// Which command has this name. That none has is a mistake.
+    fn find(&self, name: &str, place: At) -> Option<usize> {
+        let mut found = None;
+        self.with(|state, draft, at| {
+            let actions = &draft.job.actions;
+            found = actions.iter().position(|a| a.id.as_str() == name);
+            if found.is_none() {
+                let names: Vec<&str> = actions.iter().map(|a| a.id.as_str()).collect();
+                let names = match names.is_empty() {
+                    true => "none yet".into(),
+                    false => names.join(", "),
+                };
+                state.mistake(
+                    at,
+                    format!("no command '{name}'; there are: {names}"),
+                    place,
+                );
+            }
+        });
+        found
+    }
+
+    /// Another job, the same as this one is now but for its name. Changing
+    /// either afterwards leaves the other as it is.
+    #[track_caller]
+    pub fn copy(&self, name: &str) -> Self {
+        let mut state = self.owner.borrow_mut();
+        let id = state.declare("jobs", name, Location::caller());
+        let draft = state.jobs[&self.id].clone();
+        state.jobs.insert(id.clone(), draft);
+        state.copy_places(&format!("jobs.{}.", self.id), &format!("jobs.{id}."));
+        Self {
+            owner: self.owner.clone(),
+            id,
+        }
+    }
+
+    /// Uses another machine than the one the job was made with.
+    pub fn machine(&self, machine: Machine) -> Self {
+        self.edit(|d| d.job.requires = machine.0)
+    }
+
+    /// Hands the job to a function, so that what several jobs share can be
+    /// part of a chain.
+    pub fn apply(&self, shared: impl FnOnce(Self) -> Self) -> Self {
+        shared(self.clone())
     }
 
     /// Leaves a file for other jobs, kept for 14 days.
     #[track_caller]
     pub fn file(&self, name: &str, path: &str) -> Output {
-        self.output(name, path, ir::OutputKind::File, Location::caller())
+        self.leave(name, path, ir::OutputKind::File, Location::caller())
     }
 
     /// Leaves a folder for other jobs, kept for 14 days.
     #[track_caller]
     pub fn directory(&self, name: &str, path: &str) -> Output {
-        self.output(name, path, ir::OutputKind::Directory, Location::caller())
+        self.leave(name, path, ir::OutputKind::Directory, Location::caller())
     }
 
-    fn output(&self, name: &str, path: &str, kind: ir::OutputKind, place: At) -> Output {
+    /// An output that the job already has, such as one it was copied with.
+    #[track_caller]
+    pub fn output(&self, name: &str) -> Output {
+        let place = Location::caller();
+        let mut id = None;
+        self.with(|state, draft, at| {
+            let outputs = &draft.job.outputs;
+            id = outputs.keys().find(|id| id.as_str() == name).cloned();
+            if id.is_none() {
+                state.mistake(at, format!("no output '{name}'"), place);
+                id = Some(state.stand_in());
+            }
+        });
+        Output {
+            job: self.clone(),
+            id: id.expect("set above"),
+        }
+    }
+
+    fn leave(&self, name: &str, path: &str, kind: ir::OutputKind, place: At) -> Output {
         let mut id = None;
         self.with(|state, draft, at| {
             let name = state.declare(&format!("{at}.outputs"), name, place);
@@ -592,6 +730,9 @@ pub struct Command {
     working_directory: Option<(String, At)>,
     env: Vec<(String, EnvValue, At)>,
     run_on: ir::RunOn,
+    /// How many of `env` are from before a [`Job::change`], which may replace
+    /// them.
+    inherited: usize,
 }
 
 /// A script for bash, which stops at the first error, unset variable or failed
@@ -617,7 +758,14 @@ impl Command {
             working_directory: None,
             env: Vec::new(),
             run_on: ir::RunOn::Success,
+            inherited: 0,
         }
+    }
+
+    /// Runs another script, with the settings this has.
+    pub fn script(mut self, script: impl Into<String>) -> Self {
+        self.ir = sh(script).ir;
+        self
     }
 
     /// Sets an environment variable to text, or to a [`Param`], [`Secret`] or

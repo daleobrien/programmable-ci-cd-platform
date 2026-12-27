@@ -137,6 +137,50 @@ order they are written in means nothing.
 | `toolchain_file(path)` | Installs the Rust that a `rust-toolchain.toml` names | None |
 | `rust_project()` | Uses the checkout's `rust-toolchain.toml`, and caches what Cargo makes | Neither |
 
+## Reusing jobs
+
+What several jobs share can be a function, and `apply` makes it part of a chain:
+
+```rust
+fn careful(job: Job) -> Job {
+    job.timeout(minutes(20)).retry_failure(1)
+}
+
+p.job("test", Machine::any()).apply(careful).run("test", "make test");
+```
+
+A function that takes the pipeline can give back a whole job, for several
+pipelines to use. For several repositories, put such functions in a crate of
+their own, and have each `.pipe/Cargo.toml` depend on it.
+
+`copy` makes another job that starts out the same. It can then be altered:
+
+```rust
+let x86 = p
+    .job("test-x86", Machine::linux(Arch::X86_64))
+    .checkout(&code)
+    .run("lint", "make lint")
+    .run("test", sh("make test").env("LEVEL", "1"));
+
+x86.copy("test-arm")
+    .machine(Machine::linux(Arch::Aarch64))
+    .without("lint")
+    .change("test", |test| test.env("LEVEL", "2"));
+```
+
+| Method | What it does |
+| ------ | ------------ |
+| `job.copy("name")` | Another job, the same as this one is now. Changing either afterwards leaves the other alone |
+| `job.machine(machine)` | Uses another machine |
+| `job.change("step", \|step\| ...)` | Alters a command, which keeps its place. `.env` can replace a value, and `.script("...")` runs another script with the same settings |
+| `job.without("step")` | Leaves a command out |
+| `job.output("name")` | An output the job already has, such as one it was copied with |
+
+Other settings, such as `timeout`, replace what was copied. `when`, `needs` and
+`input` add to it. A copy can't add a command between two others, or drop a
+condition or an input: leave those out of the job that is copied, or use a
+function. Copies stay in one pipeline.
+
 ## Files
 
 | Method | What it does |

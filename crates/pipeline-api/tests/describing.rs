@@ -164,6 +164,124 @@ fn settings_after_a_command_are_the_jobs_and_inside_it_are_its_own() {
 }
 
 #[test]
+fn a_copy_is_another_job_that_can_differ() {
+    let ir = ir(|p| {
+        p.on_request();
+        let code = p.source("code");
+        let word = p.text_parameter("word", "").default("a");
+        let first = p
+            .job("first", machine())
+            .checkout(&code)
+            .rust_project()
+            .run("lint", "lint")
+            .run("test", sh("test").env("WORD", &word).env("N", "1"))
+            .run("pack", "pack");
+        first.directory("page", "page");
+        let second = first
+            .copy("second")
+            .machine(Machine::macos(Arch::Aarch64))
+            .without("lint")
+            .change("test", |test| {
+                test.script("test --all").env("N", "2").env("M", "3")
+            })
+            .change("pack", |_| sh("pack --small").working_directory("deep"));
+        first.timeout(minutes(5));
+        p.job("last", machine())
+            .input(&second.output("page"), "page")
+            .run("a", "true");
+    });
+    let (first, second) = (&ir["jobs"]["first"], &ir["jobs"]["second"]);
+    assert_eq!(first["requires"]["os"], "linux");
+    assert_eq!(second["requires"]["os"], "macos");
+    assert_eq!(first["timeout_seconds"], 300);
+    assert_eq!(second["timeout_seconds"], 3600);
+    for same in ["inputs", "outputs", "environment", "dependency_caches"] {
+        assert_eq!(first[same], second[same]);
+    }
+    assert_eq!(first["actions"].as_array().unwrap().len(), 3);
+    assert_eq!(first["actions"][1]["env"]["N"], json!({ "literal": "1" }));
+    let [test, pack] = &second["actions"].as_array().unwrap()[..] else {
+        panic!("expected two actions: {second:#}");
+    };
+    assert_eq!(test["id"], "test");
+    assert_eq!(test["command"]["script"], "test --all");
+    assert_eq!(
+        test["env"],
+        json!({
+            "WORD": { "param": "word" },
+            "N": { "literal": "2" },
+            "M": { "literal": "3" },
+        })
+    );
+    assert_eq!(pack["working_directory"], "code/deep");
+    assert_eq!(
+        ir["jobs"]["last"]["inputs"][0]["from"],
+        json!({ "job_output": { "job": "second", "output": "page" } })
+    );
+}
+
+#[test]
+fn what_jobs_share_can_be_a_function() {
+    fn careful(job: Job) -> Job {
+        job.timeout(minutes(5)).run("look", "true")
+    }
+    let ir = ir(|p| {
+        p.on_request();
+        p.job("job", machine()).apply(careful).run("a", "true");
+    });
+    assert_eq!(ir["jobs"]["job"]["timeout_seconds"], 300);
+    assert_eq!(ir["jobs"]["job"]["actions"][0]["id"], "look");
+}
+
+#[test]
+fn mistakes_in_altering_a_job_are_reported_once() {
+    mistake("no command 'tset'; there are: test, pack", 5, |p| {
+        p.on_request();
+        p.job("job", machine())
+            .run("test", "true")
+            .run("pack", "true")
+            .change("tset", |test| test.env("A", "1"));
+    });
+    mistake("no command 'a'; there are: none yet", 2, |p| {
+        p.on_request();
+        p.job("job", machine()).without("a").run("a", "true");
+    });
+    mistake("no output 'pgae'", 4, |p| {
+        p.on_request();
+        let job = p.job("job", machine()).run("a", "true");
+        job.file("page", "page");
+        let page = job.output("pgae");
+        p.job("next", machine())
+            .input(&page, "page")
+            .run("a", "true");
+    });
+    mistake("action 'a' sets X twice", 4, |p| {
+        p.on_request();
+        p.job("job", machine())
+            .run("a", sh("true").env("X", "1"))
+            .change("a", |a| a.env("X", "2").env("X", "3"));
+    });
+    mistake("\"A-B\" is not an environment variable name", 3, |p| {
+        p.on_request();
+        p.job("job", machine())
+            .run("a", sh("true").env("A-B", "1"))
+            .change("a", |a| a.always());
+    });
+    mistake("jobs: 'job' is already declared at ", 3, |p| {
+        p.on_request();
+        let job = p.job("job", machine()).run("a", "true");
+        job.copy("job");
+    });
+    mistake("'page' is already declared at ", 5, |p| {
+        p.on_request();
+        let job = p.job("job", machine()).run("a", "true");
+        job.file("page", "page");
+        let copy = job.copy("copy");
+        copy.file("page", "other");
+    });
+}
+
+#[test]
 fn conditions_come_out_as_written() {
     let ir = ir(|p| {
         p.on_request();

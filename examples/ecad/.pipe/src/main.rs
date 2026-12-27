@@ -32,8 +32,10 @@ fn ci(p: &Pipeline) {
     let ecad = p.source("ecad");
 
     mac_app(p, &ecad);
-    core_tests(p, &ecad, "core-x86", Arch::X86_64);
-    core_tests(p, &ecad, "core-arm", Arch::Aarch64);
+    core_tests(p, &ecad)
+        .copy("core-arm")
+        .description("Test the crates without a GUI on Linux aarch64")
+        .machine(Machine::linux(Arch::Aarch64).cpus(4).memory_gib(8));
     web_page(p, &ecad);
 
     p.job("routing-cases", Machine::any().cpus(4).memory_gib(8))
@@ -58,7 +60,7 @@ fn publish_web(p: &Pipeline) {
         "Workers Scripts: Edit, and Workers Routes: Edit",
     );
 
-    let core = core_tests(p, &ecad, "core-x86", Arch::X86_64);
+    let core = core_tests(p, &ecad);
     let page = web_page(p, &ecad);
 
     p.job("publish", Machine::linux(Arch::Any))
@@ -161,14 +163,10 @@ fn mac_app(p: &Pipeline, ecad: &Source) -> Output {
     .directory("app", "eCad.app")
 }
 
-fn core_tests(p: &Pipeline, ecad: &Source, name: &str, arch: Arch) -> Job {
-    let on = match arch {
-        Arch::X86_64 => "x86_64",
-        Arch::Aarch64 => "aarch64",
-        Arch::Any => "any machine",
-    };
-    p.job(name, Machine::linux(arch).cpus(4).memory_gib(8))
-        .description(&format!("Test the crates without a GUI on Linux {on}"))
+fn core_tests(p: &Pipeline, ecad: &Source) -> Job {
+    let machine = Machine::linux(Arch::X86_64).cpus(4).memory_gib(8);
+    p.job("core-x86", machine)
+        .description("Test the crates without a GUI on Linux x86_64")
         .checkout(ecad)
         .rust_project()
         .run("test", format!("cargo test --locked {CORE}"))
